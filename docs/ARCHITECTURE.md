@@ -1,0 +1,178 @@
+# xcMusic — System Architecture
+
+## 1. High-Level Overview
+
+`xcMusic` is a native Linux/Wayland desktop music player written in **C17** and **C++20** that combines a classic high-density pro-audio interface (inspired by Winamp / foobar2000, defined in [`_temp/UI_prototype.html`](../_temp/UI_prototype.html)) with a deterministic **Classical DSP Autonomous DJ Engine (`AutoDJ`)** (defined in [`_temp/AutoDJ_Spec.md`](../_temp/AutoDJ_Spec.md)) and **MPRIS2 D-Bus** desktop integration.
+
+---
+
+## 2. Threading & Concurrency Model
+
+```mermaid
+flowchart LR
+    subgraph Offline["Background Worker Threads"]
+        SCAN["Library Tag Scanner (TagLib)"]
+        MIR["AutoDJ MIR Indexer (FFTW3f STFT/ODF/SSM)"]
+        PLAN["AutoDJ Beam Search Planner & PCM Pre-Fetcher"]
+    end
+
+    subgraph Storage["Persistence"]
+        DB[("SQLite3 WAL Database\nxcmusic.db")]
+    end
+
+    subgraph AudioPipeline["Audio & DSP Pipeline"]
+        DECKA["Deck A Decoder & RubberBand / LR4 / Looper"]
+        DECKB["Deck B Decoder & RubberBand / LR4 / Looper"]
+        MIX["DSP Mixing Worker Thread\nMaster Bus + 10-Band EQ"]
+        SPSC[["Lock-Free SPSC Ring Buffer"]]
+        RT["miniaudio RT Thread\n(< 15ms latency)"]
+        VISTAP[["Lock-Free Visualizer SPSC"]]
+    end
+
+    subgraph MainThread["Main Thread (Wayland + UI + IPC)"]
+        UI["SDL3 Wayland + Dear ImGui\n(60-144 FPS)"]
+        MPRIS["MPRIS2 Service (sd-bus)"]
+    end
+
+    SCAN --> DB
+    MIR --> DB
+    DB --> PLAN
+    DB --> UI
+    PLAN --> DECKA
+    PLAN --> DECKB
+    DECKA --> MIX
+    DECKB --> MIX
+    MIX --> SPSC
+    SPSC --> RT
+    MIX --> VISTAP
+    VISTAP --> UI
+    UI <--> MIX
+    MPRIS <--> UI
+```
+
+1. **Main UI & Window Thread (`src/ui/`, `src/mpris/`)**:
+   - Drives the `SDL3` Wayland event loop, OpenGL 3.3 rendering context, `Dear ImGui` interface, and non-blocking `sd-bus` polling (`sd_bus_process`) for MPRIS2 commands.
+2. **Real-Time Audio Output Thread (`src/audio/`)**:
+   - Managed by `miniaudio` (PipeWire $\rightarrow$ PulseAudio $\rightarrow$ ALSA fallback) with $< 15\text{ ms}$ target latency.
+   - Reads pre-mixed stereo `float` frames from the master lock-free `SPSC` ring buffer. Never blocks or allocates.
+3. **DSP Mixing Worker Thread (`src/dsp/`, `src/autodj/`)**:
+   - Reads decoded PCM from **Deck A** and **Deck B**.
+   - In **Standard Mode**: Plays active deck (with sample-accurate gapless handoff on Deck B when a track ends).
+   - In **AutoDJ Mode**: Advances the master fractional beat clock, applies `librubberband` real-time time-stretching/pitch-shifting, 4-bar beat looping, 3-band Linkwitz-Riley (LR4, $24\text{ dB/oct}$ at $200\text{ Hz}$ and $3500\text{ Hz}$) crossovers, and Dub Echo Freeze-Out transitions (`T1`–`T4`).
+   - Passes the summed stereo signal through the **Master Bus** (Preamp, 10-Band Graphic Equalizer, Volume/Balance) and pushes frames to both the Audio Output `SPSC` buffer and the Visualizer `SPSC` tap.
+4. **Planner & Pre-Fetcher Thread (`src/autodj/`)**:
+   - Triggered when the active deck passes $50\%$ of its scheduled playback window.
+   - Executes Depth-3, Width-8 Beam Search with Tabu set and artist/album cooldown queues, selects incoming Track B and transition template (`T1`–`T4`), pre-decodes Track B around `c_in`, and posts a `TransitionCommand` to the DSP Mixing Worker.
+5. **Offline Library & MIR Indexer Thread Pool (`src/db/`, `src/autodj/`)**:
+   - **Pass 1 (Fast Tag Scan)**: Uses `TagLib` to index metadata and cover art into `tracks`.
+   - **Pass 2 (Deep MIR Scan)**: Resamples tracks to $44.1\text{ kHz}$ mono/stereo float PCM, executes Hann-windowed STFT ($N=2048, H=512$) via `fftw3f`, extracts beat grid, downbeats, Foote's checkerboard novelty cues, Mid/Side vocal activity, MFCCs, and Krumhansl-Kessler Camelot keys at $\ge 20\times$ real-time per core.
+
+---
+
+## 3. Unified SQLite3 WAL Database Schema (`xcmusic.db`)
+
+Database is opened with:
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+```
+
+### Core Tables
+```sql
+CREATE TABLE IF NOT EXISTS library_folders (
+    folder_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    path        TEXT NOT NULL UNIQUE,
+    added_at    INTEGER NOT NULL,
+    last_scan   INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS tracks (
+    track_id        INTEGER PRIMARY KEY, -- xxHash64(canonical_path + mtime)
+    filepath        TEXT NOT NULL UNIQUE,
+    mtime           INTEGER NOT NULL,
+    file_size       INTEGER NOT NULL DEFAULT 0,
+    title           TEXT NOT NULL DEFAULT '',
+    artist          TEXT NOT NULL DEFAULT '',
+    artist_hash     INTEGER NOT NULL DEFAULT 0, -- xxHash32 of normalized artist
+    album           TEXT NOT NULL DEFAULT '',
+    album_hash      INTEGER NOT NULL DEFAULT 0, -- xxHash32 of normalized album
+    genre           TEXT NOT NULL DEFAULT '',
+    year            INTEGER NOT NULL DEFAULT 0,
+    track_num       INTEGER NOT NULL DEFAULT 0,
+    duration_sec    REAL NOT NULL DEFAULT 0.0,
+    bitrate_kbps    INTEGER NOT NULL DEFAULT 0,
+    sample_rate     INTEGER NOT NULL DEFAULT 0,
+    channels        INTEGER NOT NULL DEFAULT 2,
+    rating          INTEGER NOT NULL DEFAULT 0, -- 0..5 stars
+    play_count      INTEGER NOT NULL DEFAULT 0,
+    last_played_at  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
+CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album);
+CREATE INDEX IF NOT EXISTS idx_tracks_title  ON tracks(title);
+
+CREATE TABLE IF NOT EXISTS autodj_analysis (
+    track_id        INTEGER PRIMARY KEY REFERENCES tracks(track_id) ON DELETE CASCADE,
+    status          INTEGER NOT NULL DEFAULT 0, -- 0=PENDING, 1=DONE, 2=FAILED
+    nominal_bpm     REAL NOT NULL DEFAULT 0.0,
+    camelot_key     INTEGER NOT NULL DEFAULT 0, -- 0..23 (1A..12A, 1B..12B)
+    global_energy   REAL NOT NULL DEFAULT 0.0,  -- [0.0, 1.0]
+    num_beats       INTEGER NOT NULL DEFAULT 0,
+    beats_blob      BLOB                        -- Packed beat_timestamps[] + is_downbeat[]
+);
+
+CREATE TABLE IF NOT EXISTS autodj_cues (
+    cue_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id        INTEGER NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,
+    section_type    INTEGER NOT NULL,           -- 0=INTRO, 1=BODY, 2=DROP, 3=OUTRO
+    beat_index      INTEGER NOT NULL,
+    timestamp_sec   REAL NOT NULL,
+    phrase_bars     INTEGER NOT NULL,           -- 4, 8, or 16
+    camelot_key     INTEGER NOT NULL,           -- 0..23
+    rms_low         REAL NOT NULL,
+    rms_mid         REAL NOT NULL,
+    rms_high        REAL NOT NULL,
+    vocal_prob      REAL NOT NULL,              -- [0.0, 1.0]
+    mfcc_blob       BLOB NOT NULL               -- float[13]
+);
+
+CREATE INDEX IF NOT EXISTS idx_autodj_cues_track ON autodj_cues(track_id);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    playlist_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL UNIQUE,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_items (
+    item_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    playlist_id     INTEGER NOT NULL REFERENCES playlists(playlist_id) ON DELETE CASCADE,
+    position        INTEGER NOT NULL,
+    track_id        INTEGER NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS play_history (
+    history_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id        INTEGER NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,
+    played_at       INTEGER NOT NULL,
+    autodj_session  INTEGER NOT NULL DEFAULT 0
+);
+```
+
+---
+
+## 4. UI Layout Mapping (`_temp/UI_prototype.html`)
+
+1. **Row 1 (`26px` fixed height)**: Custom Wayland client-side title & menu bar (`[Icon] File | Play | Options | View | Help`, centered `xcMusic`, `[_] [□] [X]`).
+2. **Row 2 (`155px` fixed height — Top Deck, 4 Columns)**:
+   - **Col 2A (`280px`)**: Transport buttons (`Prev`, `Play`, `Pause`, `Stop`, `Next`, `Eject`), `Volume` & `Pan/Bal` sliders, `Seek Bar` & `Shuffle`/`Repeat`.
+   - **Col 2B (`1fr`)**: Scrolling Track Title Marquee, Digital Clock (`MM:SS / MM:SS`), Spectrum Analyzer / Oscilloscope canvas, Stream Specs (`kbps`, `kHz`, `Stereo`).
+   - **Col 2C (`220px`)**: Multi-function tabbed panel (`[EQ]` 10-band equalizer + preamp + presets, `[Options]`, `[Color Themes]`).
+   - **Col 2D (`300px`)**: `1:1` Album Art preview (`135px`) + Now Playing Details (`Artist`, `Album`, `Genre`, `Year`, 5-star `Rating`).
+3. **Row 3 (`1fr` remaining height — Main Workspace)**:
+   - **Left Workspace (`1fr`)**: Mode switcher tabs (`[Media Library]`, `[AutoDJ]`, `[Visualizations]`, `[Browser / File Info]`).
+     - In `[Media Library]`: Left Tree Navigation (`200px`: `Local Media`, `Playlists`, `Devices / Portables`, `History`, `[Library Actions / Manage]`) + Right Content Area (Search bar, dual Artist/Album filter panes at `42%` height, virtualized Track Table View, and bottom status/action bar).
+   - **Right Docked Pane (`300px`, collapsible)**: Playlist Editor / Current Queue with active track indicator, bottom `[+Add] [-Rem] [Sel] [Misc]`, queue duration, and `[List Opts]`.

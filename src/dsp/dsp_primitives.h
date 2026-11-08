@@ -1,0 +1,82 @@
+#ifndef XCMUSIC_DSP_PRIMITIVES_H
+#define XCMUSIC_DSP_PRIMITIVES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define XCM_EQ_BAND_COUNT 10
+
+/**
+ * Lock-Free Single-Producer Single-Consumer (SPSC) Ring Buffer for interleaved float PCM.
+ */
+typedef struct {
+    float  *buffer;
+    size_t  capacity_frames; // Power of two
+    size_t  channels;
+    size_t  write_pos;
+    size_t  read_pos;
+} xcm_spsc_ring_t;
+
+bool   xcm_spsc_init(xcm_spsc_ring_t *rb, size_t capacity_frames, size_t channels);
+void   xcm_spsc_free(xcm_spsc_ring_t *rb);
+size_t xcm_spsc_available_read(const xcm_spsc_ring_t *rb);
+size_t xcm_spsc_available_write(const xcm_spsc_ring_t *rb);
+size_t xcm_spsc_push(xcm_spsc_ring_t *rb, const float *frames, size_t frame_count);
+size_t xcm_spsc_pop(xcm_spsc_ring_t *rb, float *frames, size_t frame_count);
+
+/**
+ * Direct Form II Transposed Stereo Biquad Filter.
+ */
+typedef struct {
+    float b0, b1, b2;
+    float a1, a2;
+    float z1_l, z2_l;
+    float z1_r, z2_r;
+} xcm_biquad_t;
+
+void xcm_biquad_reset(xcm_biquad_t *bq);
+void xcm_biquad_set_peaking_eq(xcm_biquad_t *bq, float sample_rate, float freq_hz, float q, float gain_db);
+void xcm_biquad_set_lowpass_bw2(xcm_biquad_t *bq, float sample_rate, float freq_hz);
+void xcm_biquad_set_highpass_bw2(xcm_biquad_t *bq, float sample_rate, float freq_hz);
+void xcm_biquad_process_stereo(xcm_biquad_t *bq, float *interleaved_lr, size_t frames);
+
+/**
+ * 10-Band Graphic Equalizer + Preamp (Top Deck Panel 2C).
+ * Center frequencies: 31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 Hz.
+ */
+typedef struct {
+    bool         enabled;
+    float        sample_rate;
+    float        preamp_db;
+    float        band_gains_db[XCM_EQ_BAND_COUNT];
+    xcm_biquad_t bands[XCM_EQ_BAND_COUNT];
+} xcm_eq10_t;
+
+void xcm_eq10_init(xcm_eq10_t *eq, float sample_rate);
+void xcm_eq10_set_band_gain(xcm_eq10_t *eq, size_t band_idx, float gain_db);
+void xcm_eq10_process_stereo(xcm_eq10_t *eq, float *interleaved_lr, size_t frames);
+
+/**
+ * 3-Band Linkwitz-Riley 4th-Order (LR4, 24 dB/oct) Crossover (AutoDJ Spec Section 6.2).
+ * Splits stereo input into Low (< 200 Hz), Mid (200 - 3500 Hz), High (> 3500 Hz)
+ * and recombines with per-band gains.
+ */
+typedef struct {
+    xcm_biquad_t lp_low_1, lp_low_2;
+    xcm_biquad_t hp_low_1, hp_low_2;
+    xcm_biquad_t lp_high_1, lp_high_2;
+    xcm_biquad_t hp_high_1, hp_high_2;
+} xcm_lr4_crossover_t;
+
+void xcm_lr4_init(xcm_lr4_crossover_t *xo, float sample_rate);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // XCMUSIC_DSP_PRIMITIVES_H

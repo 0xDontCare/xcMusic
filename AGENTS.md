@@ -1,0 +1,107 @@
+# AGENTS.md — AI Agent & Multi-Session Guide for `xcMusic`
+
+This file provides essential context, architectural rules, build commands, and session handoff protocols for AI coding agents working on **xcMusic**.
+
+---
+
+## 1. Mandatory First Steps for Every Session
+
+At the start of any new session or subagent task:
+1. **Read [`docs/PROGRESS.md`](docs/PROGRESS.md)** to see the current active branch, completed milestones, in-progress tasks, and immediate next steps.
+2. **Read [`docs/ROADMAP.md`](docs/ROADMAP.md)** and **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** before modifying core subsystems or database schemas.
+3. **Reference specifications in `_temp/`**:
+   - [`_temp/UI_prototype.html`](_temp/UI_prototype.html) & [`_temp/UI_prototype.png`](_temp/UI_prototype.png): Reference layout and proportions for the main window and panels.
+   - [`_temp/AutoDJ_Spec.md`](_temp/AutoDJ_Spec.md): Complete mathematical and systems blueprint for the Classical DSP Autonomous DJ Engine (`AutoDJ`).
+4. **Check `git status` and `git branch`** to ensure work is happening on `develop` or an appropriate `feat/*` branch (never commit untested/WIP code directly to `main`).
+
+---
+
+## 2. Project Summary & Tech Stack
+
+- **Target Platform**: `x86_64` Linux with **Wayland** display server (`SDL3` native Wayland backend + OpenGL 3.3 Core / EGL).
+- **Languages**: **C17** (low-level audio callbacks, lock-free ring buffers, biquad filters, DSP primitives, `sd-bus` MPRIS2) and **C++20** (application state, SQLite3 database layer, TagLib scanner, AutoDJ Beam Search planner, Dear ImGui UI).
+- **Build System**: **CMake** ($\ge 3.25$) + **Ninja**, assisted by helper scripts in `scripts/`.
+- **Key Dependencies**:
+  - **System (`pkg-config`)**: `sdl3`, `wayland-client`, `opengl`, `egl`, `libpipewire-0.3`, `libpulse`, `alsa`, `sqlite3`, `taglib`, `vorbisfile`, `opusfile`, `flac`, `freetype2`, `rubberband`, `fftw3f`, `libxxhash`, `libsystemd` (`sd-bus`).
+  - **Vendored (`third_party/`, fetched via `scripts/setup_deps.sh`)**: `Dear ImGui` (docking branch + `imgui_freetype`), `miniaudio.h`, `stb_image.h`.
+
+---
+
+## 3. Repository Layout
+
+```text
+xcMusic/
+├── AGENTS.md                 # This guide (entry point for all agents)
+├── CMakeLists.txt            # Root CMake build configuration
+├── _temp/                    # Original design specs (UI prototype HTML/PNG & AutoDJ_Spec.md)
+├── docs/
+│   ├── ARCHITECTURE.md       # Threading model, SQLite WAL schema, DSP & UI architecture
+│   ├── ROADMAP.md            # Phased milestones and verification checklist
+│   └── PROGRESS.md           # Session-by-session log and active task tracker
+├── scripts/
+│   ├── setup_deps.sh         # Installs Fedora -devel packages & fetches third_party libs
+│   └── build.sh              # Configures CMake + Ninja and builds xcMusic
+├── third_party/              # Downloaded header/source libs (ignored by git)
+└── src/
+    ├── main.cpp              # Application entry point
+    ├── core/                 # App lifecycle, config, theme manager, event bus
+    ├── audio/                # miniaudio device I/O, multi-format decoder, Dual-Deck engine
+    ├── dsp/                  # C17 lock-free SPSC ring buffer, 10-band EQ, LR4 crossover, FFT tap
+    ├── autodj/               # Offline MIR indexer (STFT/ODF/SSM/Key), Beam Search planner, T1-T4 mixer
+    ├── db/                   # Unified SQLite3 WAL database, TagLib scanner, playlists, history
+    ├── mpris/                # MPRIS2 D-Bus integration via libsystemd (sd-bus)
+    └── ui/                   # SDL3 Wayland window, Dear ImGui panels matching UI_prototype.html
+```
+
+---
+
+## 4. Build & Verification Commands
+
+- **Bootstrap dependencies (if `third_party/` is empty)**:
+  ```bash
+  ./scripts/setup_deps.sh
+  ```
+- **Build project (Debug by default, exports `compile_commands.json`)**:
+  ```bash
+  ./scripts/build.sh
+  # Or Release build:
+  ./scripts/build.sh Release
+  ```
+- **Direct CMake / Ninja commands**:
+  ```bash
+  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+  ninja -C build
+  ```
+
+---
+
+## 5. Git Branching Strategy
+
+- **`main`**: Stable baseline, MVP checkpoints, and verified release builds only. Must always compile cleanly.
+- **`develop`**: Primary integration branch for ongoing development.
+- **`feat/<topic>`** (optional for multi-step features): Branched off `develop` and merged back into `develop` once verified.
+
+---
+
+## 6. Architectural & Coding Constraints
+
+1. **Real-Time Audio Thread Safety**:
+   - The `miniaudio` audio callback must **never** allocate memory (`malloc`/`new`), lock mutexes, or perform disk/SQLite I/O.
+   - Communication between the DSP worker / UI thread and the audio callback must use atomic variables (`std::atomic` / C11 `_Atomic`) or lock-free Single-Producer Single-Consumer (`SPSC`) ring buffers.
+2. **Zero-ML Constraint for AutoDJ**:
+   - Per `_temp/AutoDJ_Spec.md`, all MIR feature extraction (beat tracking, structural segmentation, vocal activity detection, Krumhansl key profiling) and transitions (`T1`–`T4`) must be 100% deterministic classical DSP and graph algorithms.
+3. **Unified SQLite WAL Database**:
+   - Keep library metadata (`tracks`, `playlists`, `play_history`) and AutoDJ descriptors (`autodj_analysis`, `autodj_cues`) inside a single SQLite database (`xcmusic.db`) with `PRAGMA journal_mode=WAL;` and `PRAGMA foreign_keys=ON;`.
+   - `track_id` is the 64-bit `xxHash64` of canonical `filepath` + `mtime` (stored as `INTEGER PRIMARY KEY`).
+
+---
+
+## 7. Session Handoff Protocol
+
+Before completing a task or ending a session, every agent **must**:
+1. Ensure the project compiles cleanly with `./scripts/build.sh`.
+2. Update [`docs/PROGRESS.md`](docs/PROGRESS.md) with:
+   - What was implemented or fixed.
+   - Current git branch and commit status.
+   - Concrete next steps for the following session.
+3. Check off any completed items in [`docs/ROADMAP.md`](docs/ROADMAP.md).

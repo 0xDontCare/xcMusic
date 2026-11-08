@@ -1,0 +1,45 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+
+# Editor / IDE directories
+.vscode/
+.idea/
+.clangd/
+compile_commands.json
+
+# CMake / Ninja artifacts
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+
+# Compiled binaries & objects
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+xcMusic
+
+# Runtime / Local databases & logs
+*.db
+*.db-shm
+*.db-wal
+imgui.ini
+*.log
+
+# Downloaded third-party sources (fetched via scripts/setup_deps.sh)
+third_party/imgui/
+third_party/miniaudio/
+third_party/stb/
+
+# OS / Temp files
+.DS_Store
+*~
+*.swp
