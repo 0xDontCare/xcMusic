@@ -58,6 +58,26 @@ int run_headless_verification() {
     stretcher.setTimeRatio(1.02);
     std::printf("  [OK] RubberBand real-time phase-vocoder stretcher (44.1 kHz Stereo)\n");
 
+    // 5. Verify Phase 1 UI state, Artist/Album filtering, EQ presets & animation tick
+    xcm::UiState ui;
+    ui.init_defaults(&audio.master_eq());
+    ui.apply_eq_preset(1);
+    ui.tick(0.016);
+    if (ui.all_tracks.size() != 18 || ui.artist_filters.size() < 5) {
+        std::fprintf(stderr, "[FAIL] UiState initialization or filter build failed.\n");
+        return 1;
+    }
+    std::printf("  [OK] Phase 1 UI State (%zu tracks, %zu artist filters, %zu queued tracks)\n",
+                ui.all_tracks.size(), ui.artist_filters.size(), ui.queue_track_indices.size());
+
+    // 6. Verify full Dear ImGui layout pass across all 4 Workspace Tabs, 3 Top Deck Tabs & 4 Color Themes
+    xcm::AppWindow test_win;
+    if (!test_win.verify_headless_ui_pass(&audio.master_eq())) {
+        std::fprintf(stderr, "[FAIL] Headless UI layout verification failed.\n");
+        return 1;
+    }
+    std::printf("  [OK] Dear ImGui full layout pass (4 Workspace Tabs, 3 Top Deck Tabs, 4 Color Themes)\n");
+
     std::printf("[xcMusic] All core subsystems verified successfully.\n");
     return 0;
 }
@@ -84,7 +104,7 @@ int main(int argc, char* argv[]) {
     xcm_mpris_service_t* mpris = xcm_mpris_create();
 
     xcm::AppWindow window;
-    if (!window.init("xcMusic", 1280, 800)) {
+    if (!window.init("xcMusic", 1360, 820, &audio.master_eq())) {
         xcm_mpris_destroy(mpris);
         return 1;
     }

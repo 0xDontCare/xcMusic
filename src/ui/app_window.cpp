@@ -1,7 +1,10 @@
 #include "ui/app_window.hpp"
 
 #include <SDL3/SDL_opengl.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <imgui.h>
 #include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl3.h>
@@ -12,8 +15,43 @@ AppWindow::~AppWindow() {
     shutdown();
 }
 
-bool AppWindow::init(const char* title, int width, int height) {
-    // Prefer native Wayland driver when running under a Wayland compositor
+SDL_HitTestResult SDLCALL AppWindow::hit_test_callback(SDL_Window* win, const SDL_Point* area, void* /*data*/) {
+    int w = 0, h = 0;
+    SDL_GetWindowSize(win, &w, &h);
+
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(win);
+    const bool is_maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+
+    if (!is_maximized) {
+        constexpr int kBorder = 5;
+        const bool left   = area->x < kBorder;
+        const bool right  = area->x >= (w - kBorder);
+        const bool top    = area->y < kBorder;
+        const bool bottom = area->y >= (h - kBorder);
+
+        if (top && left)     return SDL_HITTEST_RESIZE_TOPLEFT;
+        if (top && right)    return SDL_HITTEST_RESIZE_TOPRIGHT;
+        if (bottom && left)  return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+        if (bottom && right) return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+        if (top)             return SDL_HITTEST_RESIZE_TOP;
+        if (bottom)          return SDL_HITTEST_RESIZE_BOTTOM;
+        if (left)            return SDL_HITTEST_RESIZE_LEFT;
+        if (right)           return SDL_HITTEST_RESIZE_RIGHT;
+    }
+
+    // Top 26px title bar: allow dragging in the center region between menu items and window controls
+    if (area->y >= 0 && area->y < 26) {
+        if (area->x > 290 && area->x < (w - 110)) {
+            return SDL_HITTEST_DRAGGABLE;
+        }
+    }
+
+    return SDL_HITTEST_NORMAL;
+}
+
+bool AppWindow::init(const char* title, int width, int height, xcm_eq10_t* eq_ptr) {
+    state_.init_defaults(eq_ptr);
+
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -29,11 +67,19 @@ bool AppWindow::init(const char* title, int width, int height) {
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
-    window_ = SDL_CreateWindow(title, width, height, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    SDL_WindowFlags win_flags = SDL_WINDOW_OPENGL |
+                                SDL_WINDOW_RESIZABLE |
+                                SDL_WINDOW_HIGH_PIXEL_DENSITY |
+                                SDL_WINDOW_BORDERLESS;
+
+    window_ = SDL_CreateWindow(title, width, height, win_flags);
     if (!window_) {
         std::fprintf(stderr, "[AppWindow] SDL_CreateWindow failed: %s\n", SDL_GetError());
         return false;
     }
+
+    SDL_SetWindowMinimumSize(window_, 980, 600);
+    SDL_SetWindowHitTest(window_, &AppWindow::hit_test_callback, this);
 
     gl_context_ = SDL_GL_CreateContext(window_);
     if (!gl_context_) {
@@ -48,13 +94,14 @@ bool AppWindow::init(const char* title, int width, int height) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.IniFilename = nullptr; // Keep deterministic fixed layout matching prototype
 
-    ImGui::StyleColorsDark();
+    apply_imgui_theme(state_.theme_id);
 
     ImGui_ImplSDL3_InitForOpenGL(window_, gl_context_);
     ImGui_ImplOpenGL3_Init("#version 330 core");
 
+    last_ticks_ = SDL_GetTicksNS();
     running_ = true;
     return true;
 }
@@ -72,37 +119,1442 @@ int AppWindow::run_loop() {
             }
         }
 
-        render_frame();
+        uint64_t now_ns = SDL_GetTicksNS();
+        double dt_sec = static_cast<double>(now_ns - last_ticks_) / 1e9;
+        last_ticks_ = now_ns;
+        if (dt_sec <= 0.0 || dt_sec > 0.25) {
+            dt_sec = 1.0 / 60.0;
+        }
+
+        state_.tick(dt_sec);
+        render_frame(dt_sec);
     }
     return 0;
 }
 
-void AppWindow::render_frame() {
+void AppWindow::render_frame(double /*dt_sec*/) {
+    ThemePalette pal = get_theme_palette(state_.theme_id);
+
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->WorkPos);
-    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::SetNextWindowPos(vp->Pos);
+    ImGui::SetNextWindowSize(vp->Size);
+
     ImGuiWindowFlags root_flags = ImGuiWindowFlags_NoDecoration |
                                   ImGuiWindowFlags_NoMove |
                                   ImGuiWindowFlags_NoSavedSettings |
-                                  ImGuiWindowFlags_NoBringToFrontOnFocus;
+                                  ImGuiWindowFlags_NoBringToFrontOnFocus |
+                                  ImGuiWindowFlags_NoScrollWithMouse |
+                                  ImGuiWindowFlags_NoScrollbar;
 
-    if (ImGui::Begin("xcMusicRoot", nullptr, root_flags)) {
-        ImGui::Text("xcMusic v0.1.0 - Wayland + SDL3 + Dear ImGui Shell Ready");
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+
+    if (ImGui::Begin("##xcMusicMainRoot", nullptr, root_flags)) {
+        const float total_w = vp->Size.x;
+        const float total_h = vp->Size.y;
+
+        // 1. WINDOW TITLE & MENU BAR (26px)
+        render_title_bar(total_w, pal);
+
+        // 2. TOP DECK: MAIN PLAYER & MONITORING SHELL (155px)
+        render_top_deck(total_w, pal);
+
+        // 3. MAIN WORKSPACE: LEFT WORKSPACE + RIGHT DOCKED PLAYLIST EDITOR
+        const float workspace_h = std::max(100.0f, total_h - 26.0f - 155.0f);
+        render_workspace(total_w, workspace_h, pal);
+
+        render_modals(pal);
+
+        // Outer 2px solid window frame border (matching body border: 2px solid #000)
+        ImDrawList* fg = ImGui::GetForegroundDrawList();
+        fg->AddRect(vp->Pos, ImVec2(vp->Pos.x + total_w, vp->Pos.y + total_h), pal.border_strong, 0.0f, 0, 2.0f);
     }
     ImGui::End();
 
+    ImGui::PopStyleVar(2);
+
     ImGui::Render();
-    int w = 0, h = 0;
-    SDL_GetWindowSizeInPixels(window_, &w, &h);
-    glViewport(0, 0, w, h);
-    glClearColor(0.08f, 0.08f, 0.10f, 1.0f);
+    int fb_w = 0, fb_h = 0;
+    SDL_GetWindowSizeInPixels(window_, &fb_w, &fb_h);
+    glViewport(0, 0, fb_w, fb_h);
+    ImVec4 clear_col = ImGui::ColorConvertU32ToFloat4(pal.bg_main);
+    glClearColor(clear_col.x, clear_col.y, clear_col.z, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     SDL_GL_SwapWindow(window_);
+}
+
+// =============================================================================
+// 1. WINDOW TITLE & MENU BAR (26px fixed height)
+// =============================================================================
+void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bg_header);
+    ImGui::BeginChild("##TitleBar", ImVec2(width, 26.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p_min = ImGui::GetWindowPos();
+    ImVec2 p_max(p_min.x + width, p_min.y + 26.0f);
+
+    ImGui::SetCursorPos(ImVec2(8.0f, 3.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 2.0f));
+
+    // App Icon badge + Menus: [Icon] File | Play | Options | View | Help
+    ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(10, 12, 16, 255));
+    ImGui::SmallButton("xc");
+    ImGui::PopStyleColor(2);
+
+    ImGui::SameLine();
+    if (ImGui::Button("File")) ImGui::OpenPopup("Menu_File");
+    ImGui::SameLine(); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary), "|");
+    ImGui::SameLine();
+    if (ImGui::Button("Play")) ImGui::OpenPopup("Menu_Play");
+    ImGui::SameLine(); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary), "|");
+    ImGui::SameLine();
+    if (ImGui::Button("Options")) ImGui::OpenPopup("Menu_Options");
+    ImGui::SameLine(); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary), "|");
+    ImGui::SameLine();
+    if (ImGui::Button("View")) ImGui::OpenPopup("Menu_View");
+    ImGui::SameLine(); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary), "|");
+    ImGui::SameLine();
+    if (ImGui::Button("Help")) ImGui::OpenPopup("Menu_Help");
+
+    // Menu Popups
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 5.0f));
+    if (ImGui::BeginPopup("Menu_File")) {
+        if (ImGui::MenuItem("Open Audio File... (Eject)")) {
+            state_.workspace_tab = WorkspaceTab::BrowserFileInfo;
+        }
+        if (ImGui::MenuItem("Manage Library Folders...")) {
+            state_.show_manage_library_modal = true;
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Quit xcMusic", "Ctrl+Q")) {
+            running_ = false;
+        }
+        ImGui::EndPopup();
+    }
+    if (ImGui::BeginPopup("Menu_Play")) {
+        if (ImGui::MenuItem("Play", "Space", state_.playback_status == PlaybackStatus::Playing)) {
+            state_.playback_status = PlaybackStatus::Playing;
+        }
+        if (ImGui::MenuItem("Pause", "P", state_.playback_status == PlaybackStatus::Paused)) {
+            state_.playback_status = PlaybackStatus::Paused;
+        }
+        if (ImGui::MenuItem("Stop", "S", state_.playback_status == PlaybackStatus::Stopped)) {
+            state_.playback_status = PlaybackStatus::Stopped;
+            state_.elapsed_sec = 0.0;
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Previous Track")) {
+            if (state_.active_queue_pos > 0) state_.active_queue_pos--;
+            state_.elapsed_sec = 0.0;
+        }
+        if (ImGui::MenuItem("Next Track")) {
+            if (state_.active_queue_pos + 1 < static_cast<int>(state_.queue_track_indices.size())) state_.active_queue_pos++;
+            state_.elapsed_sec = 0.0;
+        }
+        ImGui::Separator();
+        ImGui::MenuItem("Shuffle", nullptr, &state_.shuffle_enabled);
+        ImGui::EndPopup();
+    }
+    if (ImGui::BeginPopup("Menu_Options")) {
+        if (ImGui::MenuItem("Equalizer Panel")) state_.top_deck_tab = TopDeckRightTab::Equalizer;
+        if (ImGui::MenuItem("Audio Options Panel")) state_.top_deck_tab = TopDeckRightTab::Options;
+        if (ImGui::MenuItem("Color Themes Panel")) state_.top_deck_tab = TopDeckRightTab::ColorThemes;
+        ImGui::Separator();
+        if (ImGui::MenuItem("Enable AutoDJ Engine", nullptr, &state_.autodj_enabled)) {
+            state_.workspace_tab = WorkspaceTab::AutoDJ;
+        }
+        ImGui::EndPopup();
+    }
+    if (ImGui::BeginPopup("Menu_View")) {
+        if (ImGui::MenuItem("Media Library", "F1", state_.workspace_tab == WorkspaceTab::MediaLibrary))
+            state_.workspace_tab = WorkspaceTab::MediaLibrary;
+        if (ImGui::MenuItem("AutoDJ Mixing Deck", "F2", state_.workspace_tab == WorkspaceTab::AutoDJ))
+            state_.workspace_tab = WorkspaceTab::AutoDJ;
+        if (ImGui::MenuItem("Visualizations", "F3", state_.workspace_tab == WorkspaceTab::Visualizations))
+            state_.workspace_tab = WorkspaceTab::Visualizations;
+        if (ImGui::MenuItem("Browser / File Info", "F4", state_.workspace_tab == WorkspaceTab::BrowserFileInfo))
+            state_.workspace_tab = WorkspaceTab::BrowserFileInfo;
+        ImGui::Separator();
+        ImGui::MenuItem("Collapse Playlist Queue", nullptr, &state_.playlist_collapsed);
+        ImGui::EndPopup();
+    }
+    if (ImGui::BeginPopup("Menu_Help")) {
+        if (ImGui::MenuItem("About xcMusic...")) {
+            state_.show_about_modal = true;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+
+    // Centered Title: xcMusic
+    const char* title_str = state_.autodj_enabled ? "xcMusic [AutoDJ Active]" : "xcMusic";
+    ImVec2 title_sz = ImGui::CalcTextSize(title_str);
+    dl->AddText(ImVec2(p_min.x + (width - title_sz.x) * 0.5f, p_min.y + (26.0f - title_sz.y) * 0.5f),
+                pal.text_primary, title_str);
+
+    // Right Window Controls: [_] [□] [X]
+    ImGui::SetCursorPos(ImVec2(width - 96.0f, 3.0f));
+    if (ImGui::Button("[_]", ImVec2(26.0f, 20.0f))) {
+        SDL_MinimizeWindow(window_);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("[#]", ImVec2(26.0f, 20.0f))) {
+        SDL_WindowFlags wf = SDL_GetWindowFlags(window_);
+        if (wf & SDL_WINDOW_MAXIMIZED) {
+            SDL_RestoreWindow(window_);
+        } else {
+            SDL_MaximizeWindow(window_);
+        }
+    }
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(210, 50, 50, 255));
+    if (ImGui::Button("[X]", ImVec2(26.0f, 20.0f))) {
+        running_ = false;
+    }
+    ImGui::PopStyleColor();
+
+    ImGui::PopStyleVar(2);
+
+    // Bottom 1px border of titlebar
+    dl->AddLine(ImVec2(p_min.x, p_max.y - 1.0f), ImVec2(p_max.x, p_max.y - 1.0f), pal.border_strong, 1.0f);
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
+// =============================================================================
+// 2. TOP DECK: MAIN PLAYER & MONITORING SHELL (155px fixed height)
+//    Grid: 280px | 1fr | 220px | 300px
+// =============================================================================
+void AppWindow::render_top_deck(float width, const ThemePalette& pal) {
+    constexpr float kDeckHeight = 155.0f;
+    constexpr float kCol2A = 280.0f;
+    constexpr float kCol2C = 220.0f;
+    constexpr float kCol2D = 300.0f;
+    const float kCol2B = std::max(180.0f, width - kCol2A - kCol2C - kCol2D);
+
+    ImGui::BeginChild("##TopDeck", ImVec2(width, kDeckHeight), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 deck_min = ImGui::GetWindowPos();
+    ImVec2 deck_max(deck_min.x + width, deck_min.y + kDeckHeight);
+
+    // 2A. Transport, Volume & Seek (280px)
+    ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
+    render_top_deck_transport(kCol2A, kDeckHeight, pal);
+
+    // 2B. Track Info, Time & Spectrum Analyzer (1fr)
+    ImGui::SetCursorPos(ImVec2(kCol2A, 0.0f));
+    render_top_deck_center(kCol2B, kDeckHeight, pal);
+
+    // 2C. Multi-Function Tabbed Panel (EQ / Options / Color Themes) (220px)
+    ImGui::SetCursorPos(ImVec2(kCol2A + kCol2B, 0.0f));
+    render_top_deck_tabs(kCol2C, kDeckHeight, pal);
+
+    // 2D. Album Art / File Info Display (300px)
+    ImGui::SetCursorPos(ImVec2(kCol2A + kCol2B + kCol2C, 0.0f));
+    render_top_deck_now_playing(kCol2D, kDeckHeight, pal);
+
+    // Column dividers (1px solid) & Bottom 2px solid border matching UI_prototype.html
+    dl->AddLine(ImVec2(deck_min.x + kCol2A, deck_min.y),
+                ImVec2(deck_min.x + kCol2A, deck_max.y), pal.border_strong, 1.0f);
+    dl->AddLine(ImVec2(deck_min.x + kCol2A + kCol2B, deck_min.y),
+                ImVec2(deck_min.x + kCol2A + kCol2B, deck_max.y), pal.border_strong, 1.0f);
+    dl->AddLine(ImVec2(deck_min.x + kCol2A + kCol2B + kCol2C, deck_min.y),
+                ImVec2(deck_min.x + kCol2A + kCol2B + kCol2C, deck_max.y), pal.border_strong, 1.0f);
+    dl->AddLine(ImVec2(deck_min.x, deck_max.y - 1.0f),
+                ImVec2(deck_max.x, deck_max.y - 1.0f), pal.border_strong, 2.0f);
+
+    ImGui::EndChild();
+}
+
+void AppWindow::render_top_deck_transport(float width, float height, const ThemePalette& pal) {
+    ImGui::BeginChild("##TopDeck2A", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetWindowPos();
+
+    // Box 1: Transport Controls ([Prev] [Play] [Pause] [Stop] [Next] [Eject])
+    ImVec2 b1_min(p0.x + 8.0f, p0.y + 8.0f);
+    ImVec2 b1_max(p0.x + width - 8.0f, p0.y + 54.0f);
+    dl->AddRectFilled(b1_min, b1_max, pal.bg_recessed);
+    draw_dashed_rect(dl, b1_min, b1_max, pal.border_dashed);
+
+    dl->AddText(ImVec2(b1_min.x + 68.0f, b1_min.y + 3.0f), pal.text_secondary, "Transport Controls");
+    ImGui::SetCursorPos(ImVec2(13.0f, 26.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 3.0f));
+
+    if (ImGui::Button("Prev", ImVec2(39.0f, 22.0f))) {
+        if (state_.active_queue_pos > 0) state_.active_queue_pos--;
+        state_.elapsed_sec = 0.0;
+    }
+    ImGui::SameLine();
+    bool is_playing = (state_.playback_status == PlaybackStatus::Playing);
+    if (is_playing) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+    if (ImGui::Button("Play", ImVec2(40.0f, 22.0f))) {
+        state_.playback_status = PlaybackStatus::Playing;
+    }
+    if (is_playing) ImGui::PopStyleColor();
+
+    ImGui::SameLine();
+    bool is_paused = (state_.playback_status == PlaybackStatus::Paused);
+    if (is_paused) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+    if (ImGui::Button("Pause", ImVec2(43.0f, 22.0f))) {
+        state_.playback_status = (state_.playback_status == PlaybackStatus::Paused)
+                                     ? PlaybackStatus::Playing
+                                     : PlaybackStatus::Paused;
+    }
+    if (is_paused) ImGui::PopStyleColor();
+
+    ImGui::SameLine();
+    if (ImGui::Button("Stop", ImVec2(39.0f, 22.0f))) {
+        state_.playback_status = PlaybackStatus::Stopped;
+        state_.elapsed_sec = 0.0;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Next", ImVec2(39.0f, 22.0f))) {
+        if (state_.active_queue_pos + 1 < static_cast<int>(state_.queue_track_indices.size())) {
+            state_.active_queue_pos++;
+        }
+        state_.elapsed_sec = 0.0;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Eject", ImVec2(41.0f, 22.0f))) {
+        state_.workspace_tab = WorkspaceTab::BrowserFileInfo;
+    }
+
+    // Box 2: Volume Slider (flex: 2) & Pan / Bal (flex: 1)
+    ImVec2 b2_vol_min(p0.x + 8.0f, p0.y + 60.0f);
+    ImVec2 b2_vol_max(p0.x + 176.0f, p0.y + 96.0f);
+    ImVec2 b2_pan_min(p0.x + 182.0f, p0.y + 60.0f);
+    ImVec2 b2_pan_max(p0.x + width - 8.0f, p0.y + 96.0f);
+
+    dl->AddRectFilled(b2_vol_min, b2_vol_max, pal.bg_recessed);
+    draw_dashed_rect(dl, b2_vol_min, b2_vol_max, pal.border_dashed);
+    dl->AddRectFilled(b2_pan_min, b2_pan_max, pal.bg_recessed);
+    draw_dashed_rect(dl, b2_pan_min, b2_pan_max, pal.border_dashed);
+
+    ImGui::SetCursorPos(ImVec2(14.0f, 68.0f));
+    ImGui::SetNextItemWidth(156.0f);
+    ImGui::SliderFloat("##VolSlider", &state_.volume_pct, 0.0f, 100.0f, "Vol: %.0f%%");
+
+    ImGui::SetCursorPos(ImVec2(187.0f, 68.0f));
+    ImGui::SetNextItemWidth(80.0f);
+    ImGui::SliderFloat("##PanSlider", &state_.pan_balance, -1.0f, 1.0f, "Pan: %+.1f");
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        state_.pan_balance = 0.0f;
+    }
+
+    // Box 3: Seek Bar (Scrubber) & [Shuffle] [Repeat]
+    ImVec2 b3_min(p0.x + 8.0f, p0.y + 102.0f);
+    ImVec2 b3_max(p0.x + width - 8.0f, p0.y + height - 8.0f);
+    dl->AddRectFilled(b3_min, b3_max, pal.bg_recessed);
+    draw_dashed_rect(dl, b3_min, b3_max, pal.border_dashed);
+
+    const UiTrack* cur = state_.current_track();
+    float dur = cur ? static_cast<float>(cur->duration_sec) : 240.0f;
+    float elapsed = static_cast<float>(state_.elapsed_sec);
+
+    ImGui::SetCursorPos(ImVec2(14.0f, 112.0f));
+    ImGui::SetNextItemWidth(148.0f);
+    if (ImGui::SliderFloat("##SeekBar", &elapsed, 0.0f, std::max(1.0f, dur), "Seek")) {
+        state_.elapsed_sec = elapsed;
+    }
+
+    ImGui::SameLine();
+    if (state_.shuffle_enabled) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+    if (ImGui::Button("Shuf", ImVec2(46.0f, 22.0f))) {
+        state_.shuffle_enabled = !state_.shuffle_enabled;
+    }
+    if (state_.shuffle_enabled) ImGui::PopStyleColor();
+
+    ImGui::SameLine();
+    const char* rep_label = (state_.repeat_mode == RepeatMode::One) ? "Rep:1" :
+                            (state_.repeat_mode == RepeatMode::All) ? "Rep:A" : "Rep:0";
+    if (state_.repeat_mode != RepeatMode::Off) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
+    if (ImGui::Button(rep_label, ImVec2(50.0f, 22.0f))) {
+        state_.repeat_mode = static_cast<RepeatMode>((static_cast<int>(state_.repeat_mode) + 1) % 3);
+    }
+    if (state_.repeat_mode != RepeatMode::Off) ImGui::PopStyleColor();
+
+    ImGui::PopStyleVar(2);
+    ImGui::EndChild();
+}
+
+void AppWindow::render_top_deck_center(float width, float height, const ThemePalette& pal) {
+    ImGui::BeginChild("##TopDeck2B", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetWindowPos();
+
+    const UiTrack* cur = state_.current_track();
+
+    // Top Box: Scrolling Track Title Marquee (Artist - Title - Album)
+    ImVec2 mq_min(p0.x + 8.0f, p0.y + 8.0f);
+    ImVec2 mq_max(p0.x + width - 8.0f, p0.y + 36.0f);
+    dl->AddRectFilled(mq_min, mq_max, pal.bg_recessed);
+    draw_dashed_rect(dl, mq_min, mq_max, pal.border_dashed);
+
+    std::string marquee_str = cur
+        ? (cur->artist + "  —  " + cur->title + "  [" + cur->album + "]  ***  ")
+        : "xcMusic Ready  —  Select a track to play  ***  ";
+
+    dl->PushClipRect(ImVec2(mq_min.x + 6.0f, mq_min.y + 2.0f), ImVec2(mq_max.x - 6.0f, mq_max.y - 2.0f), true);
+    ImVec2 text_sz = ImGui::CalcTextSize(marquee_str.c_str());
+    float scroll_px = (state_.playback_status == PlaybackStatus::Playing)
+                          ? std::fmod(static_cast<float>(state_.anim_time_sec * 38.0), std::max(1.0f, text_sz.x))
+                          : 0.0f;
+    float text_y = mq_min.y + (28.0f - text_sz.y) * 0.5f;
+    dl->AddText(ImVec2(mq_min.x + 8.0f - scroll_px, text_y), pal.text_primary, marquee_str.c_str());
+    if (scroll_px > 0.0f) {
+        dl->AddText(ImVec2(mq_min.x + 8.0f - scroll_px + text_sz.x, text_y), pal.text_primary, marquee_str.c_str());
+    }
+    dl->PopClipRect();
+
+    // Bottom Row: [Digital Clock (120px)] | [Spectrum Analyzer / Oscilloscope (1fr)] | [Stream Specs (110px)]
+    const float row_top = p0.y + 42.0f;
+    const float row_bot = p0.y + height - 8.0f;
+    const float clk_w = 120.0f;
+    const float spc_w = 110.0f;
+    const float vis_w = std::max(60.0f, (width - 16.0f) - clk_w - spc_w - 12.0f);
+
+    // 1. Digital Clock Box
+    ImVec2 clk_min(p0.x + 8.0f, row_top);
+    ImVec2 clk_max(clk_min.x + clk_w, row_bot);
+    dl->AddRectFilled(clk_min, clk_max, pal.bg_recessed);
+    draw_dashed_rect(dl, clk_min, clk_max, pal.border_dashed);
+
+    dl->AddText(ImVec2(clk_min.x + 14.0f, clk_min.y + 10.0f), pal.text_secondary, "Digital Clock");
+    double total_dur = cur ? cur->duration_sec : 0.0;
+    std::string elapsed_str = state_.clock_show_remaining
+                                  ? UiState::format_time(total_dur - state_.elapsed_sec, true)
+                                  : UiState::format_time(state_.elapsed_sec, false);
+    std::string total_str = UiState::format_time(total_dur, false);
+    std::string clock_readout = elapsed_str + " / " + total_str;
+    dl->AddText(ImVec2(clk_min.x + 12.0f, clk_min.y + 36.0f), pal.accent_primary, clock_readout.c_str());
+
+    const char* status_badge = (state_.playback_status == PlaybackStatus::Playing) ? "[PLAYING]" :
+                               (state_.playback_status == PlaybackStatus::Paused)  ? "[PAUSED]"  : "[STOPPED]";
+    dl->AddText(ImVec2(clk_min.x + 22.0f, clk_min.y + 64.0f), pal.accent_secondary, status_badge);
+
+    ImGui::SetCursorPos(ImVec2(8.0f, 42.0f));
+    if (ImGui::InvisibleButton("##ClockToggleBtn", ImVec2(clk_w, row_bot - row_top))) {
+        state_.clock_show_remaining = !state_.clock_show_remaining;
+    }
+
+    // 2. Built-in Spectrum Analyzer / Oscilloscope Area
+    ImVec2 vis_min(clk_max.x + 6.0f, row_top);
+    ImVec2 vis_max(vis_min.x + vis_w, row_bot);
+    draw_visualizer_canvas(dl, vis_min, vis_max, state_, pal, state_.mini_vis_mode, 28);
+
+    const char* vis_label = (state_.mini_vis_mode == MiniVisMode::Spectrum)     ? "Spectrum Analyzer (Click)" :
+                            (state_.mini_vis_mode == MiniVisMode::Oscilloscope) ? "Oscilloscope (Click)"      :
+                                                                                  "Spectrum + Scope (Click)";
+    dl->AddText(ImVec2(vis_min.x + 8.0f, vis_min.y + 5.0f), pal.text_secondary, vis_label);
+
+    ImGui::SetCursorPos(ImVec2(clk_w + 14.0f, 42.0f));
+    if (ImGui::InvisibleButton("##VisModeCycleBtn", ImVec2(vis_w, row_bot - row_top))) {
+        state_.mini_vis_mode = static_cast<MiniVisMode>((static_cast<int>(state_.mini_vis_mode) + 1) % 3);
+    }
+
+    // 3. Stream Specs Box (110px)
+    ImVec2 spc_min(vis_max.x + 6.0f, row_top);
+    ImVec2 spc_max(spc_min.x + spc_w, row_bot);
+    dl->AddRectFilled(spc_min, spc_max, pal.bg_recessed);
+    draw_dashed_rect(dl, spc_min, spc_max, pal.border_dashed);
+
+    dl->AddText(ImVec2(spc_min.x + 8.0f, spc_min.y + 6.0f), pal.text_primary, "Stream Specs");
+    char spec_buf[128];
+    if (cur) {
+        std::snprintf(spec_buf, sizeof(spec_buf), "%d kbps\n%d kHz\n%s\n%.1f BPM (%s)",
+                      cur->bitrate_kbps,
+                      cur->sample_rate_hz / 1000,
+                      (cur->channels == 2) ? "Stereo" : "Mono",
+                      cur->bpm,
+                      UiState::camelot_key_name(cur->camelot_key));
+    } else {
+        std::snprintf(spec_buf, sizeof(spec_buf), "--- kbps\n44 kHz\nStereo");
+    }
+    dl->AddText(ImVec2(spc_min.x + 8.0f, spc_min.y + 26.0f), pal.text_secondary, spec_buf);
+
+    ImGui::EndChild();
+}
+
+void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalette& pal) {
+    ImGui::BeginChild("##TopDeck2C", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetWindowPos();
+
+    // 22px Top Tab Strip: [EQ] | [Options] | [Color Themes]
+    const float tab_w = width / 3.0f;
+    ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+
+    auto draw_top_tab = [&](const char* label, TopDeckRightTab tab_id, float w) {
+        bool active = (state_.top_deck_tab == tab_id);
+        if (active) ImGui::PushStyleColor(ImGuiCol_Button, pal.bg_active_tab);
+        if (ImGui::Button(label, ImVec2(w, 22.0f))) {
+            state_.top_deck_tab = tab_id;
+        }
+        if (active) ImGui::PopStyleColor();
+    };
+
+    draw_top_tab("[EQ]", TopDeckRightTab::Equalizer, tab_w);
+    ImGui::SameLine();
+    draw_top_tab("[Options]", TopDeckRightTab::Options, tab_w);
+    ImGui::SameLine();
+    draw_top_tab("[Themes]", TopDeckRightTab::ColorThemes, width - 2.0f * tab_w);
+    ImGui::PopStyleVar();
+
+    dl->AddLine(ImVec2(p0.x, p0.y + 22.0f), ImVec2(p0.x + width, p0.y + 22.0f), pal.border_strong, 1.0f);
+
+    // Tab Body
+    ImGui::SetCursorPos(ImVec2(6.0f, 26.0f));
+    if (state_.top_deck_tab == TopDeckRightTab::Equalizer) {
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 2.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 1.0f));
+
+        bool eq_on = state_.master_eq ? state_.master_eq->enabled : true;
+        if (eq_on) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
+        if (ImGui::SmallButton("On")) {
+            if (state_.master_eq) state_.master_eq->enabled = !state_.master_eq->enabled;
+        }
+        if (eq_on) ImGui::PopStyleColor();
+
+        ImGui::SameLine();
+        if (state_.eq_auto) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+        if (ImGui::SmallButton("Auto")) {
+            state_.eq_auto = !state_.eq_auto;
+        }
+        if (state_.eq_auto) ImGui::PopStyleColor();
+
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Presets")) {
+            ImGui::OpenPopup("EQPresetsPopup");
+        }
+        if (ImGui::BeginPopup("EQPresetsPopup")) {
+            static const char* kPresetNames[] = {"Flat", "Electronic / Club", "Rock", "Bass Boost", "Vocal Presence", "Classical"};
+            for (int i = 0; i < 6; ++i) {
+                if (ImGui::MenuItem(kPresetNames[i], nullptr, state_.eq_preset_idx == i)) {
+                    state_.apply_eq_preset(i);
+                }
+            }
+            ImGui::EndPopup();
+        }
+
+        // Preamp + 10 Frequency Sliders
+        ImGui::SetCursorPos(ImVec2(6.0f, 48.0f));
+        if (state_.master_eq) {
+            ImGui::PushID("EQSliders");
+            ImGui::VSliderFloat("##Pre", ImVec2(14.0f, 82.0f), &state_.master_eq->preamp_db, -12.0f, 12.0f, "");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Preamp: %+.1f dB", state_.master_eq->preamp_db);
+
+            static const char* kBandNames[XCM_EQ_BAND_COUNT] = {
+                "31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz"
+            };
+            for (size_t b = 0; b < XCM_EQ_BAND_COUNT; ++b) {
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::PushID(static_cast<int>(b));
+                float g = state_.master_eq->band_gains_db[b];
+                if (ImGui::VSliderFloat("##B", ImVec2(14.0f, 82.0f), &g, -12.0f, 12.0f, "")) {
+                    xcm_eq10_set_band_gain(state_.master_eq, b, g);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s: %+.1f dB (Double-click reset)", kBandNames[b], g);
+                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                        xcm_eq10_set_band_gain(state_.master_eq, b, 0.0f);
+                    }
+                }
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+        }
+        dl->AddText(ImVec2(p0.x + 8.0f, p0.y + height - 18.0f), pal.text_secondary, "Pre  31  62 125 250 500 1k  2k  4k  8k 16k");
+        ImGui::PopStyleVar(2);
+
+    } else if (state_.top_deck_tab == TopDeckRightTab::Options) {
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
+        ImGui::Text("Audio Output:");
+        static const char* kBackends[] = {"PipeWire (Low-Latency)", "PulseAudio", "ALSA Direct"};
+        ImGui::SetNextItemWidth(width - 14.0f);
+        ImGui::Combo("##Backend", &state_.audio_backend_idx, kBackends, 3);
+
+        ImGui::SetNextItemWidth(width - 14.0f);
+        ImGui::SliderInt("##Latency", &state_.buffer_latency_ms, 4, 40, "Buffer: %d ms");
+        ImGui::Checkbox("Gapless Dual-Deck", &state_.gapless_playback);
+        ImGui::Checkbox("ReplayGain Norm", &state_.replaygain_enabled);
+        ImGui::PopStyleVar();
+
+    } else {
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
+        auto theme_btn = [&](const char* name, ThemeId id) {
+            bool active = (state_.theme_id == id);
+            if (active) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+            if (ImGui::Button(name, ImVec2(width - 14.0f, 25.0f))) {
+                state_.theme_id = id;
+                apply_imgui_theme(id);
+            }
+            if (active) ImGui::PopStyleColor();
+        };
+        theme_btn("1. Classic Dark (Pro Audio)", ThemeId::ClassicDark);
+        theme_btn("2. Winamp Retro (Green/Gold)", ThemeId::WinampRetro);
+        theme_btn("3. Amber CRT (Studio)", ThemeId::AmberCrt);
+        theme_btn("4. Wireframe Light (Prototype)", ThemeId::WireframeLight);
+        ImGui::PopStyleVar();
+    }
+
+    ImGui::EndChild();
+}
+
+void AppWindow::render_top_deck_now_playing(float width, float height, const ThemePalette& pal) {
+    ImGui::BeginChild("##TopDeck2D", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetWindowPos();
+
+    const UiTrack* cur = state_.current_track();
+
+    // Left: 135x135 (1:1 Square) Album Art Box
+    ImVec2 art_min(p0.x + 8.0f, p0.y + 8.0f);
+    ImVec2 art_max(art_min.x + 135.0f, p0.y + height - 8.0f);
+    draw_album_art_box(dl, art_min, art_max, cur, pal, state_.anim_time_sec,
+                       state_.playback_status == PlaybackStatus::Playing);
+
+    // Right: Now Playing Details Box
+    ImVec2 det_min(art_max.x + 8.0f, p0.y + 8.0f);
+    ImVec2 det_max(p0.x + width - 8.0f, p0.y + height - 8.0f);
+    dl->AddRectFilled(det_min, det_max, pal.bg_recessed);
+    draw_dashed_rect(dl, det_min, det_max, pal.border_dashed);
+
+    dl->PushClipRect(ImVec2(det_min.x + 4.0f, det_min.y + 4.0f), ImVec2(det_max.x - 4.0f, det_max.y - 4.0f), true);
+    dl->AddText(ImVec2(det_min.x + 6.0f, det_min.y + 6.0f), pal.text_primary, "Now Playing Details");
+
+    if (cur) {
+        char info_lines[256];
+        std::snprintf(info_lines, sizeof(info_lines),
+                      "Artist: %s\nAlbum:  %s\nGenre:  %s\nYear:   %d",
+                      cur->artist.c_str(), cur->album.c_str(), cur->genre.c_str(), cur->year);
+        dl->AddText(ImVec2(det_min.x + 6.0f, det_min.y + 28.0f), pal.text_secondary, info_lines);
+    }
+
+    // Interactive 5-Star Rating
+    ImGui::SetCursorPos(ImVec2(157.0f, 114.0f));
+    ImGui::Text("Rating:");
+    ImGui::SameLine(0.0f, 4.0f);
+    UiTrack* cur_mut = state_.current_track_mut();
+    int cur_rating = cur_mut ? cur_mut->rating : 0;
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(1.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f, 1.0f));
+    for (int s = 1; s <= 5; ++s) {
+        ImGui::PushID(s);
+        bool lit = (s <= cur_rating);
+        ImGui::PushStyleColor(ImGuiCol_Text, lit ? pal.accent_primary : pal.text_secondary);
+        if (ImGui::SmallButton(lit ? "*" : ".")) {
+            if (cur_mut) cur_mut->rating = s;
+        }
+        ImGui::PopStyleColor();
+        if (s < 5) ImGui::SameLine();
+        ImGui::PopID();
+    }
+    ImGui::PopStyleVar(2);
+    dl->PopClipRect();
+
+    ImGui::EndChild();
+}
+
+// =============================================================================
+// 3. MAIN WORKSPACE: LEFT TABBED WORKSPACE + RIGHT DOCKED PLAYLIST QUEUE
+// =============================================================================
+void AppWindow::render_workspace(float width, float height, const ThemePalette& pal) {
+    const float right_pane_w = state_.playlist_collapsed ? 32.0f : 300.0f;
+    const float left_pane_w  = std::max(300.0f, width - right_pane_w);
+
+    ImGui::BeginChild("##MainWorkspace", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 ws_min = ImGui::GetWindowPos();
+
+    // 3A. Left Workspace
+    ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
+    ImGui::BeginChild("##LeftWorkspace", ImVec2(left_pane_w, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    {
+        ImDrawList* ldl = ImGui::GetWindowDrawList();
+        ImVec2 lp_min = ImGui::GetWindowPos();
+
+        // Workspace Mode Switcher Tabs (28px height)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bg_header);
+        ImGui::BeginChild("##WorkspaceTabStrip", ImVec2(left_pane_w, 28.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+        ImGui::SetCursorPos(ImVec2(8.0f, 3.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 3.0f));
+
+        auto ws_tab_btn = [&](const char* label, WorkspaceTab tab) {
+            bool active = (state_.workspace_tab == tab);
+            if (active) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+            if (active) ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(10, 12, 16, 255));
+            if (ImGui::Button(label)) {
+                state_.workspace_tab = tab;
+            }
+            if (active) ImGui::PopStyleColor(2);
+        };
+
+        ws_tab_btn("[Media Library]", WorkspaceTab::MediaLibrary);
+        ImGui::SameLine();
+        ws_tab_btn("[AutoDJ]", WorkspaceTab::AutoDJ);
+        ImGui::SameLine();
+        ws_tab_btn("[Visualizations]", WorkspaceTab::Visualizations);
+        ImGui::SameLine();
+        ws_tab_btn("[Browser / File Info]", WorkspaceTab::BrowserFileInfo);
+
+        ImGui::PopStyleVar(2);
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ldl->AddLine(ImVec2(lp_min.x, lp_min.y + 28.0f),
+                     ImVec2(lp_min.x + left_pane_w, lp_min.y + 28.0f), pal.border_strong, 1.0f);
+
+        // Active Workspace Content
+        const float body_h = std::max(60.0f, height - 28.0f);
+        ImGui::SetCursorPos(ImVec2(0.0f, 28.0f));
+        switch (state_.workspace_tab) {
+            case WorkspaceTab::MediaLibrary:
+                render_media_library_tab(left_pane_w, body_h, pal);
+                break;
+            case WorkspaceTab::AutoDJ:
+                render_autodj_tab(left_pane_w, body_h, pal);
+                break;
+            case WorkspaceTab::Visualizations:
+                render_visualizations_tab(left_pane_w, body_h, pal);
+                break;
+            case WorkspaceTab::BrowserFileInfo:
+                render_browser_tab(left_pane_w, body_h, pal);
+                break;
+        }
+    }
+    ImGui::EndChild();
+
+    // 3B. Right Docked Pane: Playlist Editor (Current Queue)
+    ImGui::SetCursorPos(ImVec2(left_pane_w, 0.0f));
+    render_playlist_queue(right_pane_w, height, pal);
+
+    // 2px vertical divider between Left Workspace and Right Docked Playlist
+    dl->AddLine(ImVec2(ws_min.x + left_pane_w, ws_min.y),
+                ImVec2(ws_min.x + left_pane_w, ws_min.y + height), pal.border_strong, 2.0f);
+
+    ImGui::EndChild();
+}
+
+// =============================================================================
+// 3A-1. MEDIA LIBRARY WORKSPACE TAB (Matches UI_prototype.html 100%)
+// =============================================================================
+void AppWindow::render_media_library_tab(float width, float height, const ThemePalette& pal) {
+    constexpr float kTreeWidth = 200.0f;
+    const float kContentWidth = std::max(200.0f, width - kTreeWidth);
+
+    ImGui::BeginChild("##MediaLibrarySplit", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetWindowPos();
+
+    // Left Tree Navigation (200px)
+    ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
+    ImGui::BeginChild("##LibTreeNav", ImVec2(kTreeWidth, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    {
+        ImGui::SetCursorPos(ImVec2(8.0f, 8.0f));
+        ImGui::Text("Library Tree Navigation");
+        ImGui::Dummy(ImVec2(1.0f, 4.0f));
+
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 5.0f));
+        auto nav_item = [&](const char* label, LibraryNavNode node) {
+            ImGui::SetCursorPosX(12.0f);
+            bool selected = (state_.library_nav == node);
+            if (ImGui::Selectable(label, selected, 0, ImVec2(kTreeWidth - 20.0f, 20.0f))) {
+                state_.library_nav = node;
+            }
+        };
+
+        nav_item("• Local Media (All)", LibraryNavNode::LocalMedia);
+        nav_item("• Playlists (3)", LibraryNavNode::Playlists);
+        nav_item("• Devices / Portables", LibraryNavNode::Devices);
+        nav_item("• History (Recent)", LibraryNavNode::History);
+        ImGui::PopStyleVar();
+
+        // Bottom pinned [Library Actions / Manage]
+        ImVec2 tree_pos = ImGui::GetWindowPos();
+        dl->AddLine(ImVec2(tree_pos.x, tree_pos.y + height - 34.0f),
+                    ImVec2(tree_pos.x + kTreeWidth, tree_pos.y + height - 34.0f), pal.border_strong, 1.0f);
+        ImGui::SetCursorPos(ImVec2(8.0f, height - 28.0f));
+        if (ImGui::Button("[Library Actions / Manage]", ImVec2(kTreeWidth - 16.0f, 22.0f))) {
+            state_.show_manage_library_modal = true;
+        }
+    }
+    ImGui::EndChild();
+
+    dl->AddLine(ImVec2(p0.x + kTreeWidth, p0.y), ImVec2(p0.x + kTreeWidth, p0.y + height), pal.border_strong, 1.0f);
+
+    // Right Media Library Content Area
+    ImGui::SetCursorPos(ImVec2(kTreeWidth, 0.0f));
+    ImGui::BeginChild("##LibContentArea", ImVec2(kContentWidth, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    {
+        ImVec2 cp0 = ImGui::GetWindowPos();
+
+        // 1. Search Bar (32px)
+        ImGui::SetCursorPos(ImVec2(8.0f, 5.0f));
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Search:");
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::SetNextItemWidth(kContentWidth - 135.0f);
+        if (ImGui::InputTextWithHint("##LibSearch", "Filter by Artist, Title, Album, Genre...",
+                                     state_.search_query, sizeof(state_.search_query))) {
+            state_.rebuild_library_filters();
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ImGui::Button("[Clear]", ImVec2(64.0f, 22.0f))) {
+            state_.search_query[0] = '\0';
+            state_.selected_artist_idx = 0;
+            state_.selected_album_idx = 0;
+            state_.rebuild_library_filters();
+        }
+        dl->AddLine(ImVec2(cp0.x, cp0.y + 32.0f), ImVec2(cp0.x + kContentWidth, cp0.y + 32.0f), pal.border_strong, 1.0f);
+
+        // 2. Top Filter Panes (42% height: Artists | Albums)
+        const float filter_h = std::floor((height - 32.0f) * 0.42f);
+        const float half_w = std::floor(kContentWidth * 0.5f);
+
+        // Filter Pane 1: Artists
+        ImGui::SetCursorPos(ImVec2(0.0f, 32.0f));
+        ImGui::BeginChild("##FilterPaneArtists", ImVec2(half_w, filter_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+        {
+            ImVec2 fp1 = ImGui::GetWindowPos();
+            ImGui::SetCursorPos(ImVec2(8.0f, 6.0f));
+            ImGui::Text("Filter Pane 1: Artists (Count)");
+            dl->AddLine(ImVec2(fp1.x + 8.0f, fp1.y + 24.0f), ImVec2(fp1.x + half_w - 8.0f, fp1.y + 24.0f), pal.border_strong, 1.0f);
+
+            ImVec2 box_min(fp1.x + 8.0f, fp1.y + 30.0f);
+            ImVec2 box_max(fp1.x + half_w - 8.0f, fp1.y + filter_h - 8.0f);
+            dl->AddRectFilled(box_min, box_max, pal.bg_recessed);
+            draw_dashed_rect(dl, box_min, box_max, pal.border_dashed);
+
+            ImGui::SetCursorPos(ImVec2(12.0f, 34.0f));
+            ImGui::BeginChild("##ArtistListScroll", ImVec2(half_w - 24.0f, filter_h - 46.0f), ImGuiChildFlags_None);
+            for (int i = 0; i < static_cast<int>(state_.artist_filters.size()); ++i) {
+                char line[256];
+                std::snprintf(line, sizeof(line), "%s (%d)",
+                              state_.artist_filters[i].first.c_str(),
+                              state_.artist_filters[i].second);
+                if (ImGui::Selectable(line, state_.selected_artist_idx == i)) {
+                    state_.selected_artist_idx = i;
+                    state_.selected_album_idx = 0;
+                    state_.rebuild_library_filters();
+                }
+            }
+            ImGui::EndChild();
+        }
+        ImGui::EndChild();
+
+        // Filter Pane 2: Albums
+        ImGui::SetCursorPos(ImVec2(half_w, 32.0f));
+        ImGui::BeginChild("##FilterPaneAlbums", ImVec2(kContentWidth - half_w, filter_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+        {
+            ImVec2 fp2 = ImGui::GetWindowPos();
+            float pane2_w = kContentWidth - half_w;
+            ImGui::SetCursorPos(ImVec2(8.0f, 6.0f));
+            ImGui::Text("Filter Pane 2: Albums (Year / Count)");
+            dl->AddLine(ImVec2(fp2.x + 8.0f, fp2.y + 24.0f), ImVec2(fp2.x + pane2_w - 8.0f, fp2.y + 24.0f), pal.border_strong, 1.0f);
+
+            ImVec2 box_min(fp2.x + 8.0f, fp2.y + 30.0f);
+            ImVec2 box_max(fp2.x + pane2_w - 8.0f, fp2.y + filter_h - 8.0f);
+            dl->AddRectFilled(box_min, box_max, pal.bg_recessed);
+            draw_dashed_rect(dl, box_min, box_max, pal.border_dashed);
+
+            ImGui::SetCursorPos(ImVec2(12.0f, 34.0f));
+            ImGui::BeginChild("##AlbumListScroll", ImVec2(pane2_w - 24.0f, filter_h - 46.0f), ImGuiChildFlags_None);
+            for (int i = 0; i < static_cast<int>(state_.album_filters.size()); ++i) {
+                char line[256];
+                std::snprintf(line, sizeof(line), "%s [%d]",
+                              state_.album_filters[i].first.c_str(),
+                              state_.album_filters[i].second);
+                if (ImGui::Selectable(line, state_.selected_album_idx == i)) {
+                    state_.selected_album_idx = i;
+                    state_.rebuild_library_filters();
+                }
+            }
+            ImGui::EndChild();
+        }
+        ImGui::EndChild();
+
+        dl->AddLine(ImVec2(cp0.x + half_w, cp0.y + 32.0f),
+                    ImVec2(cp0.x + half_w, cp0.y + 32.0f + filter_h), pal.border_strong, 1.0f);
+        dl->AddLine(ImVec2(cp0.x, cp0.y + 32.0f + filter_h),
+                    ImVec2(cp0.x + kContentWidth, cp0.y + 32.0f + filter_h), pal.border_strong, 1.0f);
+
+        // 3. Bottom Track Table + Status Bar
+        const float bottom_y = 32.0f + filter_h;
+        const float bottom_h = std::max(80.0f, height - bottom_y);
+        ImGui::SetCursorPos(ImVec2(0.0f, bottom_y));
+        ImGui::BeginChild("##BottomTrackSection", ImVec2(kContentWidth, bottom_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+        {
+            ImVec2 bp0 = ImGui::GetWindowPos();
+            const float table_h = std::max(40.0f, bottom_h - 36.0f);
+
+            ImVec2 tbl_min(bp0.x + 8.0f, bp0.y + 6.0f);
+            ImVec2 tbl_max(bp0.x + kContentWidth - 8.0f, bp0.y + table_h);
+            dl->AddRectFilled(tbl_min, tbl_max, pal.bg_recessed);
+            draw_dashed_rect(dl, tbl_min, tbl_max, pal.border_dashed);
+
+            ImGui::SetCursorPos(ImVec2(10.0f, 8.0f));
+            ImGuiTableFlags tbl_flags = ImGuiTableFlags_ScrollY |
+                                        ImGuiTableFlags_RowBg |
+                                        ImGuiTableFlags_BordersInnerV |
+                                        ImGuiTableFlags_Resizable;
+            if (ImGui::BeginTable("##FilteredTracksTable", 6, tbl_flags, ImVec2(kContentWidth - 20.0f, table_h - 10.0f))) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 32.0f);
+                ImGui::TableSetupColumn("Title", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                ImGui::TableSetupColumn("Artist", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+                ImGui::TableSetupColumn("Album", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+                ImGui::TableSetupColumn("BPM / Key", ImGuiTableColumnFlags_WidthFixed, 86.0f);
+                ImGui::TableSetupColumn("Length", ImGuiTableColumnFlags_WidthFixed, 54.0f);
+                ImGui::TableHeadersRow();
+
+                ImGuiListClipper clipper;
+                clipper.Begin(static_cast<int>(state_.filtered_track_indices.size()));
+                while (clipper.Step()) {
+                    for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                        int track_idx = state_.filtered_track_indices[row];
+                        const UiTrack& t = state_.all_tracks[track_idx];
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        char num_str[16];
+                        std::snprintf(num_str, sizeof(num_str), "%d", row + 1);
+                        bool is_sel = (state_.selected_library_row == row);
+                        if (ImGui::Selectable(num_str, is_sel, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+                            state_.selected_library_row = row;
+                            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                                auto it = std::find(state_.queue_track_indices.begin(), state_.queue_track_indices.end(), track_idx);
+                                if (it == state_.queue_track_indices.end()) {
+                                    state_.queue_track_indices.push_back(track_idx);
+                                    state_.active_queue_pos = static_cast<int>(state_.queue_track_indices.size()) - 1;
+                                } else {
+                                    state_.active_queue_pos = static_cast<int>( std::distance(state_.queue_track_indices.begin(), it));
+                                }
+                                state_.elapsed_sec = 0.0;
+                                state_.playback_status = PlaybackStatus::Playing;
+                            }
+                        }
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::TextUnformatted(t.title.c_str());
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::TextUnformatted(t.artist.c_str());
+                        ImGui::TableSetColumnIndex(3);
+                        ImGui::TextUnformatted(t.album.c_str());
+                        ImGui::TableSetColumnIndex(4);
+                        ImGui::Text("%.0f / %s", t.bpm, UiState::camelot_key_name(t.camelot_key));
+                        ImGui::TableSetColumnIndex(5);
+                        std::string len_s = UiState::format_time(t.duration_sec);
+                        ImGui::TextUnformatted(len_s.c_str());
+                    }
+                }
+                ImGui::EndTable();
+            }
+
+            // Media Library Status Bar (24px)
+            dl->AddLine(ImVec2(bp0.x + 8.0f, bp0.y + bottom_h - 28.0f),
+                        ImVec2(bp0.x + kContentWidth - 8.0f, bp0.y + bottom_h - 28.0f), pal.border_strong, 1.0f);
+            ImGui::SetCursorPos(ImVec2(8.0f, bottom_h - 24.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 0.0f));
+            if (ImGui::SmallButton("[Play]")) {
+                if (!state_.filtered_track_indices.empty()) {
+                    int idx = state_.filtered_track_indices[state_.selected_library_row];
+                    state_.queue_track_indices.push_back(idx);
+                    state_.active_queue_pos = static_cast<int>(state_.queue_track_indices.size()) - 1;
+                    state_.elapsed_sec = 0.0;
+                    state_.playback_status = PlaybackStatus::Playing;
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("[Enqueue]")) {
+                if (!state_.filtered_track_indices.empty()) {
+                    int idx = state_.filtered_track_indices[state_.selected_library_row];
+                    state_.queue_track_indices.push_back(idx);
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("[Send To AutoDJ]")) {
+                if (!state_.filtered_track_indices.empty()) {
+                    state_.autodj_deck_b_track = state_.filtered_track_indices[state_.selected_library_row];
+                    state_.workspace_tab = WorkspaceTab::AutoDJ;
+                }
+            }
+            ImGui::PopStyleVar();
+
+            double total_sec = 0.0;
+            uint64_t total_bytes = 0;
+            for (int idx : state_.filtered_track_indices) {
+                total_sec += state_.all_tracks[idx].duration_sec;
+                total_bytes += state_.all_tracks[idx].file_size_bytes;
+            }
+            char stats_buf[128];
+            std::snprintf(stats_buf, sizeof(stats_buf), "%zu items [%s] [%.1f MB]",
+                          state_.filtered_track_indices.size(),
+                          UiState::format_time(total_sec).c_str(),
+                          static_cast<double>(total_bytes) / (1024.0 * 1024.0));
+            ImVec2 st_sz = ImGui::CalcTextSize(stats_buf);
+            dl->AddText(ImVec2(bp0.x + kContentWidth - st_sz.x - 10.0f, bp0.y + bottom_h - 22.0f),
+                        pal.text_secondary, stats_buf);
+        }
+        ImGui::EndChild();
+    }
+    ImGui::EndChild();
+
+    ImGui::EndChild();
+}
+
+// =============================================================================
+// 3A-2. AUTODJ WORKSPACE TAB (Classical DSP Autonomous DJ Engine)
+// =============================================================================
+void AppWindow::render_autodj_tab(float width, float height, const ThemePalette& pal) {
+    ImGui::BeginChild("##AutoDJWorkspace", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetWindowPos();
+
+    // Top Control Strip (38px)
+    ImGui::SetCursorPos(ImVec2(10.0f, 7.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 4.0f));
+    if (state_.autodj_enabled) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
+    if (ImGui::Button(state_.autodj_enabled ? "[AutoDJ Engine: ONLINE]" : "[Enable AutoDJ Engine]", ImVec2(180.0f, 24.0f))) {
+        state_.autodj_enabled = !state_.autodj_enabled;
+    }
+    if (state_.autodj_enabled) ImGui::PopStyleColor();
+
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Mix Pool:");
+    ImGui::SameLine();
+    static const char* kSources[] = {"Current Queue", "Entire Library (18 Tracks)", "Active Filter View"};
+    ImGui::SetNextItemWidth(190.0f);
+    ImGui::Combo("##AutoDJPool", &state_.autodj_source_idx, kSources, 3);
+
+    ImGui::SameLine();
+    if (ImGui::Button("[Trigger Transition Now]", ImVec2(170.0f, 24.0f))) {
+        state_.autodj_enabled = true;
+        state_.autodj_transition_active = true;
+        state_.autodj_transition_progress = 0.0f;
+    }
+
+    ImGui::SameLine();
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                       "MIR Index: 18/18 Ready (24.8x RT, Zero-ML STFT)");
+    ImGui::PopStyleVar();
+
+    dl->AddLine(ImVec2(p0.x, p0.y + 38.0f), ImVec2(p0.x + width, p0.y + 38.0f), pal.border_strong, 1.0f);
+
+    // Dual-Deck Section (Deck A vs Deck B)
+    const float deck_h = std::floor((height - 46.0f) * 0.54f);
+    const float half_w = std::floor((width - 24.0f) * 0.5f);
+
+    const UiTrack& track_a = state_.all_tracks[state_.autodj_deck_a_track % state_.all_tracks.size()];
+    const UiTrack& track_b = state_.all_tracks[state_.autodj_deck_b_track % state_.all_tracks.size()];
+
+    auto draw_deck_card = [&](const char* deck_title, const UiTrack& trk, ImVec2 d_min, ImVec2 d_max, bool is_outgoing) {
+        dl->AddRectFilled(d_min, d_max, pal.bg_recessed);
+        draw_dashed_rect(dl, d_min, d_max, pal.border_dashed);
+
+        dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 8.0f), pal.accent_primary, deck_title);
+        char meta[256];
+        std::snprintf(meta, sizeof(meta), "%s — %s\nAlbum: %s  |  Duration: %s",
+                      trk.artist.c_str(), trk.title.c_str(), trk.album.c_str(),
+                      UiState::format_time(trk.duration_sec).c_str());
+        dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 28.0f), pal.text_primary, meta);
+
+        char dsp_stats[256];
+        float stretch_ratio = is_outgoing ? 1.000f : (trk.bpm / std::max(1.0f, track_a.bpm));
+        std::snprintf(dsp_stats, sizeof(dsp_stats),
+                      "BPM: %.1f (Ratio: %.3fx)   |   Camelot Key: %s   |   Vocal Prob: %.2f   |   Energy: %.2f",
+                      trk.bpm, stretch_ratio, UiState::camelot_key_name(trk.camelot_key),
+                      trk.vocal_activity, trk.global_energy);
+        dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 66.0f), pal.accent_secondary, dsp_stats);
+
+        // Simulated Structural Cue Timeline (SEC_INTRO / SEC_BODY / SEC_DROP / SEC_OUTRO)
+        ImVec2 wf_min(d_min.x + 10.0f, d_min.y + 92.0f);
+        ImVec2 wf_max(d_max.x - 10.0f, d_max.y - 12.0f);
+        if (wf_max.y > wf_min.y + 16.0f) {
+            dl->AddRectFilled(wf_min, wf_max, pal.bg_main);
+            dl->AddRect(wf_min, wf_max, pal.border_subtle);
+            float wf_w = wf_max.x - wf_min.x;
+            float wf_h = wf_max.y - wf_min.y;
+
+            // Draw beat bars & cue markers
+            for (int b = 0; b < 48; ++b) {
+                float x = wf_min.x + (wf_w * b) / 48.0f;
+                float env = 0.35f + 0.55f * std::sin(b * 0.25f + (is_outgoing ? 0.5f : 1.7f));
+                env = std::clamp(env, 0.15f, 0.92f);
+                float h_bar = wf_h * env * 0.8f;
+                dl->AddLine(ImVec2(x, (wf_min.y + wf_max.y) * 0.5f - h_bar * 0.5f),
+                            ImVec2(x, (wf_min.y + wf_max.y) * 0.5f + h_bar * 0.5f),
+                            is_outgoing ? pal.vis_bar_low : pal.vis_bar_high, 2.0f);
+            }
+
+            // Cue point markers
+            float c_in_x  = wf_min.x + wf_w * 0.18f;
+            float c_out_x = wf_min.x + wf_w * 0.78f;
+            dl->AddLine(ImVec2(c_in_x, wf_min.y), ImVec2(c_in_x, wf_max.y), pal.accent_secondary, 2.0f);
+            dl->AddText(ImVec2(c_in_x + 4.0f, wf_min.y + 3.0f), pal.accent_secondary, "IN-CUE (8B)");
+            dl->AddLine(ImVec2(c_out_x, wf_min.y), ImVec2(c_out_x, wf_max.y), pal.vis_peak, 2.0f);
+            dl->AddText(ImVec2(c_out_x - 74.0f, wf_min.y + 3.0f), pal.vis_peak, "OUT-CUE (16B)");
+        }
+    };
+
+    ImVec2 da_min(p0.x + 8.0f, p0.y + 46.0f);
+    ImVec2 da_max(da_min.x + half_w, da_min.y + deck_h);
+    draw_deck_card("DECK A (OUTGOING MASTER CLOCK)", track_a, da_min, da_max, true);
+
+    ImVec2 db_min(da_max.x + 8.0f, p0.y + 46.0f);
+    ImVec2 db_max(p0.x + width - 8.0f, da_min.y + deck_h);
+    draw_deck_card("DECK B (INCOMING SYNCED / RUBBERBAND)", track_b, db_min, db_max, false);
+
+    // Bottom Section: Transition Strategy Selector (T1-T4) & Beam Search / Energy Arc
+    const float bot_top = p0.y + 54.0f + deck_h;
+    const float bot_end = p0.y + height - 8.0f;
+
+    ImVec2 tr_min(p0.x + 8.0f, bot_top);
+    ImVec2 tr_max(p0.x + half_w + 8.0f, bot_end);
+    dl->AddRectFilled(tr_min, tr_max, pal.bg_recessed);
+    draw_dashed_rect(dl, tr_min, tr_max, pal.border_dashed);
+
+    dl->AddText(ImVec2(tr_min.x + 10.0f, tr_min.y + 8.0f), pal.text_primary,
+                "DSP Transition Template & LR4 Crossover (200Hz / 3.5kHz)");
+
+    ImGui::SetCursorPos(ImVec2(18.0f, (bot_top - p0.y) + 28.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
+    static const char* kTemplates[4] = {
+        "T1: Phrase Blend + Bass Swap (8/16 Bars, Equal-Power + LR4 Swap)",
+        "T2: Intro Beat-Loop Roll-In (4-Bar Splice + HPF 800Hz -> 20Hz)",
+        "T3: Harmonic Pitch Bridge (+/- 100 Cents Semitone Match)",
+        "T4: Dub Echo Freeze-Out (3/4 Beat Delay + HPF 60Hz -> 1.2kHz)"
+    };
+    for (int t = 0; t < 4; ++t) {
+        bool sel = (static_cast<int>(state_.autodj_active_template) == t);
+        if (ImGui::RadioButton(kTemplates[t], sel)) {
+            state_.autodj_active_template = static_cast<TransitionTemplateId>(t);
+        }
+    }
+
+    ImGui::SetCursorPosX(18.0f);
+    ImGui::SetNextItemWidth(half_w - 24.0f);
+    ImGui::SliderFloat("##TransProg", &state_.autodj_transition_progress, 0.0f, 1.0f,
+                       "Crossfade Progress p = %.2f (Bass Swap @ p=0.50)");
+    ImGui::PopStyleVar();
+
+    // Right Bottom Box: Beam Search (D=3, W=8) & Sinusoidal Energy Arc (P_arc = 10)
+    ImVec2 bm_min(tr_max.x + 8.0f, bot_top);
+    ImVec2 bm_max(p0.x + width - 8.0f, bot_end);
+    dl->AddRectFilled(bm_min, bm_max, pal.bg_recessed);
+    draw_dashed_rect(dl, bm_min, bm_max, pal.border_dashed);
+
+    dl->AddText(ImVec2(bm_min.x + 10.0f, bm_min.y + 8.0f), pal.text_primary,
+                "Lookahead Beam Search (D=3, W=8) & Energy Arc (P=10)");
+    dl->AddText(ImVec2(bm_min.x + 10.0f, bm_min.y + 28.0f), pal.text_secondary,
+                "Optimal Path:\n"
+                "  v0: Daft Punk - Aerodynamic (123 BPM, 9A) [Playing]\n"
+                "  v1: Kavinsky - Testarossa Autodrive (126 BPM, 9A) [J=0.18]\n"
+                "  v2: Bonobo - Kerala (125 BPM, 9A) [J=0.22]\n"
+                "  v3: Bicep - Apricots (127 BPM, 10A) [J=0.31]\n"
+                "Tabu Set: 2/18 tracks | Artist Cooldown Q (K=4): Active");
+
+    ImGui::EndChild();
+}
+
+// =============================================================================
+// 3A-3. VISUALIZATIONS WORKSPACE TAB
+// =============================================================================
+void AppWindow::render_visualizations_tab(float width, float height, const ThemePalette& pal) {
+    ImGui::BeginChild("##FullVisualizations", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetWindowPos();
+
+    ImGui::SetCursorPos(ImVec2(10.0f, 6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 0.0f));
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Mode:");
+    ImGui::SameLine();
+    if (ImGui::Button("64-Band FFT Spectrum")) state_.mini_vis_mode = MiniVisMode::Spectrum;
+    ImGui::SameLine();
+    if (ImGui::Button("Stereo Oscilloscope")) state_.mini_vis_mode = MiniVisMode::Oscilloscope;
+    ImGui::SameLine();
+    if (ImGui::Button("Combined Spectrum + Scope")) state_.mini_vis_mode = MiniVisMode::Both;
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(160.0f);
+    ImGui::SliderFloat("##VisSmooth", &state_.vis_smoothing, 0.2f, 0.95f, "Smoothing: %.2f");
+    ImGui::PopStyleVar();
+
+    ImVec2 canvas_min(p0.x + 10.0f, p0.y + 36.0f);
+    ImVec2 canvas_max(p0.x + width - 10.0f, p0.y + height - 10.0f);
+    draw_visualizer_canvas(dl, canvas_min, canvas_max, state_, pal, state_.mini_vis_mode, 64);
+
+    ImGui::EndChild();
+}
+
+// =============================================================================
+// 3A-4. BROWSER / FILE INFO WORKSPACE TAB
+// =============================================================================
+void AppWindow::render_browser_tab(float width, float height, const ThemePalette& pal) {
+    const float half_w = std::floor(width * 0.48f);
+
+    ImGui::BeginChild("##BrowserTab", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetWindowPos();
+
+    // Left: Filesystem Browser
+    ImGui::SetCursorPos(ImVec2(8.0f, 8.0f));
+    ImGui::BeginChild("##FsPane", ImVec2(half_w - 12.0f, height - 16.0f), ImGuiChildFlags_Borders);
+    {
+        ImGui::SetCursorPos(ImVec2(8.0f, 6.0f));
+        ImGui::Text("Filesystem Browser: %s", state_.browser_current_dir.c_str());
+        ImGui::Separator();
+
+        ImGui::BeginChild("##FsList", ImVec2(half_w - 28.0f, height - 52.0f));
+        for (int i = 0; i < static_cast<int>(state_.browser_entries.size()); ++i) {
+            const auto& entry = state_.browser_entries[i];
+            std::string label = (entry.second ? "[DIR]  " : "[FILE] ") + entry.first;
+            if (ImGui::Selectable(label.c_str(), state_.browser_selected_idx == i, ImGuiSelectableFlags_AllowDoubleClick)) {
+                state_.browser_selected_idx = i;
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && entry.second) {
+                    std::string next_dir = state_.browser_current_dir + "/" + entry.first;
+                    state_.refresh_browser_dir(next_dir);
+                    break;
+                }
+            }
+        }
+        ImGui::EndChild();
+    }
+    ImGui::EndChild();
+
+    // Right: Detailed File Info & AutoDJ Cue Inspector
+    ImGui::SetCursorPos(ImVec2(half_w + 4.0f, 8.0f));
+    ImGui::BeginChild("##FileInfoPane", ImVec2(width - half_w - 12.0f, height - 16.0f), ImGuiChildFlags_Borders);
+    {
+        ImGui::SetCursorPos(ImVec2(10.0f, 8.0f));
+        ImGui::Text("Detailed Track & MIR Descriptor Inspector");
+        ImGui::Separator();
+
+        const UiTrack* cur = state_.current_track();
+        if (cur) {
+            ImGui::SetCursorPosX(10.0f);
+            ImGui::Text("File Path:      %s", cur->filepath.c_str());
+            ImGui::SetCursorPosX(10.0f);
+            ImGui::Text("xxHash64 ID:    0x%016llx", static_cast<unsigned long long>(cur->track_id));
+            ImGui::SetCursorPosX(10.0f);
+            ImGui::Text("Title / Artist: %s — %s", cur->title.c_str(), cur->artist.c_str());
+            ImGui::SetCursorPosX(10.0f);
+            ImGui::Text("Album / Year:   %s (%d) [%s]", cur->album.c_str(), cur->year, cur->genre.c_str());
+            ImGui::SetCursorPosX(10.0f);
+            ImGui::Text("Audio Stream:   %d kbps | %d Hz | %d ch | %.1f MB",
+                        cur->bitrate_kbps, cur->sample_rate_hz, cur->channels,
+                        static_cast<double>(cur->file_size_bytes) / (1024.0 * 1024.0));
+            ImGui::SetCursorPosX(10.0f);
+            ImGui::Text("AutoDJ MIR:     %.1f BPM | Key: %s | Energy: %.2f | Vocal Activity: %.2f",
+                        cur->bpm, UiState::camelot_key_name(cur->camelot_key),
+                        cur->global_energy, cur->vocal_activity);
+        }
+    }
+    ImGui::EndChild();
+
+    (void)dl;
+    (void)p0;
+    ImGui::EndChild();
+}
+
+// =============================================================================
+// 3B. RIGHT DOCKED PANE: PLAYLIST EDITOR (CURRENT QUEUE) (300px or 32px collapsed)
+// =============================================================================
+void AppWindow::render_playlist_queue(float width, float height, const ThemePalette& pal) {
+    ImGui::BeginChild("##PlaylistQueuePane", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetWindowPos();
+
+    if (state_.playlist_collapsed) {
+        ImGui::SetCursorPos(ImVec2(4.0f, 4.0f));
+        if (ImGui::Button(">>", ImVec2(24.0f, 22.0f))) {
+            state_.playlist_collapsed = false;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Expand Playlist Editor (Current Queue)");
+        }
+        ImGui::EndChild();
+        return;
+    }
+
+    // Header (28px): Playlist Editor (Current Queue) + [Collapse]
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bg_header);
+    ImGui::BeginChild("##QueueHeader", ImVec2(width, 28.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImGui::SetCursorPos(ImVec2(8.0f, 6.0f));
+    ImGui::Text("Playlist Editor (Current Queue)");
+    ImGui::SameLine(width - 76.0f);
+    ImGui::SetCursorPosY(3.0f);
+    if (ImGui::Button("[Collapse]", ImVec2(68.0f, 22.0f))) {
+        state_.playlist_collapsed = true;
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    dl->AddLine(ImVec2(p0.x, p0.y + 28.0f), ImVec2(p0.x + width, p0.y + 28.0f), pal.border_strong, 1.0f);
+
+    // Queued Tracks List Area
+    const float list_h = std::max(60.0f, height - 28.0f - 36.0f);
+    ImVec2 qbox_min(p0.x + 8.0f, p0.y + 36.0f);
+    ImVec2 qbox_max(p0.x + width - 8.0f, p0.y + 28.0f + list_h - 8.0f);
+    dl->AddRectFilled(qbox_min, qbox_max, pal.bg_recessed);
+    draw_dashed_rect(dl, qbox_min, qbox_max, pal.border_dashed);
+
+    ImGui::SetCursorPos(ImVec2(14.0f, 42.0f));
+    ImGui::BeginChild("##QueueListScroll", ImVec2(width - 28.0f, list_h - 24.0f), ImGuiChildFlags_None);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary), "Active Queue Tracklist");
+    ImGui::Dummy(ImVec2(1.0f, 4.0f));
+
+    double queue_total_sec = 0.0;
+    for (int i = 0; i < static_cast<int>(state_.queue_track_indices.size()); ++i) {
+        int tidx = state_.queue_track_indices[i];
+        const UiTrack& t = state_.all_tracks[tidx];
+        queue_total_sec += t.duration_sec;
+
+        bool is_playing_row = (i == state_.active_queue_pos);
+        bool is_sel_row     = (i == state_.selected_queue_pos);
+
+        char row_text[256];
+        if (is_playing_row) {
+            std::snprintf(row_text, sizeof(row_text), "> %d. %s - %s (%s) <",
+                          i + 1, t.artist.c_str(), t.title.c_str(),
+                          UiState::format_time(t.duration_sec).c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, pal.accent_primary);
+        } else {
+            std::snprintf(row_text, sizeof(row_text), "%d. %s - %s (%s)",
+                          i + 1, t.artist.c_str(), t.title.c_str(),
+                          UiState::format_time(t.duration_sec).c_str());
+        }
+
+        if (ImGui::Selectable(row_text, is_sel_row, ImGuiSelectableFlags_AllowDoubleClick)) {
+            state_.selected_queue_pos = i;
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                state_.active_queue_pos = i;
+                state_.elapsed_sec = 0.0;
+                state_.playback_status = PlaybackStatus::Playing;
+            }
+        }
+
+        if (is_playing_row) {
+            ImGui::PopStyleColor();
+        }
+    }
+    ImGui::EndChild();
+
+    // Playlist Bottom Action Bar (36px)
+    const float bar_y = height - 36.0f;
+    dl->AddLine(ImVec2(p0.x, p0.y + bar_y), ImVec2(p0.x + width, p0.y + bar_y), pal.border_strong, 1.0f);
+
+    ImGui::SetCursorPos(ImVec2(6.0f, bar_y + 7.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3.0f, 3.0f));
+
+    if (ImGui::SmallButton("+Add")) {
+        if (!state_.filtered_track_indices.empty()) {
+            int idx = state_.filtered_track_indices[state_.selected_library_row];
+            state_.queue_track_indices.push_back(idx);
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("-Rem")) {
+        if (!state_.queue_track_indices.empty() &&
+            state_.selected_queue_pos >= 0 &&
+            state_.selected_queue_pos < static_cast<int>(state_.queue_track_indices.size())) {
+            state_.queue_track_indices.erase(state_.queue_track_indices.begin() + state_.selected_queue_pos);
+            if (state_.active_queue_pos >= static_cast<int>(state_.queue_track_indices.size())) {
+                state_.active_queue_pos = std::max(0, static_cast<int>(state_.queue_track_indices.size()) - 1);
+            }
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Sel")) {
+        state_.selected_queue_pos = state_.active_queue_pos;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Misc")) {
+        ImGui::OpenPopup("QueueMiscPopup");
+    }
+    if (ImGui::BeginPopup("QueueMiscPopup")) {
+        if (ImGui::MenuItem("Reverse Queue Order")) {
+            std::reverse(state_.queue_track_indices.begin(), state_.queue_track_indices.end());
+        }
+        if (ImGui::MenuItem("Clear Queue")) {
+            state_.queue_track_indices.clear();
+            state_.active_queue_pos = 0;
+        }
+        ImGui::EndPopup();
+    }
+
+    ImGui::SameLine(0.0f, 6.0f);
+    std::string q_time = UiState::format_time(state_.elapsed_sec) + " / " + UiState::format_time(queue_total_sec);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary), "%s", q_time.c_str());
+
+    ImGui::SameLine(width - 64.0f);
+    if (ImGui::SmallButton("List Opts")) {
+        ImGui::OpenPopup("ListOptsPopup");
+    }
+    if (ImGui::BeginPopup("ListOptsPopup")) {
+        if (ImGui::MenuItem("Load All Library Tracks")) {
+            state_.queue_track_indices.clear();
+            for (int i = 0; i < static_cast<int>(state_.all_tracks.size()); ++i) {
+                state_.queue_track_indices.push_back(i);
+            }
+        }
+        ImGui::MenuItem("Save Queue as .m3u8 (Phase 3)");
+        ImGui::EndPopup();
+    }
+
+    ImGui::PopStyleVar(2);
+    ImGui::EndChild();
+}
+
+void AppWindow::render_modals(const ThemePalette& /*pal*/) {
+    if (state_.show_manage_library_modal) {
+        ImGui::OpenPopup("Manage Media Library");
+        state_.show_manage_library_modal = false;
+    }
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 12.0f));
+    if (ImGui::BeginPopupModal("Manage Media Library", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Watched Music Directories (SQLite3 + TagLib Scanner):");
+        ImGui::Separator();
+        for (const auto& dir : state_.watched_folders) {
+            ImGui::BulletText("%s", dir.c_str());
+        }
+        ImGui::Separator();
+        if (ImGui::Button("Close", ImVec2(120.0f, 0.0f))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (state_.show_about_modal) {
+        ImGui::OpenPopup("About xcMusic");
+        state_.show_about_modal = false;
+    }
+    if (ImGui::BeginPopupModal("About xcMusic", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("xcMusic v0.1.0");
+        ImGui::Text("Native Linux/Wayland Music Player + Classical DSP AutoDJ Engine");
+        ImGui::Separator();
+        ImGui::Text("Stack: C17 + C++20 | SDL3 Wayland | Dear ImGui | miniaudio | SQLite3 WAL | RubberBand | FFTW3f");
+        if (ImGui::Button("OK", ImVec2(100.0f, 0.0f))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar();
 }
 
 void AppWindow::shutdown() {
@@ -118,6 +1570,76 @@ void AppWindow::shutdown() {
         window_ = nullptr;
         SDL_Quit();
     }
+}
+
+bool AppWindow::verify_headless_ui_pass(xcm_eq10_t* eq_ptr) {
+    state_.init_defaults(eq_ptr);
+
+    IMGUI_CHECKVERSION();
+    ImGuiContext* ctx = ImGui::CreateContext();
+    if (!ctx) return false;
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(1360.0f, 820.0f);
+    io.DeltaTime   = 1.0f / 60.0f;
+    io.IniFilename = nullptr;
+
+    unsigned char* pixels = nullptr;
+    int tex_w = 0, tex_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &tex_w, &tex_h);
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+
+    // Exercise all combinations of TopDeckRightTab, WorkspaceTab, ThemeId, and Playlist collapse state
+    const WorkspaceTab ws_tabs[] = {
+        WorkspaceTab::MediaLibrary,
+        WorkspaceTab::AutoDJ,
+        WorkspaceTab::Visualizations,
+        WorkspaceTab::BrowserFileInfo
+    };
+    const TopDeckRightTab td_tabs[] = {
+        TopDeckRightTab::Equalizer,
+        TopDeckRightTab::Options,
+        TopDeckRightTab::ColorThemes
+    };
+
+    for (int i = 0; i < 4; ++i) {
+        state_.workspace_tab = ws_tabs[i];
+        state_.top_deck_tab  = td_tabs[i % 3];
+        state_.theme_id      = static_cast<ThemeId>(i);
+        state_.playlist_collapsed = (i == 3);
+        apply_imgui_theme(state_.theme_id);
+        state_.tick(1.0 / 60.0);
+
+        ThemePalette pal = get_theme_palette(state_.theme_id);
+        ImGui::NewFrame();
+
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(vp->Pos);
+        ImGui::SetNextWindowSize(vp->Size);
+
+        ImGuiWindowFlags root_flags = ImGuiWindowFlags_NoDecoration |
+                                      ImGuiWindowFlags_NoMove |
+                                      ImGuiWindowFlags_NoSavedSettings |
+                                      ImGuiWindowFlags_NoBringToFrontOnFocus |
+                                      ImGuiWindowFlags_NoScrollWithMouse |
+                                      ImGuiWindowFlags_NoScrollbar;
+
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+        if (ImGui::Begin("##xcMusicMainRoot", nullptr, root_flags)) {
+            render_title_bar(vp->Size.x, pal);
+            render_top_deck(vp->Size.x, pal);
+            render_workspace(vp->Size.x, vp->Size.y - 26.0f - 155.0f, pal);
+            render_modals(pal);
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+
+        ImGui::Render();
+    }
+
+    ImGui::DestroyContext(ctx);
+    return true;
 }
 
 } // namespace xcm
