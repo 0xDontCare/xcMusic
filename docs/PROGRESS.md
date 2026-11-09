@@ -26,6 +26,9 @@
   5. **UI Transport & Visualizer Wiring (`src/ui/ui_state.cpp`, `src/ui/theme.cpp`, `src/ui/app_window.cpp`)**:
      - Connected `Play`, `Pause`, `Stop`, `Prev`, `Next`, `Seek`, `Shuffle`, `Repeat`, `Volume`, `Pan/Bal`, 10-Band EQ sliders, Media Library / Queue double-click, and `[Browser / File Info]` file double-click directly to `AudioEngine`.
      - Wired the Top Deck and `[Visualizations]` tab to render real FFT spectrum bars and real time-domain waveform samples from `FftAnalyzer`.
+  6. **UI Bugfixes (`src/ui/app_window.cpp`)**:
+     - Fixed `Missing PopStyleColor()` assertion crash when toggling `Repeat` (to `Off`), `Shuffle`, EQ `Auto`, and `AutoDJ` buttons by capturing the pre-click boolean state before `ImGui::PushStyleColor` / `ImGui::PopStyleColor` and applying theme style changes at the start of `render_frame()`.
+     - Fixed horizontal X-alignment shift on multi-line stacked widgets (`[Themes]` buttons, `[Options]` controls, `[AutoDJ]` transition template radio buttons, and `[Browser]` list) where `WindowPadding = (0, 0)` caused subsequent lines after `ImGui::SetCursorPos(ImVec2(x, y))` to revert to `X = 0.0f`.
 
 - **Immediate Next Steps for Next Session**:
   1. **Phase 3 (Unified SQLite3 WAL Database, TagLib Scanner & Playlists)**:

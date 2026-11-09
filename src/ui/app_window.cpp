@@ -133,6 +133,7 @@ int AppWindow::run_loop() {
 }
 
 void AppWindow::render_frame(double /*dt_sec*/) {
+    apply_imgui_theme(state_.theme_id);
     ThemePalette pal = get_theme_palette(state_.theme_id);
 
     ImGui_ImplOpenGL3_NewFrame();
@@ -460,20 +461,22 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     }
 
     ImGui::SameLine();
-    if (state_.shuffle_enabled) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+    const bool shuf_active = state_.shuffle_enabled;
+    if (shuf_active) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
     if (ImGui::Button("Shuf", ImVec2(46.0f, 22.0f))) {
         state_.shuffle_enabled = !state_.shuffle_enabled;
     }
-    if (state_.shuffle_enabled) ImGui::PopStyleColor();
+    if (shuf_active) ImGui::PopStyleColor();
 
     ImGui::SameLine();
     const char* rep_label = (state_.repeat_mode == RepeatMode::One) ? "Rep:1" :
                             (state_.repeat_mode == RepeatMode::All) ? "Rep:A" : "Rep:0";
-    if (state_.repeat_mode != RepeatMode::Off) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
+    const bool rep_active = (state_.repeat_mode != RepeatMode::Off);
+    if (rep_active) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
     if (ImGui::Button(rep_label, ImVec2(50.0f, 22.0f))) {
         state_.repeat_mode = static_cast<RepeatMode>((static_cast<int>(state_.repeat_mode) + 1) % 3);
     }
-    if (state_.repeat_mode != RepeatMode::Off) ImGui::PopStyleColor();
+    if (rep_active) ImGui::PopStyleColor();
 
     ImGui::PopStyleVar(2);
     ImGui::EndChild();
@@ -606,12 +609,12 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
     dl->AddLine(ImVec2(p0.x, p0.y + 22.0f), ImVec2(p0.x + width, p0.y + 22.0f), pal.border_strong, 1.0f);
 
     // Tab Body
-    ImGui::SetCursorPos(ImVec2(6.0f, 26.0f));
+    ImGui::SetCursorPos(ImVec2(7.0f, 26.0f));
     if (state_.top_deck_tab == TopDeckRightTab::Equalizer) {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 2.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 1.0f));
 
-        bool eq_on = state_.master_eq ? state_.master_eq->enabled : true;
+        const bool eq_on = state_.master_eq ? state_.master_eq->enabled : true;
         if (eq_on) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
         if (ImGui::SmallButton("On")) {
             if (state_.master_eq) state_.master_eq->enabled = !state_.master_eq->enabled;
@@ -619,11 +622,12 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
         if (eq_on) ImGui::PopStyleColor();
 
         ImGui::SameLine();
-        if (state_.eq_auto) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+        const bool eq_auto = state_.eq_auto;
+        if (eq_auto) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
         if (ImGui::SmallButton("Auto")) {
             state_.eq_auto = !state_.eq_auto;
         }
-        if (state_.eq_auto) ImGui::PopStyleColor();
+        if (eq_auto) ImGui::PopStyleColor();
 
         ImGui::SameLine();
         if (ImGui::SmallButton("Presets")) {
@@ -671,25 +675,30 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
 
     } else if (state_.top_deck_tab == TopDeckRightTab::Options) {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
+        ImGui::SetCursorPosX(7.0f);
         ImGui::Text("Audio Output:");
         static const char* kBackends[] = {"PipeWire (Low-Latency)", "PulseAudio", "ALSA Direct"};
+        ImGui::SetCursorPosX(7.0f);
         ImGui::SetNextItemWidth(width - 14.0f);
         ImGui::Combo("##Backend", &state_.audio_backend_idx, kBackends, 3);
 
+        ImGui::SetCursorPosX(7.0f);
         ImGui::SetNextItemWidth(width - 14.0f);
         ImGui::SliderInt("##Latency", &state_.buffer_latency_ms, 4, 40, "Buffer: %d ms");
+        ImGui::SetCursorPosX(7.0f);
         ImGui::Checkbox("Gapless Dual-Deck", &state_.gapless_playback);
+        ImGui::SetCursorPosX(7.0f);
         ImGui::Checkbox("ReplayGain Norm", &state_.replaygain_enabled);
         ImGui::PopStyleVar();
 
     } else {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
         auto theme_btn = [&](const char* name, ThemeId id) {
-            bool active = (state_.theme_id == id);
+            ImGui::SetCursorPosX(7.0f);
+            const bool active = (state_.theme_id == id);
             if (active) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
             if (ImGui::Button(name, ImVec2(width - 14.0f, 25.0f))) {
                 state_.theme_id = id;
-                apply_imgui_theme(id);
             }
             if (active) ImGui::PopStyleColor();
         };
@@ -1116,11 +1125,12 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     // Top Control Strip (38px)
     ImGui::SetCursorPos(ImVec2(10.0f, 7.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 4.0f));
-    if (state_.autodj_enabled) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
-    if (ImGui::Button(state_.autodj_enabled ? "[AutoDJ Engine: ONLINE]" : "[Enable AutoDJ Engine]", ImVec2(180.0f, 24.0f))) {
+    const bool adj_online = state_.autodj_enabled;
+    if (adj_online) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
+    if (ImGui::Button(adj_online ? "[AutoDJ Engine: ONLINE]" : "[Enable AutoDJ Engine]", ImVec2(180.0f, 24.0f))) {
         state_.autodj_enabled = !state_.autodj_enabled;
     }
-    if (state_.autodj_enabled) ImGui::PopStyleColor();
+    if (adj_online) ImGui::PopStyleColor();
 
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
@@ -1229,6 +1239,7 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
         "T4: Dub Echo Freeze-Out (3/4 Beat Delay + HPF 60Hz -> 1.2kHz)"
     };
     for (int t = 0; t < 4; ++t) {
+        ImGui::SetCursorPosX(18.0f);
         bool sel = (static_cast<int>(state_.autodj_active_template) == t);
         if (ImGui::RadioButton(kTemplates[t], sel)) {
             state_.autodj_active_template = static_cast<TransitionTemplateId>(t);
@@ -1308,6 +1319,7 @@ void AppWindow::render_browser_tab(float width, float height, const ThemePalette
         ImGui::Text("Filesystem Browser: %s", state_.browser_current_dir.c_str());
         ImGui::Separator();
 
+        ImGui::SetCursorPosX(8.0f);
         ImGui::BeginChild("##FsList", ImVec2(half_w - 28.0f, height - 52.0f));
         for (int i = 0; i < static_cast<int>(state_.browser_entries.size()); ++i) {
             const auto& entry = state_.browser_entries[i];
@@ -1599,6 +1611,8 @@ bool AppWindow::verify_headless_ui_pass(xcm_eq10_t* eq_ptr, AudioEngine* audio_p
         state_.workspace_tab = ws_tabs[i];
         state_.top_deck_tab  = td_tabs[i % 3];
         state_.theme_id      = static_cast<ThemeId>(i);
+        state_.repeat_mode   = static_cast<RepeatMode>(i % 3);
+        state_.shuffle_enabled = (i % 2 == 1);
         state_.playlist_collapsed = (i == 3);
         apply_imgui_theme(state_.theme_id);
         state_.tick(1.0 / 60.0);
