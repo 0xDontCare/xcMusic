@@ -5,13 +5,31 @@
 ---
 
 ## Current Project State
-- **Current Phase**: Phase 1 Completed $\rightarrow$ Ready for **Phase 2 (Core Audio Engine, Dual-Deck Clock & 10-Band EQ DSP)**.
+- **Current Phase**: Phase 2 Completed $\rightarrow$ Ready for **Phase 3 (Unified SQLite3 WAL Database, TagLib Scanner & Playlists)**.
 - **Active Branch**: `develop` (branched from stable `main` baseline).
-- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja); `./build/xcMusic --verify-init` passes all 6 subsystem & Dear ImGui multi-tab layout checks.
+- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja); `./build/xcMusic --verify-init` passes all subsystem, Dual-Deck DSP, FFTW3f visualizer, and Dear ImGui layout checks.
 
 ---
 
 ## Session Log
+
+### Session 3 — 2026-11-09: Phase 2 — Core Audio Engine, Dual-Deck Clock & 10-Band EQ DSP
+- **Completed**:
+  1. **Multi-Format Audio Decoder (`src/audio/decoder.hpp`, `src/audio/decoder.cpp`)**:
+     - Implemented `TrackDecoder` supporting real audio files in **MP3, FLAC, WAV** (`miniaudio`), **Ogg Vorbis** (`libvorbisfile`), and **Opus** (`opusfile`), plus a deterministic stereo multi-oscillator synth fallback synced to `bpm` and `camelot_key` when playing built-in demo tracks whose paths do not exist on disk.
+  2. **Master Bus & Dual-Deck DSP Primitives (`src/dsp/dsp_primitives.h`, `src/dsp/dsp_primitives.c`)**:
+     - Completed C17 `xcm_spsc_clear`, 3-Band Linkwitz-Riley 4th-order (`24 dB/oct` at `200 Hz` and `3500 Hz`) stereo crossover processor (`xcm_lr4_process_stereo`), and logarithmic volume + constant-power stereo pan/balance processor (`xcm_apply_volume_pan_stereo`).
+  3. **Real-Time FFTW3f Spectrum & Oscilloscope Analyzer (`src/dsp/fft_analyzer.hpp`, `src/dsp/fft_analyzer.cpp`)**:
+     - Implemented `FftAnalyzer` consuming post-EQ stereo PCM frames from the lock-free visualizer `SPSC` ring buffer into a $N=2048$ Hann-windowed sliding buffer, executing `fftw3f` r2c DFT, mapping bins logarithmically to 64 bands (`28 Hz`–`18 kHz`) with $+3\text{ dB/oct}$ perceptual tilt, and exporting 256 time-domain samples for the stereo oscilloscope.
+  4. **Dual-Deck Audio Engine & RT Callback (`src/audio/audio_engine.hpp`, `src/audio/audio_engine.cpp`)**:
+     - Implemented `AudioEngine` managing `miniaudio` playback (`periodSizeInFrames = 512`, $\approx 11.6\text{ ms}$ latency at $44.1\text{ kHz}$), a lock-free `ma_data_callback`, and a background DSP Mixing Worker thread blending Deck A & Deck B (with equal-power Mid/High crossfading and $p=0.5$ LR4 Bass Swap) through the 10-band Graphic EQ and Volume/Pan stages.
+  5. **UI Transport & Visualizer Wiring (`src/ui/ui_state.cpp`, `src/ui/theme.cpp`, `src/ui/app_window.cpp`)**:
+     - Connected `Play`, `Pause`, `Stop`, `Prev`, `Next`, `Seek`, `Shuffle`, `Repeat`, `Volume`, `Pan/Bal`, 10-Band EQ sliders, Media Library / Queue double-click, and `[Browser / File Info]` file double-click directly to `AudioEngine`.
+     - Wired the Top Deck and `[Visualizations]` tab to render real FFT spectrum bars and real time-domain waveform samples from `FftAnalyzer`.
+
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 3 (Unified SQLite3 WAL Database, TagLib Scanner & Playlists)**:
+     - Implement multi-threaded directory scanning using `TagLib` and `xxHash64` (`filepath + mtime`) in `src/db/`, extract embedded cover art to OpenGL textures via `stb_image`, persist tracks/ratings/history/playlists to `xcmusic.db`, and add `.m3u` / `.m3u8` import/export.
 
 ### Session 2 — 2026-11-08: Phase 1 — Wayland Window Shell & Full Prototype UI Layout
 - **Completed**:

@@ -212,17 +212,28 @@ void draw_visualizer_canvas(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
     }
 
     if (mode == MiniVisMode::Oscilloscope || mode == MiniVisMode::Both) {
-        constexpr int kPoints = 96;
+        constexpr int kPoints = 128;
         ImVec2 pts[kPoints];
         float mid_y = (inner_min.y + inner_max.y) * 0.5f;
-        float amp = (state.playback_status == PlaybackStatus::Playing) ? (h * 0.36f) : (h * 0.03f);
-        for (int i = 0; i < kPoints; ++i) {
-            float t = static_cast<float>(i) / static_cast<float>(kPoints - 1);
-            float phase = static_cast<float>(state.anim_time_sec * 10.0) + t * 12.566f;
-            float wave = 0.65f * std::sin(phase) +
-                         0.25f * std::sin(phase * 2.3f - static_cast<float>(state.anim_time_sec * 4.0)) +
-                         0.10f * std::cos(phase * 5.1f);
-            pts[i] = ImVec2(inner_min.x + t * w, mid_y + wave * amp);
+        float half_h = (inner_max.y - inner_min.y) * 0.45f;
+
+        if (state.audio_engine) {
+            for (int i = 0; i < kPoints; ++i) {
+                float t = static_cast<float>(i) / static_cast<float>(kPoints - 1);
+                int src_idx = (i * 255) / (kPoints - 1);
+                float sample = std::clamp(state.scope_samples[src_idx], -1.0f, 1.0f);
+                pts[i] = ImVec2(inner_min.x + t * w, mid_y - sample * half_h);
+            }
+        } else {
+            float amp = (state.playback_status == PlaybackStatus::Playing) ? (h * 0.36f) : (h * 0.03f);
+            for (int i = 0; i < kPoints; ++i) {
+                float t = static_cast<float>(i) / static_cast<float>(kPoints - 1);
+                float phase = static_cast<float>(state.anim_time_sec * 10.0) + t * 12.566f;
+                float wave = 0.65f * std::sin(phase) +
+                             0.25f * std::sin(phase * 2.3f - static_cast<float>(state.anim_time_sec * 4.0)) +
+                             0.10f * std::cos(phase * 5.1f);
+                pts[i] = ImVec2(inner_min.x + t * w, mid_y + wave * amp);
+            }
         }
         dl->AddPolyline(pts, kPoints, pal.accent_primary, ImDrawFlags_None, 1.6f);
     }

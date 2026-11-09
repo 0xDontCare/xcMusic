@@ -9,6 +9,8 @@
 
 namespace xcm {
 
+class AudioEngine;
+
 enum class ThemeId : int {
     ClassicDark    = 0,
     WinampRetro    = 1,
@@ -97,10 +99,11 @@ struct UiState {
     MiniVisMode     mini_vis_mode = MiniVisMode::Spectrum;
     double          anim_time_sec = 0.0;
 
-    // Equalizer state
+    // Equalizer & Audio Engine binding
     bool            eq_auto = false;
     int             eq_preset_idx = 0;
     xcm_eq10_t*     master_eq = nullptr;
+    AudioEngine*    audio_engine = nullptr;
 
     // Options tab state
     int             audio_backend_idx = 0; // 0=PipeWire, 1=PulseAudio, 2=ALSA
@@ -136,20 +139,31 @@ struct UiState {
 
     // Full Visualizations tab state
     int   full_vis_mode = 0; // 0=Spectrum, 1=Oscilloscope, 2=Vectorscope, 3=Spectrogram
-    float vis_smoothing = 0.78f;
+    float vis_smoothing = 0.72f;
     float spectrum_bars[64] = {0.0f};
     float spectrum_peaks[64] = {0.0f};
+    float scope_samples[256] = {0.0f};
 
     // File Browser / Info state
     std::string browser_current_dir;
     std::vector<std::pair<std::string, bool>> browser_entries; // (name, is_dir)
     int         browser_selected_idx = 0;
 
-    void init_defaults(xcm_eq10_t* eq_ptr);
+    void init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr = nullptr);
     void rebuild_library_filters();
     void apply_eq_preset(int preset_idx);
     void tick(double dt_sec);
     void refresh_browser_dir(const std::string& path);
+
+    // Transport & Queue playback actions wired to AudioEngine
+    void load_active_queue_track(bool auto_play);
+    void transport_play();
+    void transport_pause_toggle();
+    void transport_stop();
+    void transport_prev();
+    void transport_next();
+    void transport_seek(double sec);
+    void play_external_file(const std::string& filepath);
 
     const UiTrack* current_track() const;
     UiTrack*       current_track_mut();

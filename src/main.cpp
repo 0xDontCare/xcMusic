@@ -26,14 +26,34 @@ int run_headless_verification() {
     std::printf("  [OK] SQLite3 schema + xxHash64 (track_id=0x%016llx, artist_hash=0x%08x)\n",
                 static_cast<unsigned long long>(tid), ah);
 
-    // 2. Verify Audio Engine DSP SPSC ring buffers, 10-band EQ & LR4 Crossovers
+    // 2. Verify Audio Engine DSP SPSC ring buffers, Dual-Deck LR4 Crossovers, 10-band EQ & FFTW3f Analyzer
     xcm::AudioEngine audio;
     if (!audio.init_dsp_buffers(44100.0f)) {
         std::fprintf(stderr, "[FAIL] AudioEngine DSP buffers initialization failed.\n");
         return 1;
     }
-    xcm_eq10_set_band_gain(&audio.master_eq(), 0, 3.0f);
-    std::printf("  [OK] AudioEngine SPSC lock-free ring buffers, 10-Band EQ & LR4 Crossovers\n");
+    xcm_eq10_set_band_gain(&audio.master_eq(), 0, 3.5f);
+    xcm_eq10_set_band_gain(&audio.master_eq(), 9, 2.5f);
+    audio.set_volume_pan(85.0f, 0.0f);
+    audio.set_crossfade(0.50f, true); // Test Dual-Deck LR4 Bass-Swap midpoint
+
+    // Render 8 blocks of 512 stereo frames (4096 frames total) through Dual-Deck + EQ + Visualizer SPSC
+    size_t total_rendered = 0;
+    for (int b = 0; b < 8; ++b) {
+        total_rendered += audio.render_dsp_block(512);
+    }
+    audio.set_crossfade(0.0f, false);
+
+    float bars_64[64]   = {0.0f};
+    float peaks_64[64]  = {0.0f};
+    float scope_256[256] = {0.0f};
+    bool fft_ok = audio.update_visualizer(bars_64, peaks_64, scope_256, 0.5f, 0.016);
+    if (total_rendered != 4096 || !fft_ok) {
+        std::fprintf(stderr, "[FAIL] AudioEngine DSP block rendering or FFT visualizer failed.\n");
+        return 1;
+    }
+    std::printf("  [OK] Phase 2 AudioEngine (Dual-Deck LR4 Crossover, 10-Band EQ, %zu PCM frames, 64-band FFT)\n",
+                total_rendered);
 
     // 3. Verify FFTW3f STFT plan creation (N = 2048 per AutoDJ_Spec.md Section 4)
     constexpr int kStftSize = 2048;
@@ -58,21 +78,21 @@ int run_headless_verification() {
     stretcher.setTimeRatio(1.02);
     std::printf("  [OK] RubberBand real-time phase-vocoder stretcher (44.1 kHz Stereo)\n");
 
-    // 5. Verify Phase 1 UI state, Artist/Album filtering, EQ presets & animation tick
+    // 5. Verify Phase 1/2 UI state, Artist/Album filtering, EQ presets & animation tick
     xcm::UiState ui;
-    ui.init_defaults(&audio.master_eq());
+    ui.init_defaults(&audio.master_eq(), &audio);
     ui.apply_eq_preset(1);
     ui.tick(0.016);
     if (ui.all_tracks.size() != 18 || ui.artist_filters.size() < 5) {
         std::fprintf(stderr, "[FAIL] UiState initialization or filter build failed.\n");
         return 1;
     }
-    std::printf("  [OK] Phase 1 UI State (%zu tracks, %zu artist filters, %zu queued tracks)\n",
+    std::printf("  [OK] Phase 1/2 UI State (%zu tracks, %zu artist filters, %zu queued tracks)\n",
                 ui.all_tracks.size(), ui.artist_filters.size(), ui.queue_track_indices.size());
 
     // 6. Verify full Dear ImGui layout pass across all 4 Workspace Tabs, 3 Top Deck Tabs & 4 Color Themes
     xcm::AppWindow test_win;
-    if (!test_win.verify_headless_ui_pass(&audio.master_eq())) {
+    if (!test_win.verify_headless_ui_pass(&audio.master_eq(), &audio)) {
         std::fprintf(stderr, "[FAIL] Headless UI layout verification failed.\n");
         return 1;
     }
@@ -97,14 +117,14 @@ int main(int argc, char* argv[]) {
     }
 
     xcm::AudioEngine audio;
-    if (!audio.init_dsp_buffers(44100.0f)) {
+    if (!audio.init_dsp_buffers(44100.0f) || !audio.start_device()) {
         return 1;
     }
 
     xcm_mpris_service_t* mpris = xcm_mpris_create();
 
     xcm::AppWindow window;
-    if (!window.init("xcMusic", 1360, 820, &audio.master_eq())) {
+    if (!window.init("xcMusic", 1360, 820, &audio.master_eq(), &audio)) {
         xcm_mpris_destroy(mpris);
         return 1;
     }

@@ -14,10 +14,10 @@ public:
     AppWindow(const AppWindow&) = delete;
     AppWindow& operator=(const AppWindow&) = delete;
 
-    bool init(const char* title, int width, int height, xcm_eq10_t* eq_ptr);
+    bool init(const char* title, int width, int height, xcm_eq10_t* eq_ptr, AudioEngine* audio_ptr = nullptr);
     int  run_loop();
     void shutdown();
-    bool verify_headless_ui_pass(xcm_eq10_t* eq_ptr);
+    bool verify_headless_ui_pass(xcm_eq10_t* eq_ptr, AudioEngine* audio_ptr = nullptr);
 
     UiState& state() noexcept { return state_; }
 

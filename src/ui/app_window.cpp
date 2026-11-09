@@ -49,8 +49,8 @@ SDL_HitTestResult SDLCALL AppWindow::hit_test_callback(SDL_Window* win, const SD
     return SDL_HITTEST_NORMAL;
 }
 
-bool AppWindow::init(const char* title, int width, int height, xcm_eq10_t* eq_ptr) {
-    state_.init_defaults(eq_ptr);
+bool AppWindow::init(const char* title, int width, int height, xcm_eq10_t* eq_ptr, AudioEngine* audio_ptr) {
+    state_.init_defaults(eq_ptr, audio_ptr);
 
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
 
@@ -242,23 +242,20 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
     }
     if (ImGui::BeginPopup("Menu_Play")) {
         if (ImGui::MenuItem("Play", "Space", state_.playback_status == PlaybackStatus::Playing)) {
-            state_.playback_status = PlaybackStatus::Playing;
+            state_.transport_play();
         }
         if (ImGui::MenuItem("Pause", "P", state_.playback_status == PlaybackStatus::Paused)) {
-            state_.playback_status = PlaybackStatus::Paused;
+            state_.transport_pause_toggle();
         }
         if (ImGui::MenuItem("Stop", "S", state_.playback_status == PlaybackStatus::Stopped)) {
-            state_.playback_status = PlaybackStatus::Stopped;
-            state_.elapsed_sec = 0.0;
+            state_.transport_stop();
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Previous Track")) {
-            if (state_.active_queue_pos > 0) state_.active_queue_pos--;
-            state_.elapsed_sec = 0.0;
+            state_.transport_prev();
         }
         if (ImGui::MenuItem("Next Track")) {
-            if (state_.active_queue_pos + 1 < static_cast<int>(state_.queue_track_indices.size())) state_.active_queue_pos++;
-            state_.elapsed_sec = 0.0;
+            state_.transport_next();
         }
         ImGui::Separator();
         ImGui::MenuItem("Shuffle", nullptr, &state_.shuffle_enabled);
@@ -393,14 +390,13 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 3.0f));
 
     if (ImGui::Button("Prev", ImVec2(39.0f, 22.0f))) {
-        if (state_.active_queue_pos > 0) state_.active_queue_pos--;
-        state_.elapsed_sec = 0.0;
+        state_.transport_prev();
     }
     ImGui::SameLine();
     bool is_playing = (state_.playback_status == PlaybackStatus::Playing);
     if (is_playing) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
     if (ImGui::Button("Play", ImVec2(40.0f, 22.0f))) {
-        state_.playback_status = PlaybackStatus::Playing;
+        state_.transport_play();
     }
     if (is_playing) ImGui::PopStyleColor();
 
@@ -408,23 +404,17 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     bool is_paused = (state_.playback_status == PlaybackStatus::Paused);
     if (is_paused) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
     if (ImGui::Button("Pause", ImVec2(43.0f, 22.0f))) {
-        state_.playback_status = (state_.playback_status == PlaybackStatus::Paused)
-                                     ? PlaybackStatus::Playing
-                                     : PlaybackStatus::Paused;
+        state_.transport_pause_toggle();
     }
     if (is_paused) ImGui::PopStyleColor();
 
     ImGui::SameLine();
     if (ImGui::Button("Stop", ImVec2(39.0f, 22.0f))) {
-        state_.playback_status = PlaybackStatus::Stopped;
-        state_.elapsed_sec = 0.0;
+        state_.transport_stop();
     }
     ImGui::SameLine();
     if (ImGui::Button("Next", ImVec2(39.0f, 22.0f))) {
-        if (state_.active_queue_pos + 1 < static_cast<int>(state_.queue_track_indices.size())) {
-            state_.active_queue_pos++;
-        }
-        state_.elapsed_sec = 0.0;
+        state_.transport_next();
     }
     ImGui::SameLine();
     if (ImGui::Button("Eject", ImVec2(41.0f, 22.0f))) {
@@ -466,7 +456,7 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     ImGui::SetCursorPos(ImVec2(14.0f, 112.0f));
     ImGui::SetNextItemWidth(148.0f);
     if (ImGui::SliderFloat("##SeekBar", &elapsed, 0.0f, std::max(1.0f, dur), "Seek")) {
-        state_.elapsed_sec = elapsed;
+        state_.transport_seek(elapsed);
     }
 
     ImGui::SameLine();
@@ -1041,10 +1031,10 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
                                     state_.queue_track_indices.push_back(track_idx);
                                     state_.active_queue_pos = static_cast<int>(state_.queue_track_indices.size()) - 1;
                                 } else {
-                                    state_.active_queue_pos = static_cast<int>( std::distance(state_.queue_track_indices.begin(), it));
+                                    state_.active_queue_pos = static_cast<int>(std::distance(state_.queue_track_indices.begin(), it));
                                 }
-                                state_.elapsed_sec = 0.0;
-                                state_.playback_status = PlaybackStatus::Playing;
+                                state_.selected_queue_pos = state_.active_queue_pos;
+                                state_.load_active_queue_track(true);
                             }
                         }
                         ImGui::TableSetColumnIndex(1);
@@ -1073,8 +1063,8 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
                     int idx = state_.filtered_track_indices[state_.selected_library_row];
                     state_.queue_track_indices.push_back(idx);
                     state_.active_queue_pos = static_cast<int>(state_.queue_track_indices.size()) - 1;
-                    state_.elapsed_sec = 0.0;
-                    state_.playback_status = PlaybackStatus::Playing;
+                    state_.selected_queue_pos = state_.active_queue_pos;
+                    state_.load_active_queue_track(true);
                 }
             }
             ImGui::SameLine();
@@ -1324,10 +1314,14 @@ void AppWindow::render_browser_tab(float width, float height, const ThemePalette
             std::string label = (entry.second ? "[DIR]  " : "[FILE] ") + entry.first;
             if (ImGui::Selectable(label.c_str(), state_.browser_selected_idx == i, ImGuiSelectableFlags_AllowDoubleClick)) {
                 state_.browser_selected_idx = i;
-                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && entry.second) {
-                    std::string next_dir = state_.browser_current_dir + "/" + entry.first;
-                    state_.refresh_browser_dir(next_dir);
-                    break;
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    std::string next_path = state_.browser_current_dir + "/" + entry.first;
+                    if (entry.second) {
+                        state_.refresh_browser_dir(next_path);
+                        break;
+                    } else {
+                        state_.play_external_file(next_path);
+                    }
                 }
             }
         }
@@ -1442,8 +1436,7 @@ void AppWindow::render_playlist_queue(float width, float height, const ThemePale
             state_.selected_queue_pos = i;
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 state_.active_queue_pos = i;
-                state_.elapsed_sec = 0.0;
-                state_.playback_status = PlaybackStatus::Playing;
+                state_.load_active_queue_track(true);
             }
         }
 
@@ -1572,8 +1565,8 @@ void AppWindow::shutdown() {
     }
 }
 
-bool AppWindow::verify_headless_ui_pass(xcm_eq10_t* eq_ptr) {
-    state_.init_defaults(eq_ptr);
+bool AppWindow::verify_headless_ui_pass(xcm_eq10_t* eq_ptr, AudioEngine* audio_ptr) {
+    state_.init_defaults(eq_ptr, audio_ptr);
 
     IMGUI_CHECKVERSION();
     ImGuiContext* ctx = ImGui::CreateContext();

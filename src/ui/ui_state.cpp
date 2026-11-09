@@ -1,4 +1,5 @@
 #include "ui/ui_state.hpp"
+#include "audio/audio_engine.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -25,8 +26,12 @@ bool contains_case_insensitive(const std::string& haystack, const std::string& n
 
 } // namespace
 
-void UiState::init_defaults(xcm_eq10_t* eq_ptr) {
+void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr) {
     master_eq = eq_ptr;
+    audio_engine = engine_ptr;
+    if (audio_engine && !master_eq) {
+        master_eq = &audio_engine->master_eq();
+    }
     watched_folders = {
         "/home/extreme/Music",
         "/mnt/media/Lossless_FLAC"
@@ -85,6 +90,139 @@ void UiState::init_defaults(xcm_eq10_t* eq_ptr) {
 
     rebuild_library_filters();
     refresh_browser_dir(".");
+    load_active_queue_track(true);
+    transport_seek(165.0);
+}
+
+void UiState::load_active_queue_track(bool auto_play) {
+    const UiTrack* cur = current_track();
+    if (!cur) {
+        playback_status = PlaybackStatus::Stopped;
+        elapsed_sec = 0.0;
+        if (audio_engine) audio_engine->stop();
+        return;
+    }
+
+    elapsed_sec = 0.0;
+    playback_status = auto_play ? PlaybackStatus::Playing : PlaybackStatus::Paused;
+    if (audio_engine) {
+        audio_engine->load_track(cur->filepath, cur->bpm, cur->camelot_key, cur->duration_sec, auto_play);
+        AudioStreamInfo sinfo = audio_engine->active_stream_info();
+        UiTrack* mut_cur = current_track_mut();
+        if (mut_cur && !sinfo.is_synth_demo) {
+            mut_cur->sample_rate_hz = sinfo.sample_rate_hz;
+            mut_cur->channels       = sinfo.channels;
+            mut_cur->bitrate_kbps   = sinfo.bitrate_kbps;
+            if (sinfo.duration_sec > 0.1) {
+                mut_cur->duration_sec = sinfo.duration_sec;
+            }
+        }
+    }
+}
+
+void UiState::transport_play() {
+    if (queue_track_indices.empty()) return;
+    playback_status = PlaybackStatus::Playing;
+    if (audio_engine) {
+        audio_engine->set_playing(true);
+    }
+}
+
+void UiState::transport_pause_toggle() {
+    if (playback_status == PlaybackStatus::Paused) {
+        playback_status = PlaybackStatus::Playing;
+        if (audio_engine) audio_engine->set_playing(true);
+    } else {
+        playback_status = PlaybackStatus::Paused;
+        if (audio_engine) audio_engine->set_playing(false);
+    }
+}
+
+void UiState::transport_stop() {
+    playback_status = PlaybackStatus::Stopped;
+    elapsed_sec = 0.0;
+    if (audio_engine) {
+        audio_engine->stop();
+    }
+}
+
+void UiState::transport_prev() {
+    if (queue_track_indices.empty()) return;
+    if (elapsed_sec > 4.0) {
+        transport_seek(0.0);
+        return;
+    }
+    if (active_queue_pos > 0) {
+        active_queue_pos--;
+    } else if (repeat_mode == RepeatMode::All) {
+        active_queue_pos = static_cast<int>(queue_track_indices.size()) - 1;
+    }
+    selected_queue_pos = active_queue_pos;
+    load_active_queue_track(playback_status == PlaybackStatus::Playing);
+}
+
+void UiState::transport_next() {
+    if (queue_track_indices.empty()) return;
+    if (shuffle_enabled && queue_track_indices.size() > 1) {
+        int next_pos = (active_queue_pos + 1 + static_cast<int>(anim_time_sec * 17.0)) %
+                       static_cast<int>(queue_track_indices.size());
+        if (next_pos == active_queue_pos) {
+            next_pos = (active_queue_pos + 1) % static_cast<int>(queue_track_indices.size());
+        }
+        active_queue_pos = next_pos;
+    } else if (active_queue_pos + 1 < static_cast<int>(queue_track_indices.size())) {
+        active_queue_pos++;
+    } else if (repeat_mode == RepeatMode::All) {
+        active_queue_pos = 0;
+    } else {
+        transport_stop();
+        return;
+    }
+    selected_queue_pos = active_queue_pos;
+    load_active_queue_track(playback_status == PlaybackStatus::Playing);
+}
+
+void UiState::transport_seek(double sec) {
+    const UiTrack* cur = current_track();
+    double max_dur = cur ? cur->duration_sec : 240.0;
+    elapsed_sec = std::clamp(sec, 0.0, max_dur);
+    if (audio_engine) {
+        audio_engine->seek(elapsed_sec);
+    }
+}
+
+void UiState::play_external_file(const std::string& filepath) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::string stem = fs::path(filepath).stem().string();
+    uint64_t fsize = fs::exists(filepath, ec) ? fs::file_size(filepath, ec) : 0ULL;
+
+    UiTrack ext_track;
+    ext_track.track_id        = 0x99000ULL + all_tracks.size();
+    ext_track.filepath        = filepath;
+    ext_track.title           = stem.empty() ? filepath : stem;
+    ext_track.artist          = "Local File";
+    ext_track.album           = fs::path(filepath).parent_path().filename().string();
+    ext_track.genre           = "Audio File";
+    ext_track.year            = 2026;
+    ext_track.track_num       = static_cast<int>(all_tracks.size() + 1);
+    ext_track.duration_sec    = 180.0;
+    ext_track.bitrate_kbps    = 320;
+    ext_track.sample_rate_hz  = 44100;
+    ext_track.channels        = 2;
+    ext_track.file_size_bytes = fsize;
+    ext_track.rating          = 5;
+    ext_track.bpm             = 124.0f;
+    ext_track.camelot_key     = 8;
+
+    all_tracks.push_back(ext_track);
+    int new_idx = static_cast<int>(all_tracks.size()) - 1;
+    queue_track_indices.push_back(new_idx);
+    active_queue_pos = static_cast<int>(queue_track_indices.size()) - 1;
+    selected_queue_pos = active_queue_pos;
+
+    rebuild_library_filters();
+    load_active_queue_track(true);
 }
 
 void UiState::rebuild_library_filters() {
@@ -199,22 +337,32 @@ void UiState::apply_eq_preset(int preset_idx) {
 void UiState::tick(double dt_sec) {
     anim_time_sec += dt_sec;
 
-    const UiTrack* cur = current_track();
-    if (playback_status == PlaybackStatus::Playing && cur) {
-        elapsed_sec += dt_sec;
-        if (elapsed_sec >= cur->duration_sec) {
+    if (audio_engine) {
+        audio_engine->set_volume_pan(volume_pct, pan_balance);
+        audio_engine->set_crossfade(autodj_transition_progress, autodj_enabled && autodj_transition_active);
+        audio_engine->set_playing(playback_status == PlaybackStatus::Playing);
+
+        if (playback_status == PlaybackStatus::Playing) {
+            elapsed_sec = audio_engine->playback_pos_sec();
+        }
+
+        if (audio_engine->consume_track_finished()) {
             if (repeat_mode == RepeatMode::One) {
-                elapsed_sec = 0.0;
-            } else if (!queue_track_indices.empty()) {
-                if (active_queue_pos + 1 < static_cast<int>(queue_track_indices.size())) {
-                    active_queue_pos++;
-                    elapsed_sec = 0.0;
-                } else if (repeat_mode == RepeatMode::All) {
-                    active_queue_pos = 0;
+                transport_seek(0.0);
+                transport_play();
+            } else {
+                transport_next();
+            }
+        }
+    } else {
+        const UiTrack* cur = current_track();
+        if (playback_status == PlaybackStatus::Playing && cur) {
+            elapsed_sec += dt_sec;
+            if (elapsed_sec >= cur->duration_sec) {
+                if (repeat_mode == RepeatMode::One) {
                     elapsed_sec = 0.0;
                 } else {
-                    elapsed_sec = cur->duration_sec;
-                    playback_status = PlaybackStatus::Stopped;
+                    transport_next();
                 }
             }
         }
@@ -228,30 +376,37 @@ void UiState::tick(double dt_sec) {
             autodj_deck_a_track = autodj_deck_b_track;
             autodj_deck_b_track = (autodj_deck_b_track + 1) % static_cast<int>(all_tracks.size());
             autodj_tracks_played_in_arc = (autodj_tracks_played_in_arc + 1) % 10;
+            if (audio_engine) {
+                const UiTrack& next_b = all_tracks[autodj_deck_b_track];
+                audio_engine->load_deck_b(next_b.filepath, next_b.bpm, next_b.camelot_key, next_b.duration_sec);
+            }
         }
     }
 
-    // Update animated spectrum bars & peaks
-    for (int i = 0; i < 64; ++i) {
-        float target = 0.03f;
-        if (playback_status == PlaybackStatus::Playing) {
-            float freq_norm = static_cast<float>(i) / 63.0f;
-            float beat_pulse = 0.5f + 0.5f * std::sin(static_cast<float>(anim_time_sec * 8.2) - freq_norm * 2.5f);
-            float sub_harm   = 0.5f + 0.5f * std::cos(static_cast<float>(anim_time_sec * 13.7) + i * 0.6f);
-            float tilt       = 1.0f - 0.55f * freq_norm;
-            float eq_boost   = 1.0f;
-            if (master_eq && master_eq->enabled) {
-                size_t b = std::min<size_t>((i * XCM_EQ_BAND_COUNT) / 64, XCM_EQ_BAND_COUNT - 1);
-                eq_boost = std::clamp(1.0f + master_eq->band_gains_db[b] * 0.04f, 0.25f, 1.8f);
-            }
-            target = std::clamp((0.25f + 0.45f * beat_pulse * beat_pulse + 0.28f * sub_harm) * tilt * eq_boost, 0.04f, 0.98f);
-        }
+    // Update FFT spectrum bars & oscilloscope waveform from real AudioEngine DSP stream
+    bool updated_from_fft = false;
+    if (audio_engine) {
+        updated_from_fft = audio_engine->update_visualizer(
+            spectrum_bars, spectrum_peaks, scope_samples, vis_smoothing, dt_sec
+        );
+    }
 
-        spectrum_bars[i] = spectrum_bars[i] * vis_smoothing + target * (1.0f - vis_smoothing);
-        if (spectrum_bars[i] > spectrum_peaks[i]) {
-            spectrum_peaks[i] = spectrum_bars[i];
-        } else {
-            spectrum_peaks[i] = std::max(0.02f, spectrum_peaks[i] - static_cast<float>(dt_sec * 0.32));
+    if (!updated_from_fft && !audio_engine) {
+        for (int i = 0; i < 64; ++i) {
+            float target = 0.03f;
+            if (playback_status == PlaybackStatus::Playing) {
+                float freq_norm = static_cast<float>(i) / 63.0f;
+                float beat_pulse = 0.5f + 0.5f * std::sin(static_cast<float>(anim_time_sec * 8.2) - freq_norm * 2.5f);
+                float sub_harm   = 0.5f + 0.5f * std::cos(static_cast<float>(anim_time_sec * 13.7) + i * 0.6f);
+                float tilt       = 1.0f - 0.55f * freq_norm;
+                target = std::clamp((0.25f + 0.45f * beat_pulse * beat_pulse + 0.28f * sub_harm) * tilt, 0.04f, 0.98f);
+            }
+            spectrum_bars[i] = spectrum_bars[i] * vis_smoothing + target * (1.0f - vis_smoothing);
+            if (spectrum_bars[i] > spectrum_peaks[i]) {
+                spectrum_peaks[i] = spectrum_bars[i];
+            } else {
+                spectrum_peaks[i] = std::max(0.02f, spectrum_peaks[i] - static_cast<float>(dt_sec * 0.32));
+            }
         }
     }
 }

@@ -25,13 +25,13 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 2: Core Audio Engine, Dual-Deck Clock & 10-Band EQ DSP
-- [ ] Implement C17 lock-free `SPSC` ring buffers (Audio Output & Visualizer Tap).
-- [ ] Implement `miniaudio` playback device wrapper (`< 15 ms` latency) and multi-format audio decoder (MP3, FLAC, WAV, Ogg Vorbis, Opus).
-- [ ] Implement Master Bus DSP in C17:
-  - [ ] Preamp gain stage (`-12 dB` to `+12 dB`) + Logarithmic Volume & Constant-Power Pan/Balance.
-  - [ ] 10-Band Cascaded Biquad Peaking Equalizer (`31Hz`..`16kHz`) with presets.
-  - [ ] Real-time FFT (`fftw3f`) Spectrum Analyzer & Oscilloscope data feed for Top Deck & `[Visualizations]` tab.
-- [ ] Wire Transport Controls (`Play`, `Pause`, `Stop`, `Prev`, `Next`, `Seek`, `Shuffle`, `Repeat`) to active Queue.
+- [x] Implement C17 lock-free `SPSC` ring buffers (Audio Output & Visualizer Tap).
+- [x] Implement `miniaudio` playback device wrapper (`< 15 ms` latency) and multi-format audio decoder (MP3, FLAC, WAV, Ogg Vorbis, Opus).
+- [x] Implement Master Bus DSP in C17:
+  - [x] Preamp gain stage (`-12 dB` to `+12 dB`) + Logarithmic Volume & Constant-Power Pan/Balance.
+  - [x] 10-Band Cascaded Biquad Peaking Equalizer (`31Hz`..`16kHz`) with presets.
+  - [x] Real-time FFT (`fftw3f`) Spectrum Analyzer & Oscilloscope data feed for Top Deck & `[Visualizations]` tab.
+- [x] Wire Transport Controls (`Play`, `Pause`, `Stop`, `Prev`, `Next`, `Seek`, `Shuffle`, `Repeat`) to active Queue.
 
 ---
 

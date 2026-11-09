@@ -72,6 +72,8 @@ target_link_libraries(imgui PUBLIC
 add_executable(xcMusic
     src/main.cpp
     src/dsp/dsp_primitives.c
+    src/dsp/fft_analyzer.cpp
+    src/audio/decoder.cpp
     src/audio/audio_engine.cpp
     src/db/database.cpp
     src/mpris/mpris_service.c
