@@ -205,6 +205,24 @@ int run_headless_verification() {
     ui.reset_library_filter_selections();
     ui.rebuild_library_filters();
 
+    // Verify unified Play / Pause toggle (Stopped -> Playing -> Paused -> Playing)
+    ui.transport_stop();
+    ui.transport_play_pause_toggle();
+    if (ui.playback_status != xcm::PlaybackStatus::Playing) {
+        std::fprintf(stderr, "[FAIL] Unified Play/Pause toggle failed to start playback from Stopped.\n");
+        return 1;
+    }
+    ui.transport_play_pause_toggle();
+    if (ui.playback_status != xcm::PlaybackStatus::Paused) {
+        std::fprintf(stderr, "[FAIL] Unified Play/Pause toggle failed to pause from Playing.\n");
+        return 1;
+    }
+    ui.transport_play_pause_toggle();
+    if (ui.playback_status != xcm::PlaybackStatus::Playing) {
+        std::fprintf(stderr, "[FAIL] Unified Play/Pause toggle failed to resume from Paused.\n");
+        return 1;
+    }
+
     // Verify Session State Persistence (Volume, Pan, Seek, Queue, Repeat, EQ, Theme)
     ui.volume_pct = 64.0f;
     ui.pan_balance = -0.25f;

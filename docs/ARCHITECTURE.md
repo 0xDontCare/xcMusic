@@ -31,7 +31,7 @@ flowchart LR
 
     subgraph MainThread["Main Thread (Wayland + UI + IPC)"]
         UI["SDL3 Wayland + Dear ImGui\n(60-144 FPS)"]
-        MPRIS["MPRIS2 Service (sd-bus)"]
+        MPRIS["MPRIS2 & System Tray\n(sd-bus / SDL_Tray)"]
     end
 
     SCAN --> DB
@@ -51,7 +51,8 @@ flowchart LR
 ```
 
 1. **Main UI & Window Thread (`src/ui/`, `src/mpris/`)**:
-   - Drives the `SDL3` Wayland event loop, OpenGL 3.3 rendering context, `Dear ImGui` interface, and non-blocking `sd-bus` polling (`sd_bus_process`) for MPRIS2 commands.
+   - Drives the `SDL3` Wayland event loop, OpenGL 3.3 rendering context, `Dear ImGui` interface, system tray icon (`SDL_Tray` / `StatusNotifierItem`), and non-blocking `sd-bus` polling (`sd_bus_process`) for MPRIS2 commands.
+   - Supports **Close-to-Tray (Background Minimization)**: when enabled in settings, pressing `[X]` hides the `SDL_Window` (`SDL_HideWindow`) and suspends OpenGL frame rendering while keeping the event/state loop, `AudioEngine`, AutoDJ planner, tray menu, and MPRIS2 D-Bus service running until the window is restored (via tray left-click or context menu) or `Quit` (`Ctrl+Q` / tray `Quit`) is invoked.
 2. **Real-Time Audio Output Thread (`src/audio/`)**:
    - Managed by `miniaudio` (PipeWire $\rightarrow$ PulseAudio $\rightarrow$ ALSA fallback) with $< 15\text{ ms}$ target latency.
    - Reads pre-mixed stereo `float` frames from the master lock-free `SPSC` ring buffer. Never blocks or allocates.
@@ -168,7 +169,7 @@ CREATE TABLE IF NOT EXISTS play_history (
 
 1. **Row 1 (`26px` fixed height)**: Custom Wayland client-side title & menu bar (`[Icon] File | Play | Options | View | Help`, centered `xcMusic`, `[_] [□] [X]`).
 2. **Row 2 (`155px` fixed height — Top Deck, 4 Columns)**:
-   - **Col 2A (`280px`)**: Transport buttons (`Prev`, `Play`, `Pause`, `Stop`, `Next`, `Eject`), `Volume` & `Pan/Bal` sliders, `Seek Bar` & `Shuffle`/`Repeat`.
+   - **Col 2A (`280px`)**: Transport buttons (`Prev`, unified `Play/Pause`, `Stop`, `Next`, `Eject`), `Volume` & `Pan/Bal` sliders, `Seek Bar` & `Shuffle`/`Repeat`.
    - **Col 2B (`1fr`)**: Scrolling Track Title Marquee, Digital Clock (`MM:SS / MM:SS`), Spectrum Analyzer / Oscilloscope canvas, Stream Specs (`kbps`, `kHz`, `Stereo`).
    - **Col 2C (`220px`)**: Multi-function tabbed panel (`[EQ]` 10-band equalizer + preamp + presets, `[Options]`, `[Color Themes]`).
    - **Col 2D (`300px`)**: `1:1` Album Art preview (`135px`) + Now Playing Details (`Artist`, `Album`, `Genre`, `Year`, 5-star `Rating`).

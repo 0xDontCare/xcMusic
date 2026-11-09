@@ -5,9 +5,9 @@
 ---
 
 ## Current Project State
-- **Current Phase**: Phase 3 Completed $\rightarrow$ Ready for **Phase 4 (MPRIS2 D-Bus Integration via `sd-bus`)**.
-- **Active Branch**: `develop` (branched from stable `main` baseline).
-- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja); `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, `.m3u8` import/export, Dual-Deck DSP, FFTW3f visualizer, and Dear ImGui layout checks (both populated and empty DB states).
+- **Current Phase**: Phase 3 + Stable MVP Release (`main` & `develop` synced) $\rightarrow$ Ready for **Phase 4 (Desktop Integration: MPRIS2 D-Bus via `sd-bus` & System Tray "Close to Tray")**.
+- **Active Branch**: `develop` (merged to `main` for the first stable release checkpoint).
+- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja); `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, `.m3u8` import/export, multi-select filter panes, session persistence, unified Play/Pause toggle, Dual-Deck DSP, FFTW3f visualizer, and Dear ImGui layout checks (both populated and empty DB states).
 
 ---
 
@@ -29,10 +29,16 @@
      - **Persistent Player Session State (`player_session` & `session_queue` tables)**: Added `DbSessionState` and `save_session_state` / `load_session_state` to `DatabaseManager` and `UiState`, persisting volume, stereo balance, seek position (`elapsed_sec`), active queue tracks and cursor position, repeat/shuffle modes, 10-band EQ gains + preamp + enabled/preset, active color theme, and workspace/top-deck tab selections across restarts.
      - **Equalizer & Preamp Double-Click Reset**: Fixed double-click reset on the Preamp (`##Pre`), 10-band EQ (`##B`), and stereo balance (`##PanSlider`) sliders by calling `ImGui::ClearActiveID()` alongside resetting the gain/balance to `0.0f` so `ImGui::VSliderFloat` / `ImGui::SliderFloat` does not overwrite the reset value while the mouse button remains held on the second click.
      - **Top Bar Dropdown Menus (`File | Play | Options | View | Help`)**: Positioned all 5 top-bar popups directly below the `26px` titlebar (`ImVec2(btn_min[m].x, p_min.y + 26.0f)`) so they never obscure the top bar buttons, and added automatic hover-switching between menus when any top-bar dropdown is open.
+     - **Unified Play/Pause Button & Keyboard Shortcuts (`src/ui/ui_state.cpp`, `src/ui/app_window.cpp`)**:
+       - Unified `Play` and `Pause` into a single toggle button (`Play` / `Pause`) in Top Deck 2A and the `Play` menu (`UiState::transport_play_pause_toggle`).
+       - Implemented `AppWindow::handle_keyboard_shortcuts` supporting `Space` (Play/Pause toggle), `S` (Stop), `P` / `Ctrl+Left` (Previous track), `N` / `Ctrl+Right` (Next track), `Left` / `Right` (Seek $\pm 5\text{ s}$), `Ctrl+Up` / `Ctrl+Down` (Volume $\pm 5\%$), `M` (Shuffle), `R` (Repeat mode), `E` / `Ctrl+O` (Open Browser/Eject), `Ctrl+L` (Manage Library Folders), `F1`–`F4` (Switch workspace tabs), `F5` (Rescan library), `Tab` (Collapse/Expand playlist queue), and `Ctrl+Q` (Quit).
+     - **Roadmap Update for System Tray / Background Minimization**: Expanded Phase 4 in `docs/ROADMAP.md` and `docs/ARCHITECTURE.md` to include a toggleable "Close to Tray" setting (`SDL_Tray` / `StatusNotifierItem` over `sd-bus`) keeping playback alive when `[X]` is clicked, with left-click window restore and right-click playback context menu.
+     - **First Stable Release Checkpoint on `main`**: Merged verified `develop` branch into `main` for the first stable release milestone.
 
 - **Immediate Next Steps for Next Session**:
-  1. **Phase 4 (MPRIS2 D-Bus Integration via `sd-bus`)**:
-     - Complete `src/mpris/mpris_service.h` and `src/mpris/mpris_service.c` implementing `org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player` over the user session D-Bus (`sd-bus`), polling non-blockingly in the main loop and broadcasting `PlaybackStatus`, `Metadata`, `Volume`, `LoopStatus`, and `Shuffle` changes.
+  1. **Phase 4 (Desktop Integration — MPRIS2 D-Bus via `sd-bus` & System Tray "Close to Tray")**:
+     - Complete `src/mpris/mpris_service.h` and `src/mpris/mpris_service.c` implementing `org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player` over the user session D-Bus (`sd-bus`).
+     - Implement the toggleable "Close to Tray" minimization logic and system tray icon (`SDL3` `SDL_Tray` / `StatusNotifierItem` over `sd-bus`) with left-click window restore and right-click playback control menu.
 
 ### Session 3 — 2026-11-09: Phase 2 — Core Audio Engine, Dual-Deck Clock & 10-Band EQ DSP
 - **Completed**:

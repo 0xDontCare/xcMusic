@@ -96,7 +96,6 @@ bool AppWindow::init(const char* title, int width, int height,
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr; // Keep deterministic fixed layout matching prototype
 
     configure_multilingual_fonts(13.0f);
@@ -170,6 +169,81 @@ int AppWindow::run_loop() {
     return 0;
 }
 
+void AppWindow::handle_keyboard_shortcuts() {
+    const ImGuiIO& io = ImGui::GetIO();
+
+    // Global shortcuts (active regardless of text input focus)
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Q, false)) {
+        running_ = false;
+        return;
+    }
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O, false)) {
+        state_.workspace_tab = WorkspaceTab::BrowserFileInfo;
+    }
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_L, false)) {
+        state_.show_manage_library_modal = true;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) {
+        state_.workspace_tab = WorkspaceTab::MediaLibrary;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
+        state_.workspace_tab = WorkspaceTab::AutoDJ;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_F3, false)) {
+        state_.workspace_tab = WorkspaceTab::Visualizations;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_F4, false)) {
+        state_.workspace_tab = WorkspaceTab::BrowserFileInfo;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
+        state_.trigger_library_rescan();
+    }
+
+    // Do not intercept single-key transport shortcuts while typing in an InputText field
+    if (io.WantTextInput) {
+        return;
+    }
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
+        state_.transport_play_pause_toggle();
+    }
+    if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
+        state_.transport_stop();
+    }
+    if ((!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_P, false)) ||
+        (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false))) {
+        state_.transport_prev();
+    }
+    if ((!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_N, false)) ||
+        (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_RightArrow, false))) {
+        state_.transport_next();
+    }
+    if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true)) {
+        state_.transport_seek(state_.elapsed_sec - 5.0);
+    }
+    if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_RightArrow, true)) {
+        state_.transport_seek(state_.elapsed_sec + 5.0);
+    }
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_UpArrow, true)) {
+        state_.volume_pct = std::clamp(state_.volume_pct + 5.0f, 0.0f, 100.0f);
+    }
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_DownArrow, true)) {
+        state_.volume_pct = std::clamp(state_.volume_pct - 5.0f, 0.0f, 100.0f);
+    }
+    if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_M, false)) {
+        state_.shuffle_enabled = !state_.shuffle_enabled;
+    }
+    if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_R, false)) {
+        state_.repeat_mode = static_cast<RepeatMode>((static_cast<int>(state_.repeat_mode) + 1) % 3);
+    }
+    if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_E, false)) {
+        state_.workspace_tab = WorkspaceTab::BrowserFileInfo;
+    }
+    if (!io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
+        state_.playlist_collapsed = !state_.playlist_collapsed;
+    }
+}
+
 void AppWindow::render_frame(double /*dt_sec*/) {
     apply_imgui_theme(state_.theme_id);
     ThemePalette pal = get_theme_palette(state_.theme_id);
@@ -177,6 +251,8 @@ void AppWindow::render_frame(double /*dt_sec*/) {
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
+
+    handle_keyboard_shortcuts();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->Pos);
@@ -298,13 +374,13 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
 
     ImGui::SetNextWindowPos(ImVec2(btn_min[0].x, popup_y), ImGuiCond_Always);
     if (ImGui::BeginPopup("Menu_File")) {
-        if (ImGui::MenuItem("Open Audio File... (Eject)")) {
+        if (ImGui::MenuItem("Open Audio File... (Eject)", "E / Ctrl+O")) {
             state_.workspace_tab = WorkspaceTab::BrowserFileInfo;
         }
-        if (ImGui::MenuItem("Manage Library Folders...")) {
+        if (ImGui::MenuItem("Manage Library Folders...", "Ctrl+L")) {
             state_.show_manage_library_modal = true;
         }
-        if (ImGui::MenuItem("Rescan Library Folders Now")) {
+        if (ImGui::MenuItem("Rescan Library Folders Now", "F5")) {
             state_.trigger_library_rescan();
         }
         ImGui::Separator();
@@ -323,24 +399,35 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
 
     ImGui::SetNextWindowPos(ImVec2(btn_min[1].x, popup_y), ImGuiCond_Always);
     if (ImGui::BeginPopup("Menu_Play")) {
-        if (ImGui::MenuItem("Play", "Space", state_.playback_status == PlaybackStatus::Playing)) {
-            state_.transport_play();
-        }
-        if (ImGui::MenuItem("Pause", "P", state_.playback_status == PlaybackStatus::Paused)) {
-            state_.transport_pause_toggle();
+        const char* play_pause_lbl = (state_.playback_status == PlaybackStatus::Playing)
+                                         ? "Pause (Playing)"
+                                         : (state_.playback_status == PlaybackStatus::Paused)
+                                               ? "Resume (Paused)"
+                                               : "Play";
+        if (ImGui::MenuItem(play_pause_lbl, "Space", state_.playback_status == PlaybackStatus::Playing)) {
+            state_.transport_play_pause_toggle();
         }
         if (ImGui::MenuItem("Stop", "S", state_.playback_status == PlaybackStatus::Stopped)) {
             state_.transport_stop();
         }
         ImGui::Separator();
-        if (ImGui::MenuItem("Previous Track")) {
+        if (ImGui::MenuItem("Previous Track", "P / Ctrl+Left")) {
             state_.transport_prev();
         }
-        if (ImGui::MenuItem("Next Track")) {
+        if (ImGui::MenuItem("Next Track", "N / Ctrl+Right")) {
             state_.transport_next();
         }
+        if (ImGui::MenuItem("Seek Backward (-5s)", "Left")) {
+            state_.transport_seek(state_.elapsed_sec - 5.0);
+        }
+        if (ImGui::MenuItem("Seek Forward (+5s)", "Right")) {
+            state_.transport_seek(state_.elapsed_sec + 5.0);
+        }
         ImGui::Separator();
-        ImGui::MenuItem("Shuffle", nullptr, &state_.shuffle_enabled);
+        ImGui::MenuItem("Shuffle", "M", &state_.shuffle_enabled);
+        if (ImGui::MenuItem("Cycle Repeat Mode", "R")) {
+            state_.repeat_mode = static_cast<RepeatMode>((static_cast<int>(state_.repeat_mode) + 1) % 3);
+        }
         ImGui::EndPopup();
     }
 
@@ -367,7 +454,7 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
         if (ImGui::MenuItem("Browser / File Info", "F4", state_.workspace_tab == WorkspaceTab::BrowserFileInfo))
             state_.workspace_tab = WorkspaceTab::BrowserFileInfo;
         ImGui::Separator();
-        ImGui::MenuItem("Collapse Playlist Queue", nullptr, &state_.playlist_collapsed);
+        ImGui::MenuItem("Collapse Playlist Queue", "Tab", &state_.playlist_collapsed);
         ImGui::EndPopup();
     }
 
@@ -466,7 +553,7 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 p0 = ImGui::GetWindowPos();
 
-    // Box 1: Transport Controls ([Prev] [Play] [Pause] [Stop] [Next] [Eject])
+    // Box 1: Transport Controls ([Prev] [Play/Pause] [Stop] [Next] [Eject])
     ImVec2 b1_min(p0.x + 8.0f, p0.y + 8.0f);
     ImVec2 b1_max(p0.x + width - 8.0f, p0.y + 54.0f);
     dl->AddRectFilled(b1_min, b1_max, pal.bg_recessed);
@@ -474,40 +561,48 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
 
     dl->AddText(ImVec2(b1_min.x + 68.0f, b1_min.y + 3.0f), pal.text_secondary, "Transport Controls");
     ImGui::SetCursorPos(ImVec2(13.0f, 26.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 3.0f));
 
-    if (ImGui::Button("Prev", ImVec2(39.0f, 22.0f))) {
+    if (ImGui::Button("Prev", ImVec2(45.0f, 22.0f))) {
         state_.transport_prev();
     }
-    ImGui::SameLine();
-    bool is_playing = (state_.playback_status == PlaybackStatus::Playing);
-    if (is_playing) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
-    if (ImGui::Button("Play", ImVec2(40.0f, 22.0f))) {
-        state_.transport_play();
-    }
-    if (is_playing) ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Previous Track (P / Ctrl+Left)");
 
     ImGui::SameLine();
-    bool is_paused = (state_.playback_status == PlaybackStatus::Paused);
-    if (is_paused) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
-    if (ImGui::Button("Pause", ImVec2(43.0f, 22.0f))) {
-        state_.transport_pause_toggle();
+    const bool is_playing = (state_.playback_status == PlaybackStatus::Playing);
+    const bool is_paused  = (state_.playback_status == PlaybackStatus::Paused);
+    const char* play_pause_btn_label = is_playing ? "Pause##PlayPauseBtn" : "Play##PlayPauseBtn";
+    if (is_playing) {
+        ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+    } else if (is_paused) {
+        ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
     }
-    if (is_paused) ImGui::PopStyleColor();
+    if (ImGui::Button(play_pause_btn_label, ImVec2(58.0f, 22.0f))) {
+        state_.transport_play_pause_toggle();
+    }
+    if (is_playing || is_paused) {
+        ImGui::PopStyleColor();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Play / Pause Toggle (Space)");
 
     ImGui::SameLine();
-    if (ImGui::Button("Stop", ImVec2(39.0f, 22.0f))) {
+    if (ImGui::Button("Stop", ImVec2(45.0f, 22.0f))) {
         state_.transport_stop();
     }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Stop Playback (S)");
+
     ImGui::SameLine();
-    if (ImGui::Button("Next", ImVec2(39.0f, 22.0f))) {
+    if (ImGui::Button("Next", ImVec2(45.0f, 22.0f))) {
         state_.transport_next();
     }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Next Track (N / Ctrl+Right)");
+
     ImGui::SameLine();
-    if (ImGui::Button("Eject", ImVec2(41.0f, 22.0f))) {
+    if (ImGui::Button("Eject", ImVec2(45.0f, 22.0f))) {
         state_.workspace_tab = WorkspaceTab::BrowserFileInfo;
     }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open File Browser (E / Ctrl+O)");
 
     // Box 2: Volume Slider (flex: 2) & Pan / Bal (flex: 1)
     ImVec2 b2_vol_min(p0.x + 8.0f, p0.y + 60.0f);
@@ -2317,11 +2412,15 @@ bool AppWindow::verify_headless_ui_pass(xcm_eq10_t* eq_ptr, AudioEngine* audio_p
         state_.repeat_mode   = static_cast<RepeatMode>(i % 3);
         state_.shuffle_enabled = (i % 2 == 1);
         state_.playlist_collapsed = (i == 3);
+        if (i == 1 || i == 2 || i == 3) {
+            state_.transport_play_pause_toggle();
+        }
         apply_imgui_theme(state_.theme_id);
         state_.tick(1.0 / 60.0);
 
         ThemePalette pal = get_theme_palette(state_.theme_id);
         ImGui::NewFrame();
+        handle_keyboard_shortcuts();
 
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->Pos);

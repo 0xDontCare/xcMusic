@@ -228,6 +228,7 @@ struct UiState {
     void load_active_queue_track(bool auto_play);
     void transport_play();
     void transport_pause_toggle();
+    void transport_play_pause_toggle();
     void transport_stop();
     void transport_prev();
     void transport_next();

@@ -523,6 +523,18 @@ void UiState::transport_pause_toggle() {
     }
 }
 
+void UiState::transport_play_pause_toggle() {
+    if (playback_status == PlaybackStatus::Playing) {
+        playback_status = PlaybackStatus::Paused;
+        if (audio_engine) audio_engine->set_playing(false);
+    } else if (playback_status == PlaybackStatus::Paused) {
+        playback_status = PlaybackStatus::Playing;
+        if (audio_engine) audio_engine->set_playing(true);
+    } else {
+        transport_play();
+    }
+}
+
 void UiState::transport_stop() {
     playback_status = PlaybackStatus::Stopped;
     elapsed_sec = 0.0;

@@ -30,6 +30,7 @@ private:
     static SDL_HitTestResult SDLCALL hit_test_callback(SDL_Window* win, const SDL_Point* area, void* data);
 
     void update_cover_art_texture();
+    void handle_keyboard_shortcuts();
     void render_frame(double dt_sec);
     void render_title_bar(float width, const ThemePalette& pal);
     void render_top_deck(float width, const ThemePalette& pal);
