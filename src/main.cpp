@@ -87,6 +87,16 @@ int run_headless_verification() {
             f1.tag()->setTrack(1);
             f1.save();
         }
+        TagLib::FileRef f2(wav2.c_str());
+        if (!f2.isNull() && f2.tag()) {
+            f2.tag()->setTitle(TagLib::String("Aerodynamic", TagLib::String::UTF8));
+            f2.tag()->setArtist(TagLib::String("Daft Punk", TagLib::String::UTF8));
+            f2.tag()->setAlbum(TagLib::String("Homework", TagLib::String::UTF8));
+            f2.tag()->setGenre(TagLib::String("House", TagLib::String::UTF8));
+            f2.tag()->setYear(2001);
+            f2.tag()->setTrack(2);
+            f2.save();
+        }
     }
 
     db.add_library_folder(tmp_dir.string());
@@ -165,7 +175,7 @@ int run_headless_verification() {
     stretcher.setTimeRatio(1.02);
     std::printf("  [OK] RubberBand real-time phase-vocoder stretcher (44.1 kHz Stereo)\n");
 
-    // 5. Verify Phase 3 UI state bound to SQLite DatabaseManager
+    // 5. Verify Phase 3 UI state bound to SQLite DatabaseManager + Multi-Select Filters + Session Persistence
     xcm::UiState ui;
     ui.init_defaults(&audio.master_eq(), &audio, &db);
     ui.apply_eq_preset(1);
@@ -174,8 +184,54 @@ int run_headless_verification() {
         std::fprintf(stderr, "[FAIL] UiState SQLite synchronization failed.\n");
         return 1;
     }
-    std::printf("  [OK] Phase 3 UI State (%zu SQLite tracks, %zu playlists, %zu history entries)\n",
-                ui.all_tracks.size(), ui.playlists.size(), ui.history_records.size());
+
+    // Verify Ctrl+Click and Shift+Click multi-selection in Artist & Album filter panes
+    ui.select_artist_item(1, false, false);
+    if (ui.filtered_track_indices.size() != 1) {
+        std::fprintf(stderr, "[FAIL] Single artist filter selection failed.\n");
+        return 1;
+    }
+    ui.select_artist_item(2, true, false); // Ctrl+Click second artist
+    if (ui.filtered_track_indices.size() != 2 || !ui.is_artist_selected(1) || !ui.is_artist_selected(2)) {
+        std::fprintf(stderr, "[FAIL] Ctrl+Click multi-artist filter selection failed.\n");
+        return 1;
+    }
+    ui.select_album_item(1, false, false);
+    ui.select_album_item(2, false, true); // Shift+Click second album
+    if (ui.filtered_track_indices.size() != 2 || !ui.is_album_selected(1) || !ui.is_album_selected(2)) {
+        std::fprintf(stderr, "[FAIL] Shift+Click multi-album filter selection failed.\n");
+        return 1;
+    }
+    ui.reset_library_filter_selections();
+    ui.rebuild_library_filters();
+
+    // Verify Session State Persistence (Volume, Pan, Seek, Queue, Repeat, EQ, Theme)
+    ui.volume_pct = 64.0f;
+    ui.pan_balance = -0.25f;
+    ui.repeat_mode = xcm::RepeatMode::Off;
+    ui.shuffle_enabled = true;
+    ui.theme_id = xcm::ThemeId::WinampRetro;
+    ui.queue_track_indices = {0, 1};
+    ui.active_queue_pos = 1;
+    ui.selected_queue_pos = 1;
+    ui.elapsed_sec = 0.75;
+    ui.save_session_to_db();
+
+    xcm::UiState restored_ui;
+    restored_ui.init_defaults(&audio.master_eq(), &audio, &db);
+    if (std::fabs(restored_ui.volume_pct - 64.0f) > 0.01f ||
+        std::fabs(restored_ui.pan_balance - (-0.25f)) > 0.01f ||
+        restored_ui.repeat_mode != xcm::RepeatMode::Off ||
+        !restored_ui.shuffle_enabled ||
+        restored_ui.theme_id != xcm::ThemeId::WinampRetro ||
+        restored_ui.queue_track_indices.size() != 2 ||
+        restored_ui.active_queue_pos != 1 ||
+        std::fabs(restored_ui.elapsed_sec - 0.75) > 0.05) {
+        std::fprintf(stderr, "[FAIL] Session state persistence across restarts failed.\n");
+        return 1;
+    }
+    std::printf("  [OK] Phase 3 UI State (%zu SQLite tracks, Multi-Select Filters, Session Persistence verified)\n",
+                ui.all_tracks.size());
 
     // 6. Verify full Dear ImGui layout pass across all 4 Workspace Tabs, 4 Library Views & 4 Color Themes
     xcm::AppWindow test_win;

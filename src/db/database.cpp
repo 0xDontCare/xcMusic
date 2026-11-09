@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <xxhash.h>
@@ -164,6 +165,42 @@ bool DatabaseManager::initialize_schema() {
         );
 
         CREATE INDEX IF NOT EXISTS idx_play_history_time ON play_history(played_at DESC);
+
+        CREATE TABLE IF NOT EXISTS player_session (
+            session_id           INTEGER PRIMARY KEY CHECK (session_id = 1),
+            volume_pct           REAL NOT NULL DEFAULT 82.0,
+            pan_balance          REAL NOT NULL DEFAULT 0.0,
+            elapsed_sec          REAL NOT NULL DEFAULT 0.0,
+            active_queue_pos     INTEGER NOT NULL DEFAULT 0,
+            selected_queue_pos   INTEGER NOT NULL DEFAULT 0,
+            repeat_mode          INTEGER NOT NULL DEFAULT 1,
+            shuffle_enabled      INTEGER NOT NULL DEFAULT 0,
+            clock_show_remaining INTEGER NOT NULL DEFAULT 0,
+            mini_vis_mode        INTEGER NOT NULL DEFAULT 0,
+            vis_smoothing        REAL NOT NULL DEFAULT 0.72,
+            theme_id             INTEGER NOT NULL DEFAULT 0,
+            workspace_tab        INTEGER NOT NULL DEFAULT 0,
+            top_deck_tab         INTEGER NOT NULL DEFAULT 0,
+            library_nav          INTEGER NOT NULL DEFAULT 0,
+            playlist_collapsed   INTEGER NOT NULL DEFAULT 0,
+            eq_enabled           INTEGER NOT NULL DEFAULT 1,
+            eq_auto              INTEGER NOT NULL DEFAULT 0,
+            eq_preset_idx        INTEGER NOT NULL DEFAULT 0,
+            preamp_db            REAL NOT NULL DEFAULT 0.0,
+            eq_bands_blob        BLOB,
+            sort_column_idx      INTEGER NOT NULL DEFAULT 0,
+            sort_ascending       INTEGER NOT NULL DEFAULT 1,
+            browser_current_dir  TEXT NOT NULL DEFAULT '',
+            audio_backend_idx    INTEGER NOT NULL DEFAULT 0,
+            buffer_latency_ms    INTEGER NOT NULL DEFAULT 12,
+            gapless_playback     INTEGER NOT NULL DEFAULT 1,
+            replaygain_enabled   INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE TABLE IF NOT EXISTS session_queue (
+            position INTEGER PRIMARY KEY,
+            track_id INTEGER NOT NULL
+        );
     )SQL";
 
     return execute_sql_unlocked(kSchemaSql);
@@ -739,6 +776,170 @@ std::vector<std::string> DatabaseManager::import_m3u8(const std::string& m3u_pat
         paths.push_back(ec ? p.string() : canon.string());
     }
     return paths;
+}
+
+// =============================================================================
+// Persistent Player Session State
+// =============================================================================
+bool DatabaseManager::save_session_state(const DbSessionState& state) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return false;
+
+    static constexpr const char* kUpsertSessionSql = R"SQL(
+        INSERT OR REPLACE INTO player_session (
+            session_id,
+            volume_pct, pan_balance, elapsed_sec,
+            active_queue_pos, selected_queue_pos,
+            repeat_mode, shuffle_enabled, clock_show_remaining,
+            mini_vis_mode, vis_smoothing,
+            theme_id, workspace_tab, top_deck_tab, library_nav, playlist_collapsed,
+            eq_enabled, eq_auto, eq_preset_idx, preamp_db, eq_bands_blob,
+            sort_column_idx, sort_ascending, browser_current_dir,
+            audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled
+        ) VALUES (
+            1,
+            ?1, ?2, ?3,
+            ?4, ?5,
+            ?6, ?7, ?8,
+            ?9, ?10,
+            ?11, ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18, ?19, ?20,
+            ?21, ?22, ?23,
+            ?24, ?25, ?26, ?27
+        );
+    )SQL";
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kUpsertSessionSql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+
+    execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
+
+    sqlite3_bind_double(stmt, 1,  static_cast<double>(state.volume_pct));
+    sqlite3_bind_double(stmt, 2,  static_cast<double>(state.pan_balance));
+    sqlite3_bind_double(stmt, 3,  state.elapsed_sec);
+    sqlite3_bind_int(stmt,    4,  state.active_queue_pos);
+    sqlite3_bind_int(stmt,    5,  state.selected_queue_pos);
+    sqlite3_bind_int(stmt,    6,  state.repeat_mode);
+    sqlite3_bind_int(stmt,    7,  state.shuffle_enabled ? 1 : 0);
+    sqlite3_bind_int(stmt,    8,  state.clock_show_remaining ? 1 : 0);
+    sqlite3_bind_int(stmt,    9,  state.mini_vis_mode);
+    sqlite3_bind_double(stmt, 10, static_cast<double>(state.vis_smoothing));
+    sqlite3_bind_int(stmt,    11, state.theme_id);
+    sqlite3_bind_int(stmt,    12, state.workspace_tab);
+    sqlite3_bind_int(stmt,    13, state.top_deck_tab);
+    sqlite3_bind_int(stmt,    14, state.library_nav);
+    sqlite3_bind_int(stmt,    15, state.playlist_collapsed ? 1 : 0);
+    sqlite3_bind_int(stmt,    16, state.eq_enabled ? 1 : 0);
+    sqlite3_bind_int(stmt,    17, state.eq_auto ? 1 : 0);
+    sqlite3_bind_int(stmt,    18, state.eq_preset_idx);
+    sqlite3_bind_double(stmt, 19, static_cast<double>(state.preamp_db));
+    sqlite3_bind_blob(stmt,   20, state.eq_bands_db, static_cast<int>(sizeof(state.eq_bands_db)), SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt,    21, state.sort_column_idx);
+    sqlite3_bind_int(stmt,    22, state.sort_ascending ? 1 : 0);
+    sqlite3_bind_text(stmt,   23, state.browser_current_dir.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt,    24, state.audio_backend_idx);
+    sqlite3_bind_int(stmt,    25, state.buffer_latency_ms);
+    sqlite3_bind_int(stmt,    26, state.gapless_playback ? 1 : 0);
+    sqlite3_bind_int(stmt,    27, state.replaygain_enabled ? 1 : 0);
+
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    execute_sql_unlocked("DELETE FROM session_queue;");
+    if (!state.queue_track_ids.empty()) {
+        sqlite3_stmt* q_stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "INSERT INTO session_queue(position, track_id) VALUES (?1, ?2);",
+                               -1, &q_stmt, nullptr) == SQLITE_OK) {
+            for (size_t i = 0; i < state.queue_track_ids.size(); ++i) {
+                sqlite3_reset(q_stmt);
+                sqlite3_bind_int(q_stmt, 1, static_cast<int>(i));
+                sqlite3_bind_int64(q_stmt, 2, static_cast<sqlite3_int64>(state.queue_track_ids[i]));
+                sqlite3_step(q_stmt);
+            }
+            sqlite3_finalize(q_stmt);
+        }
+    }
+
+    return execute_sql_unlocked("COMMIT;") && ok;
+}
+
+bool DatabaseManager::load_session_state(DbSessionState& out_state) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return false;
+
+    static constexpr const char* kSelectSessionSql = R"SQL(
+        SELECT
+            volume_pct, pan_balance, elapsed_sec,
+            active_queue_pos, selected_queue_pos,
+            repeat_mode, shuffle_enabled, clock_show_remaining,
+            mini_vis_mode, vis_smoothing,
+            theme_id, workspace_tab, top_deck_tab, library_nav, playlist_collapsed,
+            eq_enabled, eq_auto, eq_preset_idx, preamp_db, eq_bands_blob,
+            sort_column_idx, sort_ascending, browser_current_dir,
+            audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled
+        FROM player_session
+        WHERE session_id = 1;
+    )SQL";
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSelectSessionSql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+
+    if (sqlite3_step(stmt) != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        return false;
+    }
+
+    out_state.volume_pct           = static_cast<float>(sqlite3_column_double(stmt, 0));
+    out_state.pan_balance          = static_cast<float>(sqlite3_column_double(stmt, 1));
+    out_state.elapsed_sec          = sqlite3_column_double(stmt, 2);
+    out_state.active_queue_pos     = sqlite3_column_int(stmt, 3);
+    out_state.selected_queue_pos   = sqlite3_column_int(stmt, 4);
+    out_state.repeat_mode          = sqlite3_column_int(stmt, 5);
+    out_state.shuffle_enabled      = (sqlite3_column_int(stmt, 6) != 0);
+    out_state.clock_show_remaining = (sqlite3_column_int(stmt, 7) != 0);
+    out_state.mini_vis_mode        = sqlite3_column_int(stmt, 8);
+    out_state.vis_smoothing        = static_cast<float>(sqlite3_column_double(stmt, 9));
+    out_state.theme_id             = sqlite3_column_int(stmt, 10);
+    out_state.workspace_tab        = sqlite3_column_int(stmt, 11);
+    out_state.top_deck_tab         = sqlite3_column_int(stmt, 12);
+    out_state.library_nav          = sqlite3_column_int(stmt, 13);
+    out_state.playlist_collapsed   = (sqlite3_column_int(stmt, 14) != 0);
+    out_state.eq_enabled           = (sqlite3_column_int(stmt, 15) != 0);
+    out_state.eq_auto              = (sqlite3_column_int(stmt, 16) != 0);
+    out_state.eq_preset_idx        = sqlite3_column_int(stmt, 17);
+    out_state.preamp_db            = static_cast<float>(sqlite3_column_double(stmt, 18));
+
+    const void* blob_ptr = sqlite3_column_blob(stmt, 19);
+    int blob_bytes       = sqlite3_column_bytes(stmt, 19);
+    if (blob_ptr && blob_bytes == static_cast<int>(sizeof(out_state.eq_bands_db))) {
+        std::memcpy(out_state.eq_bands_db, blob_ptr, sizeof(out_state.eq_bands_db));
+    }
+
+    out_state.sort_column_idx      = sqlite3_column_int(stmt, 20);
+    out_state.sort_ascending       = (sqlite3_column_int(stmt, 21) != 0);
+    out_state.browser_current_dir  = safe_column_text(stmt, 22);
+    out_state.audio_backend_idx    = sqlite3_column_int(stmt, 23);
+    out_state.buffer_latency_ms    = sqlite3_column_int(stmt, 24);
+    out_state.gapless_playback     = (sqlite3_column_int(stmt, 25) != 0);
+    out_state.replaygain_enabled   = (sqlite3_column_int(stmt, 26) != 0);
+
+    sqlite3_finalize(stmt);
+
+    out_state.queue_track_ids.clear();
+    sqlite3_stmt* q_stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT track_id FROM session_queue ORDER BY position ASC;",
+                           -1, &q_stmt, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(q_stmt) == SQLITE_ROW) {
+            out_state.queue_track_ids.push_back(static_cast<uint64_t>(sqlite3_column_int64(q_stmt, 0)));
+        }
+        sqlite3_finalize(q_stmt);
+    }
+
+    return true;
 }
 
 // =============================================================================

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <unordered_map>
 
 namespace xcm {
@@ -132,6 +133,10 @@ void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr, Databas
 
     refresh_portable_devices();
     refresh_browser_dir(default_music_dir);
+
+    if (db_manager) {
+        load_session_from_db();
+    }
 }
 
 void UiState::reload_from_database() {
@@ -603,8 +608,213 @@ void UiState::play_external_file(const std::string& filepath) {
     load_active_queue_track(true);
 }
 
+bool UiState::is_artist_selected(int idx) const {
+    if (idx < 0 || idx >= static_cast<int>(artist_filters.size())) return false;
+    if (idx < static_cast<int>(selected_artist_mask.size())) {
+        return selected_artist_mask[idx] != 0;
+    }
+    return selected_artist_idx == idx;
+}
+
+bool UiState::is_album_selected(int idx) const {
+    if (idx < 0 || idx >= static_cast<int>(album_filters.size())) return false;
+    if (idx < static_cast<int>(selected_album_mask.size())) {
+        return selected_album_mask[idx] != 0;
+    }
+    return selected_album_idx == idx;
+}
+
+void UiState::reset_library_filter_selections() {
+    selected_artist_idx     = 0;
+    selected_album_idx      = 0;
+    last_clicked_artist_idx = 0;
+    last_clicked_album_idx  = 0;
+    selected_artist_mask.assign(artist_filters.size(), 0);
+    if (!selected_artist_mask.empty()) selected_artist_mask[0] = 1;
+    selected_album_mask.assign(album_filters.size(), 0);
+    if (!selected_album_mask.empty()) selected_album_mask[0] = 1;
+}
+
+void UiState::select_artist_item(int idx, bool ctrl_held, bool shift_held) {
+    if (idx < 0 || idx >= static_cast<int>(artist_filters.size())) return;
+    if (selected_artist_mask.size() != artist_filters.size()) {
+        selected_artist_mask.assign(artist_filters.size(), 0);
+        if (!selected_artist_mask.empty()) selected_artist_mask[0] = 1;
+    }
+
+    if (idx == 0) {
+        // Clicking "All Artists" resets artist & album selection to All
+        std::fill(selected_artist_mask.begin(), selected_artist_mask.end(), 0);
+        selected_artist_mask[0] = 1;
+        selected_artist_idx     = 0;
+        last_clicked_artist_idx = 0;
+        selected_album_idx      = 0;
+        last_clicked_album_idx  = 0;
+        selected_album_mask.clear();
+        rebuild_library_filters();
+        return;
+    }
+
+    if (shift_held) {
+        int anchor = (last_clicked_artist_idx > 0 &&
+                      last_clicked_artist_idx < static_cast<int>(artist_filters.size()))
+                         ? last_clicked_artist_idx
+                         : idx;
+        if (!ctrl_held) {
+            std::fill(selected_artist_mask.begin(), selected_artist_mask.end(), 0);
+        }
+        selected_artist_mask[0] = 0;
+        int lo = std::max(1, std::min(anchor, idx));
+        int hi = std::min(static_cast<int>(artist_filters.size()) - 1, std::max(anchor, idx));
+        for (int k = lo; k <= hi; ++k) {
+            selected_artist_mask[k] = 1;
+        }
+    } else if (ctrl_held) {
+        selected_artist_mask[0] = 0;
+        selected_artist_mask[idx] = (selected_artist_mask[idx] == 0) ? 1 : 0;
+        last_clicked_artist_idx = idx;
+    } else {
+        std::fill(selected_artist_mask.begin(), selected_artist_mask.end(), 0);
+        selected_artist_mask[idx] = 1;
+        last_clicked_artist_idx   = idx;
+        // Normal single-click on an artist resets Album pane to "All Albums"
+        selected_album_idx     = 0;
+        last_clicked_album_idx = 0;
+        selected_album_mask.clear();
+    }
+
+    // Check if any specific artist (> 0) is selected; if none, fall back to "All Artists" (index 0)
+    int first_sel = 0;
+    for (int i = 1; i < static_cast<int>(selected_artist_mask.size()); ++i) {
+        if (selected_artist_mask[i] != 0) {
+            first_sel = i;
+            break;
+        }
+    }
+    if (first_sel == 0) {
+        selected_artist_mask[0] = 1;
+    }
+    selected_artist_idx = first_sel;
+
+    rebuild_library_filters();
+}
+
+void UiState::select_album_item(int idx, bool ctrl_held, bool shift_held) {
+    if (idx < 0 || idx >= static_cast<int>(album_filters.size())) return;
+    if (selected_album_mask.size() != album_filters.size()) {
+        selected_album_mask.assign(album_filters.size(), 0);
+        if (!selected_album_mask.empty()) selected_album_mask[0] = 1;
+    }
+
+    if (idx == 0) {
+        std::fill(selected_album_mask.begin(), selected_album_mask.end(), 0);
+        selected_album_mask[0] = 1;
+        selected_album_idx     = 0;
+        last_clicked_album_idx = 0;
+        rebuild_library_filters();
+        return;
+    }
+
+    if (shift_held) {
+        int anchor = (last_clicked_album_idx > 0 &&
+                      last_clicked_album_idx < static_cast<int>(album_filters.size()))
+                         ? last_clicked_album_idx
+                         : idx;
+        if (!ctrl_held) {
+            std::fill(selected_album_mask.begin(), selected_album_mask.end(), 0);
+        }
+        selected_album_mask[0] = 0;
+        int lo = std::max(1, std::min(anchor, idx));
+        int hi = std::min(static_cast<int>(album_filters.size()) - 1, std::max(anchor, idx));
+        for (int k = lo; k <= hi; ++k) {
+            selected_album_mask[k] = 1;
+        }
+    } else if (ctrl_held) {
+        selected_album_mask[0] = 0;
+        selected_album_mask[idx] = (selected_album_mask[idx] == 0) ? 1 : 0;
+        last_clicked_album_idx = idx;
+    } else {
+        std::fill(selected_album_mask.begin(), selected_album_mask.end(), 0);
+        selected_album_mask[idx] = 1;
+        last_clicked_album_idx   = idx;
+    }
+
+    int first_sel = 0;
+    for (int i = 1; i < static_cast<int>(selected_album_mask.size()); ++i) {
+        if (selected_album_mask[i] != 0) {
+            first_sel = i;
+            break;
+        }
+    }
+    if (first_sel == 0) {
+        selected_album_mask[0] = 1;
+    }
+    selected_album_idx = first_sel;
+
+    rebuild_library_filters();
+}
+
+std::vector<int> UiState::get_tracks_for_artist_selection() const {
+    std::string q(search_query);
+    std::set<std::string> active_artists;
+    if (selected_artist_mask.size() == artist_filters.size() &&
+        !selected_artist_mask.empty() && selected_artist_mask[0] == 0) {
+        for (size_t i = 1; i < artist_filters.size(); ++i) {
+            if (selected_artist_mask[i] != 0) {
+                active_artists.insert(artist_filters[i].first);
+            }
+        }
+    } else if (selected_artist_idx > 0 && selected_artist_idx < static_cast<int>(artist_filters.size())) {
+        active_artists.insert(artist_filters[selected_artist_idx].first);
+    }
+
+    std::vector<int> out;
+    for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+        const auto& t = all_tracks[i];
+        bool matches_q = q.empty() ||
+                         contains_case_insensitive(t.title, q) ||
+                         contains_case_insensitive(t.artist, q) ||
+                         contains_case_insensitive(t.album, q) ||
+                         contains_case_insensitive(t.genre, q);
+        bool matches_artist = active_artists.empty() || (active_artists.count(t.artist) > 0);
+        if (matches_q && matches_artist) {
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
+std::vector<int> UiState::get_tracks_for_album_selection() const {
+    return filtered_track_indices;
+}
+
 void UiState::rebuild_library_filters() {
     std::string q(search_query);
+
+    // Preserve currently selected artist names and album labels prior to rebuilding filter lists
+    std::set<std::string> prev_selected_artists;
+    if (selected_artist_mask.size() == artist_filters.size() &&
+        !selected_artist_mask.empty() && selected_artist_mask[0] == 0) {
+        for (size_t i = 1; i < artist_filters.size(); ++i) {
+            if (selected_artist_mask[i] != 0) {
+                prev_selected_artists.insert(artist_filters[i].first);
+            }
+        }
+    } else if (selected_artist_idx > 0 && selected_artist_idx < static_cast<int>(artist_filters.size())) {
+        prev_selected_artists.insert(artist_filters[selected_artist_idx].first);
+    }
+
+    std::set<std::string> prev_selected_albums;
+    if (selected_album_mask.size() == album_filters.size() &&
+        !selected_album_mask.empty() && selected_album_mask[0] == 0) {
+        for (size_t i = 1; i < album_filters.size(); ++i) {
+            if (selected_album_mask[i] != 0) {
+                prev_selected_albums.insert(album_filters[i].first);
+            }
+        }
+    } else if (selected_album_idx > 0 && selected_album_idx < static_cast<int>(album_filters.size())) {
+        prev_selected_albums.insert(album_filters[selected_album_idx].first);
+    }
 
     // 1. Collect matching artists across tracks matching search_query
     std::map<std::string, int> artist_counts;
@@ -626,15 +836,30 @@ void UiState::rebuild_library_filters() {
     for (const auto& kv : artist_counts) {
         artist_filters.emplace_back(kv.first, kv.second);
     }
-    if (selected_artist_idx >= static_cast<int>(artist_filters.size())) {
-        selected_artist_idx = 0;
+
+    // Rebuild selected_artist_mask & active_artists set
+    selected_artist_mask.assign(artist_filters.size(), 0);
+    std::set<std::string> active_artists;
+    int first_artist_idx = 0;
+    for (int i = 1; i < static_cast<int>(artist_filters.size()); ++i) {
+        if (prev_selected_artists.count(artist_filters[i].first) > 0) {
+            selected_artist_mask[i] = 1;
+            active_artists.insert(artist_filters[i].first);
+            if (first_artist_idx == 0) first_artist_idx = i;
+        }
+    }
+    if (first_artist_idx == 0) {
+        selected_artist_mask[0] = 1;
+        selected_artist_idx     = 0;
+        last_clicked_artist_idx = 0;
+    } else {
+        selected_artist_idx = first_artist_idx;
+        if (last_clicked_artist_idx >= static_cast<int>(artist_filters.size())) {
+            last_clicked_artist_idx = first_artist_idx;
+        }
     }
 
-    std::string active_artist = (selected_artist_idx > 0)
-                                    ? artist_filters[selected_artist_idx].first
-                                    : "";
-
-    // 2. Collect matching albums for selected artist + search_query
+    // 2. Collect matching albums for selected artist(s) + search_query
     std::map<std::string, int> album_counts;
     int total_artist_matches = 0;
     for (const auto& t : all_tracks) {
@@ -643,7 +868,7 @@ void UiState::rebuild_library_filters() {
                          contains_case_insensitive(t.artist, q) ||
                          contains_case_insensitive(t.album, q) ||
                          contains_case_insensitive(t.genre, q);
-        bool matches_artist = active_artist.empty() || (t.artist == active_artist);
+        bool matches_artist = active_artists.empty() || (active_artists.count(t.artist) > 0);
         if (matches_q && matches_artist) {
             std::string album_label = (t.year > 0)
                 ? (t.album + " (" + std::to_string(t.year) + ")")
@@ -658,15 +883,30 @@ void UiState::rebuild_library_filters() {
     for (const auto& kv : album_counts) {
         album_filters.emplace_back(kv.first, kv.second);
     }
-    if (selected_album_idx >= static_cast<int>(album_filters.size())) {
-        selected_album_idx = 0;
+
+    // Rebuild selected_album_mask & active_albums set
+    selected_album_mask.assign(album_filters.size(), 0);
+    std::set<std::string> active_albums;
+    int first_album_idx = 0;
+    for (int i = 1; i < static_cast<int>(album_filters.size()); ++i) {
+        if (prev_selected_albums.count(album_filters[i].first) > 0) {
+            selected_album_mask[i] = 1;
+            active_albums.insert(album_filters[i].first);
+            if (first_album_idx == 0) first_album_idx = i;
+        }
+    }
+    if (first_album_idx == 0) {
+        selected_album_mask[0] = 1;
+        selected_album_idx     = 0;
+        last_clicked_album_idx = 0;
+    } else {
+        selected_album_idx = first_album_idx;
+        if (last_clicked_album_idx >= static_cast<int>(album_filters.size())) {
+            last_clicked_album_idx = first_album_idx;
+        }
     }
 
-    std::string active_album_label = (selected_album_idx > 0)
-                                         ? album_filters[selected_album_idx].first
-                                         : "";
-
-    // 3. Populate filtered_track_indices
+    // 3. Populate filtered_track_indices across all selected artists and selected albums
     filtered_track_indices.clear();
     for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
         const auto& t = all_tracks[i];
@@ -675,11 +915,11 @@ void UiState::rebuild_library_filters() {
                          contains_case_insensitive(t.artist, q) ||
                          contains_case_insensitive(t.album, q) ||
                          contains_case_insensitive(t.genre, q);
-        bool matches_artist = active_artist.empty() || (t.artist == active_artist);
+        bool matches_artist = active_artists.empty() || (active_artists.count(t.artist) > 0);
         std::string album_label = (t.year > 0)
             ? (t.album + " (" + std::to_string(t.year) + ")")
             : t.album;
-        bool matches_album = active_album_label.empty() || (album_label == active_album_label);
+        bool matches_album = active_albums.empty() || (active_albums.count(album_label) > 0);
 
         if (matches_q && matches_artist && matches_album) {
             filtered_track_indices.push_back(i);
@@ -729,6 +969,129 @@ void UiState::sort_filtered_tracks() {
                      });
 }
 
+void UiState::save_session_to_db() {
+    if (!db_manager) return;
+
+    DbSessionState s;
+    s.volume_pct           = volume_pct;
+    s.pan_balance          = pan_balance;
+    s.elapsed_sec          = elapsed_sec;
+    s.active_queue_pos     = active_queue_pos;
+    s.selected_queue_pos   = selected_queue_pos;
+    s.repeat_mode          = static_cast<int>(repeat_mode);
+    s.shuffle_enabled      = shuffle_enabled;
+    s.clock_show_remaining = clock_show_remaining;
+    s.mini_vis_mode        = static_cast<int>(mini_vis_mode);
+    s.vis_smoothing        = vis_smoothing;
+    s.theme_id             = static_cast<int>(theme_id);
+    s.workspace_tab        = static_cast<int>(workspace_tab);
+    s.top_deck_tab         = static_cast<int>(top_deck_tab);
+    s.library_nav          = static_cast<int>(library_nav);
+    s.playlist_collapsed   = playlist_collapsed;
+    s.eq_auto              = eq_auto;
+    s.eq_preset_idx        = eq_preset_idx;
+
+    if (master_eq) {
+        s.eq_enabled = master_eq->enabled;
+        s.preamp_db  = master_eq->preamp_db;
+        for (size_t b = 0; b < XCM_EQ_BAND_COUNT; ++b) {
+            s.eq_bands_db[b] = master_eq->band_gains_db[b];
+        }
+    }
+
+    s.sort_column_idx     = sort_column_idx;
+    s.sort_ascending      = sort_ascending;
+    s.browser_current_dir = browser_current_dir;
+    s.audio_backend_idx   = audio_backend_idx;
+    s.buffer_latency_ms   = buffer_latency_ms;
+    s.gapless_playback    = gapless_playback;
+    s.replaygain_enabled  = replaygain_enabled;
+
+    s.queue_track_ids.reserve(queue_track_indices.size());
+    for (int idx : queue_track_indices) {
+        if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
+            s.queue_track_ids.push_back(all_tracks[idx].track_id);
+        }
+    }
+
+    db_manager->save_session_state(s);
+}
+
+void UiState::load_session_from_db() {
+    if (!db_manager) return;
+
+    DbSessionState s;
+    if (!db_manager->load_session_state(s)) {
+        return;
+    }
+
+    volume_pct           = std::clamp(s.volume_pct, 0.0f, 100.0f);
+    pan_balance          = std::clamp(s.pan_balance, -1.0f, 1.0f);
+    repeat_mode          = static_cast<RepeatMode>(std::clamp(s.repeat_mode, 0, 2));
+    shuffle_enabled      = s.shuffle_enabled;
+    clock_show_remaining = s.clock_show_remaining;
+    mini_vis_mode        = static_cast<MiniVisMode>(std::clamp(s.mini_vis_mode, 0, 2));
+    vis_smoothing        = std::clamp(s.vis_smoothing, 0.1f, 0.95f);
+    theme_id             = static_cast<ThemeId>(std::clamp(s.theme_id, 0, 3));
+    workspace_tab        = static_cast<WorkspaceTab>(std::clamp(s.workspace_tab, 0, 3));
+    top_deck_tab         = static_cast<TopDeckRightTab>(std::clamp(s.top_deck_tab, 0, 2));
+    library_nav          = static_cast<LibraryNavNode>(std::clamp(s.library_nav, 0, 3));
+    playlist_collapsed   = s.playlist_collapsed;
+    eq_auto              = s.eq_auto;
+    eq_preset_idx        = std::clamp(s.eq_preset_idx, 0, 5);
+
+    if (master_eq) {
+        master_eq->enabled   = s.eq_enabled;
+        master_eq->preamp_db = std::clamp(s.preamp_db, -12.0f, 12.0f);
+        for (size_t b = 0; b < XCM_EQ_BAND_COUNT; ++b) {
+            xcm_eq10_set_band_gain(master_eq, b, std::clamp(s.eq_bands_db[b], -12.0f, 12.0f));
+        }
+    }
+
+    sort_column_idx    = std::clamp(s.sort_column_idx, 0, 5);
+    sort_ascending     = s.sort_ascending;
+    audio_backend_idx  = std::clamp(s.audio_backend_idx, 0, 2);
+    buffer_latency_ms  = std::clamp(s.buffer_latency_ms, 4, 40);
+    gapless_playback   = s.gapless_playback;
+    replaygain_enabled = s.replaygain_enabled;
+
+    std::error_code ec;
+    if (!s.browser_current_dir.empty() && std::filesystem::is_directory(s.browser_current_dir, ec)) {
+        refresh_browser_dir(s.browser_current_dir);
+    }
+
+    sort_filtered_tracks();
+
+    if (audio_engine) {
+        audio_engine->set_volume_pan(volume_pct, pan_balance);
+    }
+
+    // Restore queue & active track + seek position
+    std::unordered_map<uint64_t, int> id_to_idx;
+    id_to_idx.reserve(all_tracks.size());
+    for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+        id_to_idx[all_tracks[i].track_id] = i;
+    }
+
+    queue_track_indices.clear();
+    for (uint64_t tid : s.queue_track_ids) {
+        auto it = id_to_idx.find(tid);
+        if (it != id_to_idx.end()) {
+            queue_track_indices.push_back(it->second);
+        }
+    }
+
+    if (!queue_track_indices.empty()) {
+        int max_pos        = static_cast<int>(queue_track_indices.size()) - 1;
+        active_queue_pos   = std::clamp(s.active_queue_pos, 0, max_pos);
+        selected_queue_pos = std::clamp(s.selected_queue_pos, 0, max_pos);
+        load_active_queue_track(false);
+        if (s.elapsed_sec > 0.0) {
+            transport_seek(s.elapsed_sec);
+        }
+    }
+}
+
 void UiState::apply_eq_preset(int preset_idx) {
     eq_preset_idx = preset_idx;
     if (!master_eq) return;
@@ -756,6 +1119,11 @@ void UiState::apply_eq_preset(int preset_idx) {
 
 void UiState::tick(double dt_sec) {
     anim_time_sec += dt_sec;
+    session_autosave_timer += dt_sec;
+    if (session_autosave_timer >= 5.0) {
+        session_autosave_timer = 0.0;
+        save_session_to_db();
+    }
 
     // Check if background TagLib scanner finished
     if (scanner.consume_scan_completed()) {

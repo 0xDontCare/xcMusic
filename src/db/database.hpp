@@ -64,6 +64,37 @@ struct DbHistoryRecord {
     bool        autodj_session = false;
 };
 
+struct DbSessionState {
+    float                 volume_pct           = 82.0f;
+    float                 pan_balance          = 0.0f;
+    double                elapsed_sec          = 0.0;
+    int                   active_queue_pos     = 0;
+    int                   selected_queue_pos   = 0;
+    int                   repeat_mode          = 1; // 0=Off, 1=All, 2=One
+    bool                  shuffle_enabled      = false;
+    bool                  clock_show_remaining = false;
+    int                   mini_vis_mode        = 0;
+    float                 vis_smoothing        = 0.72f;
+    int                   theme_id             = 0;
+    int                   workspace_tab        = 0;
+    int                   top_deck_tab         = 0;
+    int                   library_nav          = 0;
+    bool                  playlist_collapsed   = false;
+    bool                  eq_enabled           = true;
+    bool                  eq_auto              = false;
+    int                   eq_preset_idx        = 0;
+    float                 preamp_db            = 0.0f;
+    float                 eq_bands_db[10]      = {0.0f};
+    int                   sort_column_idx      = 0;
+    bool                  sort_ascending       = true;
+    std::string           browser_current_dir;
+    int                   audio_backend_idx    = 0;
+    int                   buffer_latency_ms    = 12;
+    bool                  gapless_playback     = true;
+    bool                  replaygain_enabled   = true;
+    std::vector<uint64_t> queue_track_ids;
+};
+
 class DatabaseManager {
 public:
     DatabaseManager() = default;
@@ -108,6 +139,10 @@ public:
     // External .m3u / .m3u8 Import & Export
     static bool export_m3u8(const std::string& m3u_path, const std::vector<DbTrackRecord>& tracks);
     static std::vector<std::string> import_m3u8(const std::string& m3u_path);
+
+    // Persistent Player Session State (Volume, Seek, Queue, EQ, Layout)
+    bool save_session_state(const DbSessionState& state);
+    bool load_session_state(DbSessionState& out_state);
 
     // Hashing Utilities
     static uint64_t compute_track_id(const std::string& canonical_path, int64_t mtime);

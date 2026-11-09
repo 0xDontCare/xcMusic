@@ -128,12 +128,17 @@ struct UiState {
     std::vector<int>     filtered_track_indices;
     std::vector<std::pair<std::string, int>> artist_filters; // (Artist, count)
     std::vector<std::pair<std::string, int>> album_filters;  // (Album, count)
+    std::vector<uint8_t> selected_artist_mask;               // 1 = selected (index 0 = All Artists)
+    std::vector<uint8_t> selected_album_mask;                // 1 = selected (index 0 = All Albums)
+    int                  last_clicked_artist_idx = 0;
+    int                  last_clicked_album_idx = 0;
     char                 search_query[256] = {0};
-    int                  selected_artist_idx = 0; // 0 = All Artists
-    int                  selected_album_idx = 0;  // 0 = All Albums
+    int                  selected_artist_idx = 0; // 0 = All Artists (primary selection)
+    int                  selected_album_idx = 0;  // 0 = All Albums (primary selection)
     int                  selected_library_row = 0;
     int                  sort_column_idx = 0;     // 0=Default, 1=Title, 2=Artist, 3=Album, 4=BPM, 5=Length
     bool                 sort_ascending = true;
+    double               session_autosave_timer = 0.0;
 
     // Watched Library Folders & Scanner UI state
     std::vector<std::string> watched_folders;
@@ -204,6 +209,17 @@ struct UiState {
 
     void rebuild_library_filters();
     void sort_filtered_tracks();
+    bool is_artist_selected(int idx) const;
+    bool is_album_selected(int idx) const;
+    void select_artist_item(int idx, bool ctrl_held, bool shift_held);
+    void select_album_item(int idx, bool ctrl_held, bool shift_held);
+    void reset_library_filter_selections();
+    std::vector<int> get_tracks_for_artist_selection() const;
+    std::vector<int> get_tracks_for_album_selection() const;
+
+    void save_session_to_db();
+    void load_session_from_db();
+
     void apply_eq_preset(int preset_idx);
     void tick(double dt_sec);
     void refresh_browser_dir(const std::string& path);
