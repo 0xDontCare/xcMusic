@@ -58,7 +58,10 @@ target_include_directories(imgui SYSTEM PUBLIC
     "${IMGUI_DIR}/misc/freetype"
 )
 
-target_compile_definitions(imgui PUBLIC IMGUI_ENABLE_FREETYPE)
+target_compile_definitions(imgui PUBLIC
+    IMGUI_ENABLE_FREETYPE
+    IMGUI_USE_WCHAR32
+)
 
 target_link_libraries(imgui PUBLIC
     PkgConfig::SDL3

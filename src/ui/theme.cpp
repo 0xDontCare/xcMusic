@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <imgui_freetype.h>
 
 namespace xcm {
 
@@ -140,6 +142,82 @@ void apply_imgui_theme(ThemeId id) {
     colors[ImGuiCol_TableBorderLight]     = to_vec4(pal.border_subtle);
     colors[ImGuiCol_TableRowBg]           = ImVec4(0, 0, 0, 0);
     colors[ImGuiCol_TableRowBgAlt]        = ImVec4(1, 1, 1, (id == ThemeId::WireframeLight) ? 0.03f : 0.02f);
+}
+
+bool configure_multilingual_fonts(float base_size_px) {
+    namespace fs = std::filesystem;
+    ImGuiIO& io = ImGui::GetIO();
+    io.Fonts->Clear();
+
+    auto file_ok = [](const char* path) -> bool {
+        std::error_code ec;
+        return path && fs::exists(path, ec) && fs::is_regular_file(path, ec);
+    };
+
+    // 1. Primary Technical Monospace Font (matches UI_prototype.html monospace aesthetic
+    //    and covers Basic/Extended Latin, Central/Eastern European, Cyrillic, Greek, and symbols)
+    static const char* kPrimaryCandidates[] = {
+        "assets/fonts/primary.ttf",
+        "assets/fonts/primary.otf",
+        "/usr/share/fonts/jetbrains-mono-fonts/JetBrainsMono-Regular.otf",
+        "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
+        "/usr/share/fonts/adobe-source-code-pro-fonts/SourceCodePro-Regular.otf",
+        "/usr/share/fonts/fira-code/FiraCode-Regular.ttf",
+        "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf"
+    };
+
+    ImFont* base_font = nullptr;
+    std::string chosen_primary;
+    for (const char* cand : kPrimaryCandidates) {
+        if (file_ok(cand)) {
+            ImFontConfig cfg;
+            cfg.OversampleH = 2;
+            cfg.OversampleV = 1;
+            base_font = io.Fonts->AddFontFromFileTTF(cand, base_size_px, &cfg);
+            if (base_font) {
+                chosen_primary = cand;
+                break;
+            }
+        }
+    }
+
+    if (!base_font) {
+        base_font = io.Fonts->AddFontDefault();
+    }
+
+    // 2. Merged Fallback Chain (Dynamic on-demand FreeType rasterization for all Unicode planes)
+    //    Covers Extended Latin, Cyrillic, Greek, CJK (Chinese/Japanese/Korean), Arabic, Hebrew,
+    //    Thai, Devanagari, Armenian, Georgian, and technical/musical symbols.
+    static const char* kFallbackCandidates[] = {
+        "assets/fonts/fallback.ttf",
+        "assets/fonts/fallback.ttc",
+        "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidSansJapanese.ttf",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidSansHebrew-Regular.ttf",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidKufi-Regular.ttf",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidSansThai.ttf",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidSansArmenian.ttf",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidSansGeorgian.ttf",
+        "/usr/share/fonts/google-noto-emoji-fonts/NotoEmoji-Regular.ttf"
+    };
+
+    for (const char* fb_path : kFallbackCandidates) {
+        if (!file_ok(fb_path) || chosen_primary == fb_path) {
+            continue;
+        }
+        ImFontConfig merge_cfg;
+        merge_cfg.MergeMode   = true;
+        merge_cfg.OversampleH = 1;
+        merge_cfg.OversampleV = 1;
+        io.Fonts->AddFontFromFileTTF(fb_path, base_size_px, &merge_cfg);
+    }
+
+    return base_font != nullptr;
 }
 
 static void draw_dashed_line(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 col, float dash_len, float gap_len) {

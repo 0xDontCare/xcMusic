@@ -96,6 +96,7 @@ bool AppWindow::init(const char* title, int width, int height, xcm_eq10_t* eq_pt
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr; // Keep deterministic fixed layout matching prototype
 
+    configure_multilingual_fonts(13.0f);
     apply_imgui_theme(state_.theme_id);
 
     ImGui_ImplSDL3_InitForOpenGL(window_, gl_context_);
@@ -1588,11 +1589,12 @@ bool AppWindow::verify_headless_ui_pass(xcm_eq10_t* eq_ptr, AudioEngine* audio_p
     io.DisplaySize = ImVec2(1360.0f, 820.0f);
     io.DeltaTime   = 1.0f / 60.0f;
     io.IniFilename = nullptr;
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
 
-    unsigned char* pixels = nullptr;
-    int tex_w = 0, tex_h = 0;
-    io.Fonts->GetTexDataAsRGBA32(&pixels, &tex_w, &tex_h);
-    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    if (!configure_multilingual_fonts(13.0f)) {
+        ImGui::DestroyContext(ctx);
+        return false;
+    }
 
     // Exercise all combinations of TopDeckRightTab, WorkspaceTab, ThemeId, and Playlist collapse state
     const WorkspaceTab ws_tabs[] = {
@@ -1638,11 +1640,49 @@ bool AppWindow::verify_headless_ui_pass(xcm_eq10_t* eq_ptr, AudioEngine* audio_p
             render_top_deck(vp->Size.x, pal);
             render_workspace(vp->Size.x, vp->Size.y - 26.0f - 155.0f, pal);
             render_modals(pal);
+
+            // Exercise dynamic FreeType rasterization for Latin-Ext, Cyrillic, Japanese, Chinese & Korean
+            ImGui::SetCursorPos(ImVec2(8.0f, 4.0f));
+            ImGui::TextUnformatted("UTF-8 Test: Đorđe Balašević | Čudna šuma | Кино - Группа крови | 久石譲 - 初音ミク | 周杰倫 - 夜曲 | 아이유 - 밤편지");
+
+            if (i == 0) {
+                ImFontBaked* baked = ImGui::GetFontBaked();
+                const ImWchar kTestCodepoints[] = {
+                    0x010C, // Č (Latin Extended-A)
+                    0x0111, // đ (Latin Extended-A)
+                    0x041A, // К (Cyrillic)
+                    0x0438, // и (Cyrillic)
+                    0x30DF, // ミ (Katakana)
+                    0x591C, // 夜 (CJK Unified Ideograph)
+                    0xAC00  // 가 (Hangul Syllable)
+                };
+                for (ImWchar cp : kTestCodepoints) {
+                    if (!baked || !baked->FindGlyphNoFallback(cp)) {
+                        std::fprintf(stderr, "[AppWindow] Missing glyph for Unicode U+%04X\n", static_cast<unsigned int>(cp));
+                        ImGui::End();
+                        ImGui::PopStyleVar(2);
+                        ImGui::DestroyContext(ctx);
+                        return false;
+                    }
+                }
+            }
         }
         ImGui::End();
         ImGui::PopStyleVar(2);
 
         ImGui::Render();
+        ImDrawData* draw_data = ImGui::GetDrawData();
+        if (draw_data && draw_data->Textures) {
+            for (ImTextureData* tex : *draw_data->Textures) {
+                if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates) {
+                    tex->SetTexID(static_cast<ImTextureID>(1));
+                    tex->SetStatus(ImTextureStatus_OK);
+                } else if (tex->Status == ImTextureStatus_WantDestroy) {
+                    tex->SetTexID(ImTextureID_Invalid);
+                    tex->SetStatus(ImTextureStatus_Destroyed);
+                }
+            }
+        }
     }
 
     ImGui::DestroyContext(ctx);

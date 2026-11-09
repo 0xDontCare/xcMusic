@@ -8,6 +8,9 @@
 #include <filesystem>
 #include <map>
 
+#include <fileref.h>
+#include <tag.h>
+
 namespace xcm {
 
 namespace {
@@ -214,6 +217,33 @@ void UiState::play_external_file(const std::string& filepath) {
     ext_track.rating          = 5;
     ext_track.bpm             = 124.0f;
     ext_track.camelot_key     = 8;
+
+    // Extract UTF-8 metadata via TagLib if the local file exists
+    if (!ec && fs::exists(filepath, ec)) {
+        TagLib::FileRef fref(filepath.c_str());
+        if (!fref.isNull()) {
+            if (TagLib::Tag* tag = fref.tag()) {
+                std::string t_title  = tag->title().to8Bit(true);
+                std::string t_artist = tag->artist().to8Bit(true);
+                std::string t_album  = tag->album().to8Bit(true);
+                std::string t_genre  = tag->genre().to8Bit(true);
+                if (!t_title.empty())  ext_track.title  = t_title;
+                if (!t_artist.empty()) ext_track.artist = t_artist;
+                if (!t_album.empty())  ext_track.album  = t_album;
+                if (!t_genre.empty())  ext_track.genre  = t_genre;
+                if (tag->year() > 0)   ext_track.year   = static_cast<int>(tag->year());
+                if (tag->track() > 0)  ext_track.track_num = static_cast<int>(tag->track());
+            }
+            if (TagLib::AudioProperties* props = fref.audioProperties()) {
+                if (props->lengthInMilliseconds() > 0) {
+                    ext_track.duration_sec = static_cast<double>(props->lengthInMilliseconds()) / 1000.0;
+                }
+                if (props->bitrate() > 0)    ext_track.bitrate_kbps   = props->bitrate();
+                if (props->sampleRate() > 0) ext_track.sample_rate_hz = props->sampleRate();
+                if (props->channels() > 0)   ext_track.channels       = props->channels();
+            }
+        }
+    }
 
     all_tracks.push_back(ext_track);
     int new_idx = static_cast<int>(all_tracks.size()) - 1;

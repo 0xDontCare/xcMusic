@@ -29,6 +29,10 @@
   6. **UI Bugfixes (`src/ui/app_window.cpp`)**:
      - Fixed `Missing PopStyleColor()` assertion crash when toggling `Repeat` (to `Off`), `Shuffle`, EQ `Auto`, and `AutoDJ` buttons by capturing the pre-click boolean state before `ImGui::PushStyleColor` / `ImGui::PopStyleColor` and applying theme style changes at the start of `render_frame()`.
      - Fixed horizontal X-alignment shift on multi-line stacked widgets (`[Themes]` buttons, `[Options]` controls, `[AutoDJ]` transition template radio buttons, and `[Browser]` list) where `WindowPadding = (0, 0)` caused subsequent lines after `ImGui::SetCursorPos(ImVec2(x, y))` to revert to `X = 0.0f`.
+  7. **Multilingual Unicode Font Stack & UTF-8 Metadata (`CMakeLists.txt`, `src/ui/theme.hpp`, `src/ui/theme.cpp`, `src/ui/ui_state.cpp`)**:
+     - Enabled `IMGUI_USE_WCHAR32` (32-bit `ImWchar` codepoints up to `U+10FFFF`) alongside `IMGUI_ENABLE_FREETYPE` (Dear ImGui 1.93 dynamic on-demand glyph baking).
+     - Implemented `configure_multilingual_fonts()` in `src/ui/theme.cpp`: loads a primary monospace font matching the pro-audio theme (`JetBrainsMono-Regular.otf` / `AdwaitaMono` / `SourceCodePro` / `FiraCode` / `LiberationMono`, or optional user override at `assets/fonts/primary.ttf`) and merges system fallback fonts (`NotoSansMono`, `DejaVuSans`, `NotoSansCJK-Regular.ttc`, `DroidSansFallbackFull`, Japanese, Arabic, Hebrew, Thai, Devanagari, Emoji) for seamless Latin, Extended Latin (`Č, Ć, Đ, Š, Ž`), Cyrillic, Greek, and CJK (Chinese/Japanese/Korean) rendering.
+     - Updated `UiState::play_external_file()` to extract UTF-8 tags (`TagLib::String::to8Bit(true)`) when loading local audio files.
 
 - **Immediate Next Steps for Next Session**:
   1. **Phase 3 (Unified SQLite3 WAL Database, TagLib Scanner & Playlists)**:
