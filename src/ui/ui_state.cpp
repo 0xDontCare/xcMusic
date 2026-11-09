@@ -5,11 +5,11 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <map>
-
-#include <fileref.h>
-#include <tag.h>
+#include <unordered_map>
 
 namespace xcm {
 
@@ -27,74 +27,419 @@ bool contains_case_insensitive(const std::string& haystack, const std::string& n
     return it != haystack.end();
 }
 
+UiTrack db_record_to_ui_track(const DbTrackRecord& r) {
+    UiTrack t;
+    t.track_id        = r.track_id;
+    t.filepath        = r.filepath;
+    t.title           = r.title;
+    t.artist          = r.artist;
+    t.album           = r.album;
+    t.genre           = r.genre;
+    t.year            = r.year;
+    t.track_num       = r.track_num;
+    t.duration_sec    = r.duration_sec;
+    t.bitrate_kbps    = r.bitrate_kbps;
+    t.sample_rate_hz  = r.sample_rate;
+    t.channels        = r.channels;
+    t.file_size_bytes = r.file_size;
+    t.rating          = r.rating;
+    t.play_count      = r.play_count;
+    t.last_played_at  = r.last_played_at;
+    t.bpm             = r.nominal_bpm;
+    t.camelot_key     = r.camelot_key;
+    t.global_energy   = r.global_energy;
+    t.vocal_activity  = r.vocal_activity;
+    return t;
+}
+
+DbTrackRecord ui_track_to_db_record(const UiTrack& t, int64_t mtime = 0) {
+    DbTrackRecord r;
+    r.track_id       = t.track_id;
+    r.filepath       = t.filepath;
+    r.mtime          = mtime;
+    r.file_size      = t.file_size_bytes;
+    r.title          = t.title;
+    r.artist         = t.artist;
+    r.artist_hash    = DatabaseManager::compute_string_hash32(DatabaseManager::normalize_for_hash(t.artist));
+    r.album          = t.album;
+    r.album_hash     = DatabaseManager::compute_string_hash32(DatabaseManager::normalize_for_hash(t.album));
+    r.genre          = t.genre;
+    r.year           = t.year;
+    r.track_num      = t.track_num;
+    r.duration_sec   = t.duration_sec;
+    r.bitrate_kbps   = t.bitrate_kbps;
+    r.sample_rate    = t.sample_rate_hz;
+    r.channels       = t.channels;
+    r.rating         = t.rating;
+    r.play_count     = t.play_count;
+    r.last_played_at = t.last_played_at;
+    r.nominal_bpm    = t.bpm;
+    r.camelot_key    = t.camelot_key;
+    r.global_energy  = t.global_energy;
+    r.vocal_activity = t.vocal_activity;
+    return r;
+}
+
 } // namespace
 
-void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr) {
-    master_eq = eq_ptr;
+void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
+    scanner.stop();
+
+    master_eq    = eq_ptr;
     audio_engine = engine_ptr;
+    db_manager   = db_ptr;
     if (audio_engine && !master_eq) {
         master_eq = &audio_engine->master_eq();
     }
-    watched_folders = {
-        "/home/extreme/Music",
-        "/mnt/media/Lossless_FLAC"
-    };
 
-    all_tracks = {
-        {0x91a01ULL, "/home/extreme/Music/Daft_Punk/Discovery/01_One_More_Time.flac",
-         "One More Time", "Daft Punk", "Discovery", "French House", 2001, 1, 320.0, 1040, 44100, 2, 41600000ULL, 5, 123.0f, 19, 0.84f, 0.62f},
-        {0x91a02ULL, "/home/extreme/Music/Daft_Punk/Discovery/02_Aerodynamic.flac",
-         "Aerodynamic", "Daft Punk", "Discovery", "French House", 2001, 2, 212.0, 1015, 44100, 2, 26890000ULL, 5, 123.0f, 8,  0.88f, 0.05f},
-        {0x91a03ULL, "/home/extreme/Music/Daft_Punk/Discovery/03_Digital_Love.flac",
-         "Digital Love", "Daft Punk", "Discovery", "French House", 2001, 3, 301.0, 995,  44100, 2, 37400000ULL, 5, 124.7f, 20, 0.76f, 0.58f},
-        {0x91a04ULL, "/home/extreme/Music/Daft_Punk/Discovery/04_Harder_Better_Faster.flac",
-         "Harder, Better, Faster, Stronger", "Daft Punk", "Discovery", "French House", 2001, 4, 224.0, 1020, 44100, 2, 28560000ULL, 5, 123.5f, 10, 0.82f, 0.70f},
-        {0x91a05ULL, "/home/extreme/Music/Daft_Punk/Random_Access_Memories/01_Give_Life_Back.flac",
-         "Give Life Back to Music", "Daft Punk", "Random Access Memories", "Nu-Disco", 2013, 1, 275.0, 1120, 88200, 2, 38500000ULL, 4, 118.0f, 9, 0.74f, 0.35f},
-        {0x91a06ULL, "/home/extreme/Music/Daft_Punk/Random_Access_Memories/08_Get_Lucky.flac",
-         "Get Lucky", "Daft Punk", "Random Access Memories", "Nu-Disco", 2013, 8, 369.0, 1105, 88200, 2, 50960000ULL, 5, 116.0f, 9, 0.79f, 0.68f},
+    const char* home_env = std::getenv("HOME");
+    std::string default_music_dir = home_env ? (std::string(home_env) + "/Music") : ".";
+    std::error_code ec;
+    if (!std::filesystem::exists(default_music_dir, ec)) {
+        default_music_dir = std::filesystem::current_path(ec).string();
+    }
+    std::snprintf(new_folder_input, sizeof(new_folder_input), "%s", default_music_dir.c_str());
 
-        {0x91b01ULL, "/home/extreme/Music/Justice/Cross/01_Genesis.flac",
-         "Genesis", "Justice", "Cross", "Electro House", 2007, 1, 234.0, 1080, 44100, 2, 31590000ULL, 5, 117.5f, 5, 0.92f, 0.04f},
-        {0x91b02ULL, "/home/extreme/Music/Justice/Cross/03_DANCE.flac",
-         "D.A.N.C.E.", "Justice", "Cross", "Electro House", 2007, 3, 242.0, 1050, 44100, 2, 31760000ULL, 5, 113.0f, 17, 0.85f, 0.74f},
-        {0x91b03ULL, "/home/extreme/Music/Justice/Cross/06_Phantom.flac",
-         "Phantom", "Justice", "Cross", "Electro House", 2007, 6, 262.0, 1090, 44100, 2, 35690000ULL, 4, 125.0f, 7, 0.90f, 0.08f},
+    all_tracks.clear();
+    queue_track_indices.clear();
+    active_queue_pos = 0;
+    selected_queue_pos = 0;
+    elapsed_sec = 0.0;
+    playback_status = PlaybackStatus::Stopped;
 
-        {0x91c01ULL, "/home/extreme/Music/Kavinsky/OutRun/02_Blizzard.mp3",
-         "Blizzard", "Kavinsky", "OutRun", "Synthwave", 2013, 2, 207.0, 320, 44100, 2, 8280000ULL, 4, 122.0f, 7, 0.78f, 0.03f},
-        {0x91c02ULL, "/home/extreme/Music/Kavinsky/OutRun/04_Nightcall.mp3",
-         "Nightcall", "Kavinsky", "OutRun", "Synthwave", 2013, 4, 258.0, 320, 44100, 2, 10320000ULL, 5, 91.0f, 7, 0.68f, 0.64f},
-        {0x91c03ULL, "/home/extreme/Music/Kavinsky/OutRun/06_Testarossa_Autodrive.mp3",
-         "Testarossa Autodrive", "Kavinsky", "OutRun", "Synthwave", 2013, 6, 217.0, 320, 44100, 2, 8680000ULL, 4, 126.0f, 8, 0.86f, 0.12f},
+    if (db_manager) {
+        auto folder_recs = db_manager->list_library_folders();
+        watched_folders.clear();
+        for (const auto& f : folder_recs) {
+            watched_folders.push_back(f.path);
+        }
 
-        {0x91d01ULL, "/home/extreme/Music/Bicep/Isles/01_Atlas.flac",
-         "Atlas", "Bicep", "Isles", "Breakbeat / Electronica", 2021, 1, 352.0, 960, 44100, 2, 42240000ULL, 5, 130.0f, 8, 0.81f, 0.19f},
-        {0x91d02ULL, "/home/extreme/Music/Bicep/Isles/03_Apricots.flac",
-         "Apricots", "Bicep", "Isles", "Breakbeat / Electronica", 2021, 3, 246.0, 945, 44100, 2, 29050000ULL, 5, 127.0f, 9, 0.77f, 0.31f},
-        {0x91d03ULL, "/home/extreme/Music/Bicep/Bicep/02_Glue.flac",
-         "Glue", "Bicep", "Bicep", "Breakbeat / UK Garage", 2017, 2, 269.0, 955, 44100, 2, 32110000ULL, 5, 130.0f, 20, 0.80f, 0.15f},
+        // If no watched folders exist yet and ~/Music exists, register it automatically
+        if (watched_folders.empty() && std::filesystem::is_directory(default_music_dir, ec)) {
+            db_manager->add_library_folder(default_music_dir);
+            watched_folders.push_back(default_music_dir);
+        }
 
-        {0x91e01ULL, "/home/extreme/Music/Röyksopp/Melody_AM/02_Eple.ogg",
-         "Eple", "Röyksopp", "Melody A.M.", "Downtempo / Electronic", 2001, 2, 216.0, 256, 44100, 2, 6912000ULL, 5, 121.0f, 6, 0.69f, 0.04f},
-        {0x91e02ULL, "/home/extreme/Music/Röyksopp/Melody_AM/05_Poor_Leno.ogg",
-         "Poor Leno", "Röyksopp", "Melody A.M.", "Downtempo / Electronic", 2001, 5, 237.0, 256, 44100, 2, 7584000ULL, 4, 122.0f, 7, 0.75f, 0.52f},
-        {0x91e03ULL, "/home/extreme/Music/Bonobo/Migration/02_Kerala.opus",
-         "Kerala", "Bonobo", "Migration", "Electronica", 2017, 2, 237.0, 192, 48000, 2, 5688000ULL, 5, 125.0f, 8, 0.78f, 0.28f}
-    };
+        reload_from_database();
 
-    queue_track_indices = {0, 1, 2, 9, 11, 12, 13, 15, 17};
-    active_queue_pos = 1; // Currently playing #2 in queue ("Aerodynamic")
-    selected_queue_pos = 1;
-    elapsed_sec = 165.0; // 02:45
+        // If library is empty on initial launch and we have watched folders, start background scan
+        if (all_tracks.empty() && !watched_folders.empty()) {
+            trigger_library_rescan();
+        }
+    } else {
+        rebuild_library_filters();
+    }
 
-    autodj_deck_a_track = 1;  // Aerodynamic (123 BPM, 9A)
-    autodj_deck_b_track = 11; // Testarossa Autodrive (126 BPM, 9A)
+    refresh_portable_devices();
+    refresh_browser_dir(default_music_dir);
+}
+
+void UiState::reload_from_database() {
+    if (!db_manager) {
+        rebuild_library_filters();
+        return;
+    }
+
+    // Preserve currently queued & active track_ids across database reloads
+    uint64_t active_tid = 0;
+    if (const UiTrack* cur = current_track()) {
+        active_tid = cur->track_id;
+    }
+    std::vector<uint64_t> prev_queue_tids;
+    prev_queue_tids.reserve(queue_track_indices.size());
+    for (int idx : queue_track_indices) {
+        if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
+            prev_queue_tids.push_back(all_tracks[idx].track_id);
+        }
+    }
+
+    // Reload watched folders
+    watched_folders.clear();
+    for (const auto& f : db_manager->list_library_folders()) {
+        watched_folders.push_back(f.path);
+    }
+
+    // Reload tracks
+    auto db_tracks = db_manager->load_all_tracks();
+    all_tracks.clear();
+    all_tracks.reserve(db_tracks.size());
+    std::unordered_map<uint64_t, int> id_to_idx;
+    id_to_idx.reserve(db_tracks.size());
+
+    for (const auto& r : db_tracks) {
+        int idx = static_cast<int>(all_tracks.size());
+        id_to_idx[r.track_id] = idx;
+        all_tracks.push_back(db_record_to_ui_track(r));
+    }
+
+    // Rebuild queue indices mapped to new all_tracks vector
+    queue_track_indices.clear();
+    int restored_active_pos = 0;
+    for (uint64_t tid : prev_queue_tids) {
+        auto it = id_to_idx.find(tid);
+        if (it != id_to_idx.end()) {
+            if (tid == active_tid) {
+                restored_active_pos = static_cast<int>(queue_track_indices.size());
+            }
+            queue_track_indices.push_back(it->second);
+        }
+    }
+    active_queue_pos = restored_active_pos;
+    selected_queue_pos = std::clamp(selected_queue_pos, 0, std::max(0, static_cast<int>(queue_track_indices.size()) - 1));
+
+    // Reload playlists & history
+    playlists = db_manager->list_playlists();
+    if (selected_playlist_idx >= static_cast<int>(playlists.size())) {
+        selected_playlist_idx = 0;
+    }
+    refresh_selected_playlist_tracks();
+    history_records = db_manager->load_play_history(200);
 
     rebuild_library_filters();
-    refresh_browser_dir(".");
-    load_active_queue_track(true);
-    transport_seek(165.0);
+
+    char msg[128];
+    std::snprintf(msg, sizeof(msg), "SQLite WAL Library: %zu tracks, %zu playlists",
+                  all_tracks.size(), playlists.size());
+    library_status_msg = msg;
+}
+
+void UiState::add_watched_folder(const std::string& folder_path, bool trigger_scan) {
+    if (folder_path.empty()) return;
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::weakly_canonical(folder_path, ec);
+    std::string canon = ec ? folder_path : p.string();
+
+    if (!std::filesystem::is_directory(canon, ec)) {
+        library_status_msg = "Folder does not exist: " + canon;
+        return;
+    }
+
+    if (db_manager) {
+        db_manager->add_library_folder(canon);
+    }
+    if (std::find(watched_folders.begin(), watched_folders.end(), canon) == watched_folders.end()) {
+        watched_folders.push_back(canon);
+    }
+    if (trigger_scan) {
+        trigger_library_rescan();
+    }
+}
+
+void UiState::remove_watched_folder(const std::string& folder_path) {
+    if (db_manager) {
+        db_manager->remove_library_folder(folder_path);
+    }
+    watched_folders.erase(
+        std::remove(watched_folders.begin(), watched_folders.end(), folder_path),
+        watched_folders.end()
+    );
+}
+
+void UiState::trigger_library_rescan() {
+    if (!db_manager || watched_folders.empty() || scanner.is_scanning()) {
+        return;
+    }
+    library_status_msg = "Scanning watched folders...";
+    scanner.start_async_scan(*db_manager, watched_folders);
+}
+
+void UiState::prune_library_missing_files() {
+    if (!db_manager) return;
+    int removed = db_manager->prune_missing_tracks();
+    reload_from_database();
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "Pruned %d missing track(s) from database.", removed);
+    library_status_msg = buf;
+}
+
+void UiState::clear_library_database() {
+    if (!db_manager) return;
+    transport_stop();
+    queue_track_indices.clear();
+    db_manager->clear_all_tracks();
+    reload_from_database();
+    library_status_msg = "Cleared all tracks from SQLite database.";
+}
+
+void UiState::set_track_rating(int track_idx, int rating) {
+    if (track_idx < 0 || track_idx >= static_cast<int>(all_tracks.size())) return;
+    int clamped = std::clamp(rating, 0, 5);
+    all_tracks[track_idx].rating = clamped;
+    if (db_manager) {
+        db_manager->update_track_rating(all_tracks[track_idx].track_id, clamped);
+    }
+}
+
+void UiState::create_new_playlist(const std::string& name, bool from_current_queue) {
+    if (!db_manager || name.empty()) return;
+    int64_t pid = db_manager->create_playlist(name);
+    if (pid > 0 && from_current_queue) {
+        std::vector<uint64_t> tids;
+        tids.reserve(queue_track_indices.size());
+        for (int idx : queue_track_indices) {
+            if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
+                tids.push_back(all_tracks[idx].track_id);
+            }
+        }
+        db_manager->save_playlist_tracks(pid, tids);
+    }
+    playlists = db_manager->list_playlists();
+    for (int i = 0; i < static_cast<int>(playlists.size()); ++i) {
+        if (playlists[i].playlist_id == pid) {
+            selected_playlist_idx = i;
+            break;
+        }
+    }
+    refresh_selected_playlist_tracks();
+    library_status_msg = "Saved playlist: " + name;
+}
+
+void UiState::rename_selected_playlist(const std::string& new_name) {
+    if (!db_manager || new_name.empty() || playlists.empty()) return;
+    int idx = std::clamp(selected_playlist_idx, 0, static_cast<int>(playlists.size()) - 1);
+    db_manager->rename_playlist(playlists[idx].playlist_id, new_name);
+    playlists = db_manager->list_playlists();
+    refresh_selected_playlist_tracks();
+}
+
+void UiState::delete_selected_playlist() {
+    if (!db_manager || playlists.empty()) return;
+    int idx = std::clamp(selected_playlist_idx, 0, static_cast<int>(playlists.size()) - 1);
+    db_manager->delete_playlist(playlists[idx].playlist_id);
+    playlists = db_manager->list_playlists();
+    if (selected_playlist_idx >= static_cast<int>(playlists.size())) {
+        selected_playlist_idx = std::max(0, static_cast<int>(playlists.size()) - 1);
+    }
+    refresh_selected_playlist_tracks();
+}
+
+void UiState::refresh_selected_playlist_tracks() {
+    selected_playlist_track_indices.clear();
+    if (!db_manager || playlists.empty()) return;
+    int idx = std::clamp(selected_playlist_idx, 0, static_cast<int>(playlists.size()) - 1);
+    auto tids = db_manager->load_playlist_tracks(playlists[idx].playlist_id);
+
+    std::unordered_map<uint64_t, int> id_map;
+    id_map.reserve(all_tracks.size());
+    for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+        id_map[all_tracks[i].track_id] = i;
+    }
+    for (uint64_t tid : tids) {
+        auto it = id_map.find(tid);
+        if (it != id_map.end()) {
+            selected_playlist_track_indices.push_back(it->second);
+        }
+    }
+}
+
+void UiState::load_selected_playlist_to_queue(bool auto_play) {
+    refresh_selected_playlist_tracks();
+    if (selected_playlist_track_indices.empty()) return;
+    queue_track_indices = selected_playlist_track_indices;
+    active_queue_pos = 0;
+    selected_queue_pos = 0;
+    load_active_queue_track(auto_play);
+}
+
+void UiState::save_current_queue_to_selected_playlist() {
+    if (!db_manager || playlists.empty()) return;
+    int idx = std::clamp(selected_playlist_idx, 0, static_cast<int>(playlists.size()) - 1);
+    std::vector<uint64_t> tids;
+    tids.reserve(queue_track_indices.size());
+    for (int tidx : queue_track_indices) {
+        if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size())) {
+            tids.push_back(all_tracks[tidx].track_id);
+        }
+    }
+    db_manager->save_playlist_tracks(playlists[idx].playlist_id, tids);
+    playlists = db_manager->list_playlists();
+    refresh_selected_playlist_tracks();
+    library_status_msg = "Updated playlist '" + playlists[idx].name + "' from queue.";
+}
+
+bool UiState::export_queue_to_m3u8(const std::string& m3u_path) {
+    if (m3u_path.empty()) return false;
+    std::vector<DbTrackRecord> recs;
+    recs.reserve(queue_track_indices.size());
+    for (int idx : queue_track_indices) {
+        if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
+            recs.push_back(ui_track_to_db_record(all_tracks[idx]));
+        }
+    }
+    bool ok = DatabaseManager::export_m3u8(m3u_path, recs);
+    library_status_msg = ok ? ("Exported queue to " + m3u_path) : ("Failed to export " + m3u_path);
+    return ok;
+}
+
+bool UiState::import_m3u8_to_queue(const std::string& m3u_path, bool auto_play) {
+    auto filepaths = DatabaseManager::import_m3u8(m3u_path);
+    if (filepaths.empty()) {
+        library_status_msg = "No valid tracks found in " + m3u_path;
+        return false;
+    }
+
+    std::unordered_map<std::string, int> path_map;
+    path_map.reserve(all_tracks.size());
+    for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+        path_map[all_tracks[i].filepath] = i;
+    }
+
+    std::vector<DbTrackRecord> newly_scanned;
+    std::vector<int> new_queue;
+    for (const auto& fp : filepaths) {
+        auto it = path_map.find(fp);
+        if (it != path_map.end()) {
+            new_queue.push_back(it->second);
+        } else {
+            DbTrackRecord rec;
+            if (LibraryScanner::scan_single_file(fp, rec)) {
+                newly_scanned.push_back(rec);
+                int new_idx = static_cast<int>(all_tracks.size());
+                all_tracks.push_back(db_record_to_ui_track(rec));
+                path_map[rec.filepath] = new_idx;
+                new_queue.push_back(new_idx);
+            }
+        }
+    }
+
+    if (db_manager && !newly_scanned.empty()) {
+        db_manager->upsert_tracks_batch(newly_scanned);
+    }
+
+    if (!new_queue.empty()) {
+        queue_track_indices = std::move(new_queue);
+        active_queue_pos = 0;
+        selected_queue_pos = 0;
+        rebuild_library_filters();
+        load_active_queue_track(auto_play);
+        library_status_msg = "Imported " + std::to_string(queue_track_indices.size()) + " tracks from " + m3u_path;
+        return true;
+    }
+    return false;
+}
+
+void UiState::refresh_portable_devices() {
+    portable_mounts.clear();
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    std::vector<std::string> roots = {"/run/media", "/media", "/mnt"};
+    const char* user_env = std::getenv("USER");
+    if (user_env && user_env[0] != '\0') {
+        roots.insert(roots.begin(), std::string("/run/media/") + user_env);
+    }
+
+    for (const auto& r : roots) {
+        if (!fs::exists(r, ec) || !fs::is_directory(r, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(r, fs::directory_options::skip_permission_denied, ec)) {
+            if (entry.is_directory(ec)) {
+                std::string p = entry.path().string();
+                if (std::find(portable_mounts.begin(), portable_mounts.end(), p) == portable_mounts.end()) {
+                    portable_mounts.push_back(p);
+                }
+            }
+        }
+    }
 }
 
 void UiState::load_active_queue_track(bool auto_play) {
@@ -102,6 +447,10 @@ void UiState::load_active_queue_track(bool auto_play) {
     if (!cur) {
         playback_status = PlaybackStatus::Stopped;
         elapsed_sec = 0.0;
+        cover_art_rgba.clear();
+        cover_art_width = 0;
+        cover_art_height = 0;
+        cover_art_dirty = true;
         if (audio_engine) audio_engine->stop();
         return;
     }
@@ -121,10 +470,38 @@ void UiState::load_active_queue_track(bool auto_play) {
             }
         }
     }
+
+    // Extract embedded or folder cover art via TagLib + stb_image
+    LibraryScanner::extract_cover_art_rgba(
+        cur->filepath, cover_art_width, cover_art_height, cover_art_rgba);
+    cover_art_dirty = true;
+
+    // Record play in SQLite play_history
+    if (auto_play && db_manager && cur->track_id != 0) {
+        db_manager->record_play_history(cur->track_id, autodj_enabled);
+        if (UiTrack* mut_cur = current_track_mut()) {
+            mut_cur->play_count++;
+        }
+        history_records = db_manager->load_play_history(200);
+    }
 }
 
 void UiState::transport_play() {
-    if (queue_track_indices.empty()) return;
+    if (queue_track_indices.empty()) {
+        // If queue is empty but library has tracks, enqueue selected or first track
+        if (!filtered_track_indices.empty()) {
+            int row = std::clamp(selected_library_row, 0, static_cast<int>(filtered_track_indices.size()) - 1);
+            queue_track_indices.push_back(filtered_track_indices[row]);
+            active_queue_pos = 0;
+            selected_queue_pos = 0;
+            load_active_queue_track(true);
+        }
+        return;
+    }
+    if (playback_status == PlaybackStatus::Stopped) {
+        load_active_queue_track(true);
+        return;
+    }
     playback_status = PlaybackStatus::Playing;
     if (audio_engine) {
         audio_engine->set_playing(true);
@@ -135,7 +512,7 @@ void UiState::transport_pause_toggle() {
     if (playback_status == PlaybackStatus::Paused) {
         playback_status = PlaybackStatus::Playing;
         if (audio_engine) audio_engine->set_playing(true);
-    } else {
+    } else if (playback_status == PlaybackStatus::Playing) {
         playback_status = PlaybackStatus::Paused;
         if (audio_engine) audio_engine->set_playing(false);
     }
@@ -188,66 +565,37 @@ void UiState::transport_next() {
 void UiState::transport_seek(double sec) {
     const UiTrack* cur = current_track();
     double max_dur = cur ? cur->duration_sec : 240.0;
-    elapsed_sec = std::clamp(sec, 0.0, max_dur);
+    elapsed_sec = std::clamp(sec, 0.0, std::max(1.0, max_dur));
     if (audio_engine) {
         audio_engine->seek(elapsed_sec);
     }
 }
 
 void UiState::play_external_file(const std::string& filepath) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    std::string stem = fs::path(filepath).stem().string();
-    uint64_t fsize = fs::exists(filepath, ec) ? fs::file_size(filepath, ec) : 0ULL;
-
-    UiTrack ext_track;
-    ext_track.track_id        = 0x99000ULL + all_tracks.size();
-    ext_track.filepath        = filepath;
-    ext_track.title           = stem.empty() ? filepath : stem;
-    ext_track.artist          = "Local File";
-    ext_track.album           = fs::path(filepath).parent_path().filename().string();
-    ext_track.genre           = "Audio File";
-    ext_track.year            = 2026;
-    ext_track.track_num       = static_cast<int>(all_tracks.size() + 1);
-    ext_track.duration_sec    = 180.0;
-    ext_track.bitrate_kbps    = 320;
-    ext_track.sample_rate_hz  = 44100;
-    ext_track.channels        = 2;
-    ext_track.file_size_bytes = fsize;
-    ext_track.rating          = 5;
-    ext_track.bpm             = 124.0f;
-    ext_track.camelot_key     = 8;
-
-    // Extract UTF-8 metadata via TagLib if the local file exists
-    if (!ec && fs::exists(filepath, ec)) {
-        TagLib::FileRef fref(filepath.c_str());
-        if (!fref.isNull()) {
-            if (TagLib::Tag* tag = fref.tag()) {
-                std::string t_title  = tag->title().to8Bit(true);
-                std::string t_artist = tag->artist().to8Bit(true);
-                std::string t_album  = tag->album().to8Bit(true);
-                std::string t_genre  = tag->genre().to8Bit(true);
-                if (!t_title.empty())  ext_track.title  = t_title;
-                if (!t_artist.empty()) ext_track.artist = t_artist;
-                if (!t_album.empty())  ext_track.album  = t_album;
-                if (!t_genre.empty())  ext_track.genre  = t_genre;
-                if (tag->year() > 0)   ext_track.year   = static_cast<int>(tag->year());
-                if (tag->track() > 0)  ext_track.track_num = static_cast<int>(tag->track());
-            }
-            if (TagLib::AudioProperties* props = fref.audioProperties()) {
-                if (props->lengthInMilliseconds() > 0) {
-                    ext_track.duration_sec = static_cast<double>(props->lengthInMilliseconds()) / 1000.0;
-                }
-                if (props->bitrate() > 0)    ext_track.bitrate_kbps   = props->bitrate();
-                if (props->sampleRate() > 0) ext_track.sample_rate_hz = props->sampleRate();
-                if (props->channels() > 0)   ext_track.channels       = props->channels();
-            }
-        }
+    DbTrackRecord rec;
+    if (!LibraryScanner::scan_single_file(filepath, rec)) {
+        return;
     }
 
-    all_tracks.push_back(ext_track);
-    int new_idx = static_cast<int>(all_tracks.size()) - 1;
-    queue_track_indices.push_back(new_idx);
+    if (db_manager) {
+        db_manager->upsert_track(rec);
+    }
+
+    // Check if track already exists in all_tracks
+    int found_idx = -1;
+    for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+        if (all_tracks[i].filepath == rec.filepath || all_tracks[i].track_id == rec.track_id) {
+            all_tracks[i] = db_record_to_ui_track(rec);
+            found_idx = i;
+            break;
+        }
+    }
+    if (found_idx < 0) {
+        found_idx = static_cast<int>(all_tracks.size());
+        all_tracks.push_back(db_record_to_ui_track(rec));
+    }
+
+    queue_track_indices.push_back(found_idx);
     active_queue_pos = static_cast<int>(queue_track_indices.size()) - 1;
     selected_queue_pos = active_queue_pos;
 
@@ -297,7 +645,9 @@ void UiState::rebuild_library_filters() {
                          contains_case_insensitive(t.genre, q);
         bool matches_artist = active_artist.empty() || (t.artist == active_artist);
         if (matches_q && matches_artist) {
-            std::string album_label = t.album + " (" + std::to_string(t.year) + ")";
+            std::string album_label = (t.year > 0)
+                ? (t.album + " (" + std::to_string(t.year) + ")")
+                : t.album;
             album_counts[album_label]++;
             total_artist_matches++;
         }
@@ -326,7 +676,9 @@ void UiState::rebuild_library_filters() {
                          contains_case_insensitive(t.album, q) ||
                          contains_case_insensitive(t.genre, q);
         bool matches_artist = active_artist.empty() || (t.artist == active_artist);
-        std::string album_label = t.album + " (" + std::to_string(t.year) + ")";
+        std::string album_label = (t.year > 0)
+            ? (t.album + " (" + std::to_string(t.year) + ")")
+            : t.album;
         bool matches_album = active_album_label.empty() || (album_label == active_album_label);
 
         if (matches_q && matches_artist && matches_album) {
@@ -334,9 +686,47 @@ void UiState::rebuild_library_filters() {
         }
     }
 
+    sort_filtered_tracks();
+
     if (selected_library_row >= static_cast<int>(filtered_track_indices.size())) {
         selected_library_row = 0;
     }
+}
+
+void UiState::sort_filtered_tracks() {
+    if (filtered_track_indices.size() <= 1 || sort_column_idx <= 0) {
+        return;
+    }
+
+    std::stable_sort(filtered_track_indices.begin(), filtered_track_indices.end(),
+                     [this](int idx_a, int idx_b) {
+                         const UiTrack& a = all_tracks[idx_a];
+                         const UiTrack& b = all_tracks[idx_b];
+                         int cmp = 0;
+                         switch (sort_column_idx) {
+                             case 1: // Title
+                                 cmp = a.title.compare(b.title);
+                                 break;
+                             case 2: // Artist
+                                 cmp = a.artist.compare(b.artist);
+                                 if (cmp == 0) cmp = a.album.compare(b.album);
+                                 if (cmp == 0) cmp = (a.track_num - b.track_num);
+                                 break;
+                             case 3: // Album
+                                 cmp = a.album.compare(b.album);
+                                 if (cmp == 0) cmp = (a.track_num - b.track_num);
+                                 break;
+                             case 4: // BPM
+                                 cmp = (a.bpm < b.bpm) ? -1 : (a.bpm > b.bpm ? 1 : 0);
+                                 break;
+                             case 5: // Length
+                                 cmp = (a.duration_sec < b.duration_sec) ? -1 : (a.duration_sec > b.duration_sec ? 1 : 0);
+                                 break;
+                             default:
+                                 break;
+                         }
+                         return sort_ascending ? (cmp < 0) : (cmp > 0);
+                     });
 }
 
 void UiState::apply_eq_preset(int preset_idx) {
@@ -366,6 +756,11 @@ void UiState::apply_eq_preset(int preset_idx) {
 
 void UiState::tick(double dt_sec) {
     anim_time_sec += dt_sec;
+
+    // Check if background TagLib scanner finished
+    if (scanner.consume_scan_completed()) {
+        reload_from_database();
+    }
 
     if (audio_engine) {
         audio_engine->set_volume_pan(volume_pct, pan_balance);
@@ -398,12 +793,12 @@ void UiState::tick(double dt_sec) {
         }
     }
 
-    if (autodj_enabled && autodj_transition_active) {
+    if (autodj_enabled && autodj_transition_active && !all_tracks.empty()) {
         autodj_transition_progress += static_cast<float>(dt_sec * 0.08);
         if (autodj_transition_progress >= 1.0f) {
             autodj_transition_progress = 0.0f;
             autodj_transition_active = false;
-            autodj_deck_a_track = autodj_deck_b_track;
+            autodj_deck_a_track = autodj_deck_b_track % static_cast<int>(all_tracks.size());
             autodj_deck_b_track = (autodj_deck_b_track + 1) % static_cast<int>(all_tracks.size());
             autodj_tracks_played_in_arc = (autodj_tracks_played_in_arc + 1) % 10;
             if (audio_engine) {
@@ -455,7 +850,7 @@ void UiState::refresh_browser_dir(const std::string& path) {
         browser_entries.emplace_back("..", true);
     }
 
-    for (const auto& entry : fs::directory_iterator(p, ec)) {
+    for (const auto& entry : fs::directory_iterator(p, fs::directory_options::skip_permission_denied, ec)) {
         if (ec) break;
         std::string name = entry.path().filename().string();
         if (name.empty()) continue;
@@ -474,7 +869,7 @@ void UiState::refresh_browser_dir(const std::string& path) {
 }
 
 const UiTrack* UiState::current_track() const {
-    if (queue_track_indices.empty()) return nullptr;
+    if (queue_track_indices.empty() || all_tracks.empty()) return nullptr;
     int pos = std::clamp(active_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
     int track_idx = queue_track_indices[pos];
     if (track_idx < 0 || track_idx >= static_cast<int>(all_tracks.size())) return nullptr;
@@ -482,7 +877,7 @@ const UiTrack* UiState::current_track() const {
 }
 
 UiTrack* UiState::current_track_mut() {
-    if (queue_track_indices.empty()) return nullptr;
+    if (queue_track_indices.empty() || all_tracks.empty()) return nullptr;
     int pos = std::clamp(active_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
     int track_idx = queue_track_indices[pos];
     if (track_idx < 0 || track_idx >= static_cast<int>(all_tracks.size())) return nullptr;
@@ -490,13 +885,13 @@ UiTrack* UiState::current_track_mut() {
 }
 
 std::string UiState::format_time(double seconds, bool negative_prefix) {
-    if (seconds < 0.0) seconds = 0.0;
-    int total_sec = static_cast<int>(std::round(seconds));
-    int hrs = total_sec / 3600;
-    int mins = (total_sec % 3600) / 60;
+    int total_sec = static_cast<int>(std::max(0.0, std::floor(seconds)));
+    int mins = total_sec / 60;
     int secs = total_sec % 60;
     char buf[32];
-    if (hrs > 0) {
+    if (mins >= 60) {
+        int hrs = mins / 60;
+        mins %= 60;
         std::snprintf(buf, sizeof(buf), "%s%d:%02d:%02d", negative_prefix ? "-" : "", hrs, mins, secs);
     } else {
         std::snprintf(buf, sizeof(buf), "%s%02d:%02d", negative_prefix ? "-" : "", mins, secs);
@@ -505,11 +900,11 @@ std::string UiState::format_time(double seconds, bool negative_prefix) {
 }
 
 const char* UiState::camelot_key_name(uint8_t key) {
-    static const char* kNames[24] = {
+    static const char* kCamelotNames[24] = {
         "1A", "2A", "3A", "4A", "5A", "6A", "7A", "8A", "9A", "10A", "11A", "12A",
         "1B", "2B", "3B", "4B", "5B", "6B", "7B", "8B", "9B", "10B", "11B", "12B"
     };
-    return kNames[key % 24];
+    return kCamelotNames[key % 24];
 }
 
 } // namespace xcm

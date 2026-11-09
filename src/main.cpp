@@ -1,30 +1,118 @@
 #include "audio/audio_engine.hpp"
 #include "autodj/autodj_types.h"
 #include "db/database.hpp"
+#include "db/library_scanner.hpp"
 #include "mpris/mpris_service.h"
 #include "ui/app_window.hpp"
 
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <fftw3.h>
 #include <rubberband/RubberBandStretcher.h>
 #include <taglib/fileref.h>
+#include <taglib/tag.h>
 
 namespace {
+
+bool write_test_wav_file(const std::string& path, int sample_rate, int duration_ms) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+
+    const int channels = 2;
+    const int bits_per_sample = 16;
+    const int num_frames = (sample_rate * duration_ms) / 1000;
+    const uint32_t data_bytes = static_cast<uint32_t>(num_frames * channels * (bits_per_sample / 8));
+    const uint32_t riff_size  = 36 + data_bytes;
+    const uint32_t byte_rate  = static_cast<uint32_t>(sample_rate * channels * (bits_per_sample / 8));
+    const uint16_t block_align = static_cast<uint16_t>(channels * (bits_per_sample / 8));
+    const uint32_t fmt_size   = 16;
+    const uint16_t audio_fmt  = 1; // PCM
+    const uint16_t ch16       = static_cast<uint16_t>(channels);
+    const uint32_t sr32       = static_cast<uint32_t>(sample_rate);
+    const uint16_t bps16      = static_cast<uint16_t>(bits_per_sample);
+
+    ofs.write("RIFF", 4);
+    ofs.write(reinterpret_cast<const char*>(&riff_size), 4);
+    ofs.write("WAVEfmt ", 8);
+    ofs.write(reinterpret_cast<const char*>(&fmt_size), 4);
+    ofs.write(reinterpret_cast<const char*>(&audio_fmt), 2);
+    ofs.write(reinterpret_cast<const char*>(&ch16), 2);
+    ofs.write(reinterpret_cast<const char*>(&sr32), 4);
+    ofs.write(reinterpret_cast<const char*>(&byte_rate), 4);
+    ofs.write(reinterpret_cast<const char*>(&block_align), 2);
+    ofs.write(reinterpret_cast<const char*>(&bps16), 2);
+    ofs.write("data", 4);
+    ofs.write(reinterpret_cast<const char*>(&data_bytes), 4);
+
+    for (int i = 0; i < num_frames; ++i) {
+        float t = static_cast<float>(i) / static_cast<float>(sample_rate);
+        int16_t sample = static_cast<int16_t>(std::sin(2.0f * 3.14159265f * 440.0f * t) * 12000.0f);
+        ofs.write(reinterpret_cast<const char*>(&sample), 2);
+        ofs.write(reinterpret_cast<const char*>(&sample), 2);
+    }
+    return ofs.good();
+}
 
 int run_headless_verification() {
     std::printf("[xcMusic] Running subsystem & library verification...\n");
 
-    // 1. Verify SQLite3 WAL schema + xxHash64/32
+    // 1. Verify SQLite3 WAL schema, Multi-Threaded LibraryScanner, TagLib UTF-8, Playlists & .m3u8
     xcm::DatabaseManager db;
     if (!db.open(":memory:")) {
         std::fprintf(stderr, "[FAIL] SQLite3 in-memory database initialization failed.\n");
         return 1;
     }
-    uint64_t tid = xcm::DatabaseManager::compute_track_id("/music/test.flac", 1700000000);
-    uint32_t ah  = xcm::DatabaseManager::compute_string_hash32("artist a");
-    std::printf("  [OK] SQLite3 schema + xxHash64 (track_id=0x%016llx, artist_hash=0x%08x)\n",
-                static_cast<unsigned long long>(tid), ah);
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path tmp_dir = fs::temp_directory_path(ec) / "xcmusic_phase3_verify";
+    fs::create_directories(tmp_dir, ec);
+    std::string wav1 = (tmp_dir / "01_Test_Track_Alpha.wav").string();
+    std::string wav2 = (tmp_dir / "02_Test_Track_Beta.wav").string();
+    write_test_wav_file(wav1, 44100, 1200);
+    write_test_wav_file(wav2, 44100, 1500);
+
+    {
+        TagLib::FileRef f1(wav1.c_str());
+        if (!f1.isNull() && f1.tag()) {
+            f1.tag()->setTitle(TagLib::String("Čudna šuma (夜の曲)", TagLib::String::UTF8));
+            f1.tag()->setArtist(TagLib::String("Кино & Đorđe", TagLib::String::UTF8));
+            f1.tag()->setAlbum(TagLib::String("Discovery Phase 3", TagLib::String::UTF8));
+            f1.tag()->setGenre(TagLib::String("Electronic", TagLib::String::UTF8));
+            f1.tag()->setYear(2026);
+            f1.tag()->setTrack(1);
+            f1.save();
+        }
+    }
+
+    db.add_library_folder(tmp_dir.string());
+    xcm::LibraryScanner scanner;
+    size_t scanned_count = scanner.scan_directories_sync(db, {tmp_dir.string()});
+    auto db_tracks = db.load_all_tracks();
+    if (scanned_count < 2 || db_tracks.size() < 2) {
+        std::fprintf(stderr, "[FAIL] Phase 3 LibraryScanner failed to index test WAV files.\n");
+        return 1;
+    }
+
+    // Verify rating update, play history, SQLite playlists, and .m3u8 export/import
+    db.update_track_rating(db_tracks[0].track_id, 5);
+    db.record_play_history(db_tracks[0].track_id, false);
+    int64_t pl_id = db.create_playlist("Phase 3 Verification Mix");
+    db.save_playlist_tracks(pl_id, {db_tracks[0].track_id, db_tracks[1].track_id});
+    std::string m3u_file = (tmp_dir / "verify.m3u8").string();
+    bool m3u_exported = xcm::DatabaseManager::export_m3u8(m3u_file, db_tracks);
+    auto m3u_imported = xcm::DatabaseManager::import_m3u8(m3u_file);
+    if (!m3u_exported || m3u_imported.size() != db_tracks.size()) {
+        std::fprintf(stderr, "[FAIL] Phase 3 .m3u8 export/import verification failed.\n");
+        return 1;
+    }
+
+    std::printf("  [OK] Phase 3 SQLite3 WAL + TagLib Scanner (%zu tracks indexed, 1 playlist, .m3u8 I/O)\n",
+                db_tracks.size());
 
     // 2. Verify Audio Engine DSP SPSC ring buffers, Dual-Deck LR4 Crossovers, 10-band EQ & FFTW3f Analyzer
     xcm::AudioEngine audio;
@@ -37,15 +125,14 @@ int run_headless_verification() {
     audio.set_volume_pan(85.0f, 0.0f);
     audio.set_crossfade(0.50f, true); // Test Dual-Deck LR4 Bass-Swap midpoint
 
-    // Render 8 blocks of 512 stereo frames (4096 frames total) through Dual-Deck + EQ + Visualizer SPSC
     size_t total_rendered = 0;
     for (int b = 0; b < 8; ++b) {
         total_rendered += audio.render_dsp_block(512);
     }
     audio.set_crossfade(0.0f, false);
 
-    float bars_64[64]   = {0.0f};
-    float peaks_64[64]  = {0.0f};
+    float bars_64[64]    = {0.0f};
+    float peaks_64[64]   = {0.0f};
     float scope_256[256] = {0.0f};
     bool fft_ok = audio.update_visualizer(bars_64, peaks_64, scope_256, 0.5f, 0.016);
     if (total_rendered != 4096 || !fft_ok) {
@@ -78,26 +165,34 @@ int run_headless_verification() {
     stretcher.setTimeRatio(1.02);
     std::printf("  [OK] RubberBand real-time phase-vocoder stretcher (44.1 kHz Stereo)\n");
 
-    // 5. Verify Phase 1/2 UI state, Artist/Album filtering, EQ presets & animation tick
+    // 5. Verify Phase 3 UI state bound to SQLite DatabaseManager
     xcm::UiState ui;
-    ui.init_defaults(&audio.master_eq(), &audio);
+    ui.init_defaults(&audio.master_eq(), &audio, &db);
     ui.apply_eq_preset(1);
     ui.tick(0.016);
-    if (ui.all_tracks.size() != 18 || ui.artist_filters.size() < 5) {
-        std::fprintf(stderr, "[FAIL] UiState initialization or filter build failed.\n");
+    if (ui.all_tracks.size() < 2 || ui.playlists.size() != 1 || ui.history_records.size() != 1) {
+        std::fprintf(stderr, "[FAIL] UiState SQLite synchronization failed.\n");
         return 1;
     }
-    std::printf("  [OK] Phase 1/2 UI State (%zu tracks, %zu artist filters, %zu queued tracks)\n",
-                ui.all_tracks.size(), ui.artist_filters.size(), ui.queue_track_indices.size());
+    std::printf("  [OK] Phase 3 UI State (%zu SQLite tracks, %zu playlists, %zu history entries)\n",
+                ui.all_tracks.size(), ui.playlists.size(), ui.history_records.size());
 
-    // 6. Verify full Dear ImGui layout pass across all 4 Workspace Tabs, 3 Top Deck Tabs & 4 Color Themes
+    // 6. Verify full Dear ImGui layout pass across all 4 Workspace Tabs, 4 Library Views & 4 Color Themes
     xcm::AppWindow test_win;
-    if (!test_win.verify_headless_ui_pass(&audio.master_eq(), &audio)) {
+    if (!test_win.verify_headless_ui_pass(&audio.master_eq(), &audio, &db)) {
         std::fprintf(stderr, "[FAIL] Headless UI layout verification failed.\n");
         return 1;
     }
-    std::printf("  [OK] Dear ImGui full layout pass (4 Workspace Tabs, 3 Top Deck Tabs, 4 Color Themes)\n");
 
+    // Also verify empty library state (0 tracks) renders cleanly without assertions
+    xcm::DatabaseManager empty_db;
+    if (!empty_db.open(":memory:") || !test_win.verify_headless_ui_pass(&audio.master_eq(), &audio, &empty_db)) {
+        std::fprintf(stderr, "[FAIL] Empty-library headless UI layout verification failed.\n");
+        return 1;
+    }
+    std::printf("  [OK] Dear ImGui full layout pass (4 Workspace Tabs, 4 Library Views, 4 Color Themes, Populated + Empty DB)\n");
+
+    fs::remove_all(tmp_dir, ec);
     std::printf("[xcMusic] All core subsystems verified successfully.\n");
     return 0;
 }
@@ -124,7 +219,7 @@ int main(int argc, char* argv[]) {
     xcm_mpris_service_t* mpris = xcm_mpris_create();
 
     xcm::AppWindow window;
-    if (!window.init("xcMusic", 1360, 820, &audio.master_eq(), &audio)) {
+    if (!window.init("xcMusic", 1360, 820, &audio.master_eq(), &audio, &db)) {
         xcm_mpris_destroy(mpris);
         return 1;
     }

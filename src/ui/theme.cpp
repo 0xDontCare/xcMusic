@@ -319,9 +319,17 @@ void draw_visualizer_canvas(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
 
 void draw_album_art_box(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
                         const UiTrack* track, const ThemePalette& pal,
-                        double anim_time, bool is_playing) {
+                        double anim_time, bool is_playing,
+                        ImTextureID cover_tex) {
     dl->AddRectFilled(p_min, p_max, pal.bg_recessed);
     draw_dashed_rect(dl, p_min, p_max, pal.border_dashed);
+
+    if (cover_tex != ImTextureID_Invalid) {
+        dl->AddImage(cover_tex,
+                     ImVec2(p_min.x + 2.0f, p_min.y + 2.0f),
+                     ImVec2(p_max.x - 2.0f, p_max.y - 2.0f));
+        return;
+    }
 
     ImVec2 center((p_min.x + p_max.x) * 0.5f, (p_min.y + p_max.y) * 0.5f);
     float radius = std::min(p_max.x - p_min.x, p_max.y - p_min.y) * 0.36f;

@@ -5,13 +5,29 @@
 ---
 
 ## Current Project State
-- **Current Phase**: Phase 2 Completed $\rightarrow$ Ready for **Phase 3 (Unified SQLite3 WAL Database, TagLib Scanner & Playlists)**.
+- **Current Phase**: Phase 3 Completed $\rightarrow$ Ready for **Phase 4 (MPRIS2 D-Bus Integration via `sd-bus`)**.
 - **Active Branch**: `develop` (branched from stable `main` baseline).
-- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja); `./build/xcMusic --verify-init` passes all subsystem, Dual-Deck DSP, FFTW3f visualizer, and Dear ImGui layout checks.
+- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja); `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, `.m3u8` import/export, Dual-Deck DSP, FFTW3f visualizer, and Dear ImGui layout checks (both populated and empty DB states).
 
 ---
 
 ## Session Log
+
+### Session 4 — 2026-11-09: Phase 3 — Unified SQLite3 WAL Database, Multi-Threaded TagLib Scanner & Playlists
+- **Completed**:
+  1. **Unified SQLite3 WAL `DatabaseManager` (`src/db/database.hpp`, `src/db/database.cpp`)**:
+     - Implemented thread-safe CRUD operations over `xcmusic.db` (`WAL` journal mode + `foreign_keys = ON`) for watched folders (`library_folders`), tracks (`tracks` + `autodj_analysis` left join), play history (`play_history`), and internal playlists (`playlists`, `playlist_items`).
+     - Added transactional batch upserting (`upsert_tracks_batch`) preserving user ratings and play counts across rescans, missing-file pruning (`prune_missing_tracks`), 5-star rating persistence (`update_track_rating`), and `.m3u` / `.m3u8` playlist import & export (`import_m3u8`, `export_m3u8`).
+  2. **Multi-Threaded `LibraryScanner` & Cover Art Extractor (`src/db/library_scanner.hpp`, `src/db/library_scanner.cpp`)**:
+     - Implemented parallel directory walker and `TagLib` worker thread pool computing `xxHash64(canonical_path + mtime)` (`track_id`) and `xxHash32` (`artist_hash`, `album_hash`), extracting UTF-8 tags (`title`, `artist`, `album`, `genre`, `year`, `track`, `BPM`, `INITIALKEY`/`KEY`, and stream properties), and reporting atomic progress counters for live UI feedback.
+     - Implemented `extract_cover_art_rgba` using TagLib 2.0 `complexProperties("PICTURE")` + folder `cover.jpg`/`folder.jpg` fallback decoded via `stb_image.h` and uploaded to an OpenGL 2D texture in `AppWindow::update_cover_art_texture()`.
+  3. **Removed Hardcoded Placeholder Tracks & Wired Media Library UI (`src/ui/ui_state.hpp`, `src/ui/ui_state.cpp`, `src/ui/app_window.cpp`)**:
+     - Removed all 18 dummy tracks; `UiState` now loads real persisted tracks, watched folders (defaulting to `~/Music` on first run), playlists, and play history from `xcmusic.db`.
+     - Connected all 4 Library Navigation views (`Local Media`, `Playlists`, `Devices / Portables`, `History`), added Track Table column sorting (`ImGuiTableFlags_Sortable`), right-click track context menus (Play, Enqueue, Add to Playlist, Set Rating, Send to AutoDJ), and a full `Manage Media Library` modal with folder management and live scan progress bar.
+
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 4 (MPRIS2 D-Bus Integration via `sd-bus`)**:
+     - Complete `src/mpris/mpris_service.h` and `src/mpris/mpris_service.c` implementing `org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player` over the user session D-Bus (`sd-bus`), polling non-blockingly in the main loop and broadcasting `PlaybackStatus`, `Metadata`, `Volume`, `LoopStatus`, and `Shuffle` changes.
 
 ### Session 3 — 2026-11-09: Phase 2 — Core Audio Engine, Dual-Deck Clock & 10-Band EQ DSP
 - **Completed**:

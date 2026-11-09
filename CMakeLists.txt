@@ -79,6 +79,7 @@ add_executable(xcMusic
     src/audio/decoder.cpp
     src/audio/audio_engine.cpp
     src/db/database.cpp
+    src/db/library_scanner.cpp
     src/mpris/mpris_service.c
     src/ui/ui_state.cpp
     src/ui/theme.cpp

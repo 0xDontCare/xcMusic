@@ -1,10 +1,68 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <sqlite3.h>
 #include <string>
+#include <vector>
 
 namespace xcm {
+
+struct DbTrackRecord {
+    uint64_t    track_id       = 0;
+    std::string filepath;
+    int64_t     mtime          = 0;
+    uint64_t    file_size      = 0;
+    std::string title;
+    std::string artist;
+    uint32_t    artist_hash    = 0;
+    std::string album;
+    uint32_t    album_hash     = 0;
+    std::string genre;
+    int         year           = 0;
+    int         track_num      = 0;
+    double      duration_sec   = 0.0;
+    int         bitrate_kbps   = 0;
+    int         sample_rate    = 44100;
+    int         channels       = 2;
+    int         rating         = 0; // 0..5 stars
+    int         play_count     = 0;
+    int64_t     last_played_at = 0;
+
+    // AutoDJ analysis descriptors (joined from autodj_analysis)
+    int         mir_status     = 0; // 0=PENDING, 1=DONE, 2=FAILED
+    float       nominal_bpm    = 120.0f;
+    uint8_t     camelot_key    = 7; // 0..23
+    float       global_energy  = 0.70f;
+    float       vocal_activity = 0.25f;
+};
+
+struct DbFolderRecord {
+    int64_t     folder_id = 0;
+    std::string path;
+    int64_t     added_at  = 0;
+    int64_t     last_scan = 0;
+};
+
+struct DbPlaylistRecord {
+    int64_t     playlist_id = 0;
+    std::string name;
+    int         track_count = 0;
+    int64_t     created_at  = 0;
+    int64_t     updated_at  = 0;
+};
+
+struct DbHistoryRecord {
+    int64_t     history_id     = 0;
+    uint64_t    track_id       = 0;
+    std::string filepath;
+    std::string title;
+    std::string artist;
+    std::string album;
+    double      duration_sec   = 0.0;
+    int64_t     played_at      = 0;
+    bool        autodj_session = false;
+};
 
 class DatabaseManager {
 public:
@@ -20,11 +78,47 @@ public:
 
     sqlite3* handle() const noexcept { return db_; }
 
+    // Watched Library Folders
+    bool add_library_folder(const std::string& path);
+    bool remove_library_folder(const std::string& path);
+    std::vector<DbFolderRecord> list_library_folders();
+    bool update_folder_scan_time(const std::string& path, int64_t scan_time);
+
+    // Tracks CRUD
+    bool upsert_track(const DbTrackRecord& rec);
+    bool upsert_tracks_batch(const std::vector<DbTrackRecord>& records);
+    std::vector<DbTrackRecord> load_all_tracks();
+    bool update_track_rating(uint64_t track_id, int rating);
+    int  prune_missing_tracks();
+    bool clear_all_tracks();
+
+    // Play History
+    bool record_play_history(uint64_t track_id, bool autodj_session);
+    std::vector<DbHistoryRecord> load_play_history(int limit = 200);
+    bool clear_play_history();
+
+    // SQLite Internal Playlists
+    int64_t create_playlist(const std::string& name);
+    bool rename_playlist(int64_t playlist_id, const std::string& new_name);
+    bool delete_playlist(int64_t playlist_id);
+    std::vector<DbPlaylistRecord> list_playlists();
+    bool save_playlist_tracks(int64_t playlist_id, const std::vector<uint64_t>& track_ids);
+    std::vector<uint64_t> load_playlist_tracks(int64_t playlist_id);
+
+    // External .m3u / .m3u8 Import & Export
+    static bool export_m3u8(const std::string& m3u_path, const std::vector<DbTrackRecord>& tracks);
+    static std::vector<std::string> import_m3u8(const std::string& m3u_path);
+
+    // Hashing Utilities
     static uint64_t compute_track_id(const std::string& canonical_path, int64_t mtime);
     static uint32_t compute_string_hash32(const std::string& normalized_str);
+    static std::string normalize_for_hash(const std::string& str);
 
 private:
-    bool execute_sql(const char* sql);
+    bool execute_sql_unlocked(const char* sql);
+    bool upsert_track_unlocked(const DbTrackRecord& rec, sqlite3_stmt* stmt_track, sqlite3_stmt* stmt_mir);
+
+    mutable std::mutex mutex_;
     sqlite3* db_ = nullptr;
 };
 

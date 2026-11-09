@@ -36,6 +36,7 @@ void draw_visualizer_canvas(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
 
 void draw_album_art_box(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
                         const UiTrack* track, const ThemePalette& pal,
-                        double anim_time, bool is_playing);
+                        double anim_time, bool is_playing,
+                        ImTextureID cover_tex = ImTextureID_Invalid);
 
 } // namespace xcm

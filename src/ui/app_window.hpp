@@ -14,16 +14,22 @@ public:
     AppWindow(const AppWindow&) = delete;
     AppWindow& operator=(const AppWindow&) = delete;
 
-    bool init(const char* title, int width, int height, xcm_eq10_t* eq_ptr, AudioEngine* audio_ptr = nullptr);
+    bool init(const char* title, int width, int height,
+              xcm_eq10_t* eq_ptr,
+              AudioEngine* audio_ptr = nullptr,
+              DatabaseManager* db_ptr = nullptr);
     int  run_loop();
     void shutdown();
-    bool verify_headless_ui_pass(xcm_eq10_t* eq_ptr, AudioEngine* audio_ptr = nullptr);
+    bool verify_headless_ui_pass(xcm_eq10_t* eq_ptr,
+                                 AudioEngine* audio_ptr = nullptr,
+                                 DatabaseManager* db_ptr = nullptr);
 
     UiState& state() noexcept { return state_; }
 
 private:
     static SDL_HitTestResult SDLCALL hit_test_callback(SDL_Window* win, const SDL_Point* area, void* data);
 
+    void update_cover_art_texture();
     void render_frame(double dt_sec);
     void render_title_bar(float width, const ThemePalette& pal);
     void render_top_deck(float width, const ThemePalette& pal);
@@ -40,10 +46,11 @@ private:
     void render_playlist_queue(float width, float height, const ThemePalette& pal);
     void render_modals(const ThemePalette& pal);
 
-    SDL_Window*   window_     = nullptr;
-    SDL_GLContext gl_context_ = nullptr;
-    bool          running_    = false;
-    uint64_t      last_ticks_ = 0;
+    SDL_Window*   window_           = nullptr;
+    SDL_GLContext gl_context_       = nullptr;
+    unsigned int  cover_art_gl_tex_ = 0;
+    bool          running_          = false;
+    uint64_t      last_ticks_       = 0;
     UiState       state_{};
 };
 

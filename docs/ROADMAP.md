@@ -36,10 +36,10 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 3: Unified SQLite3 WAL Database, TagLib Scanner & Playlists
-- [ ] Implement `DatabaseManager` (`xcmusic.db` in WAL mode) creating all core & AutoDJ tables.
-- [ ] Implement multi-threaded `LibraryScanner` using `TagLib` and `xxHash64` (`filepath + mtime`) with embedded album art extraction (`stb_image` $\rightarrow$ OpenGL texture).
-- [ ] Connect Media Library UI (`Local Media`, `Artists` filter pane, `Albums` filter pane, incremental Search, Track Table sorting, 5-star Rating updates, Play History tracking) to SQLite queries.
-- [ ] Implement Playlist management (SQLite internal playlists + `.m3u` / `.m3u8` import/export).
+- [x] Implement `DatabaseManager` (`xcmusic.db` in WAL mode) creating all core & AutoDJ tables.
+- [x] Implement multi-threaded `LibraryScanner` using `TagLib` and `xxHash64` (`filepath + mtime`) with embedded album art extraction (`stb_image` $\rightarrow$ OpenGL texture).
+- [x] Connect Media Library UI (`Local Media`, `Artists` filter pane, `Albums` filter pane, incremental Search, Track Table sorting, 5-star Rating updates, Play History tracking) to SQLite queries.
+- [x] Implement Playlist management (SQLite internal playlists + `.m3u` / `.m3u8` import/export).
 
 ---
 
