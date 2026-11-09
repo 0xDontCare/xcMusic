@@ -15,38 +15,45 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 1: Wayland Window Shell & Full Prototype UI Layout
-- [ ] Implement borderless / custom-decorated `SDL3` Wayland window with hit-testing for titlebar dragging, edge resizing, minimize, maximize/restore, and close (`26px` top bar).
-- [ ] Implement Top Deck (`155px` height, 4-column layout: Transport/Vol/Pan/Seek `280px`, Marquee/Clock/Visualizer/Specs `1fr`, `[EQ]/[Options]/[Color Themes]` `220px`, Album Art + Now Playing `300px`).
-- [ ] Implement Main Workspace split (`1fr` Left Tabbed Workspace + `300px` collapsible Right Playlist Queue).
-- [ ] Implement `[Media Library]` internal layout (Left Tree Navigation `200px`, Search bar, Dual Artist/Album filter panes, Virtualized Track Table with `ImGuiListClipper`, Library Status Bar).
-- [ ] Implement `[AutoDJ]`, `[Visualizations]`, and `[Browser / File Info]` workspace tabs.
-- [ ] Implement Color Theme system (Classic Dark, Winamp Retro, Amber CRT, High-Contrast Light).
+- [x] Implement borderless / custom-decorated `SDL3` Wayland window with hit-testing for titlebar dragging, edge resizing, minimize, maximize/restore, and close (`26px` top bar).
+- [x] Implement Top Deck (`155px` height, 4-column layout: Transport/Vol/Pan/Seek `280px`, Marquee/Clock/Visualizer/Specs `1fr`, `[EQ]/[Options]/[Color Themes]` `220px`, Album Art + Now Playing `300px`).
+- [x] Implement Main Workspace split (`1fr` Left Tabbed Workspace + `300px` collapsible Right Playlist Queue).
+- [x] Implement `[Media Library]` internal layout (Left Tree Navigation `200px`, Search bar, Dual Artist/Album filter panes, Virtualized Track Table with `ImGuiListClipper`, Library Status Bar).
+- [x] Implement `[AutoDJ]`, `[Visualizations]`, and `[Browser / File Info]` workspace tabs.
+- [x] Implement Color Theme system (Classic Dark, Winamp Retro, Amber CRT, High-Contrast Light).
 
 ---
 
 ## Phase 2: Core Audio Engine, Dual-Deck Clock & 10-Band EQ DSP
-- [ ] Implement C17 lock-free `SPSC` ring buffers (Audio Output & Visualizer Tap).
-- [ ] Implement `miniaudio` playback device wrapper (`< 15 ms` latency) and multi-format audio decoder (MP3, FLAC, WAV, Ogg Vorbis, Opus).
-- [ ] Implement Master Bus DSP in C17:
-  - [ ] Preamp gain stage (`-12 dB` to `+12 dB`) + Logarithmic Volume & Constant-Power Pan/Balance.
-  - [ ] 10-Band Cascaded Biquad Peaking Equalizer (`31Hz`..`16kHz`) with presets.
-  - [ ] Real-time FFT (`fftw3f`) Spectrum Analyzer & Oscilloscope data feed for Top Deck & `[Visualizations]` tab.
-- [ ] Wire Transport Controls (`Play`, `Pause`, `Stop`, `Prev`, `Next`, `Seek`, `Shuffle`, `Repeat`) to active Queue.
+- [x] Implement C17 lock-free `SPSC` ring buffers (Audio Output & Visualizer Tap).
+- [x] Implement `miniaudio` playback device wrapper (`< 15 ms` latency) and multi-format audio decoder (MP3, FLAC, WAV, Ogg Vorbis, Opus).
+- [x] Implement Master Bus DSP in C17:
+  - [x] Preamp gain stage (`-12 dB` to `+12 dB`) + Logarithmic Volume & Constant-Power Pan/Balance.
+  - [x] 10-Band Cascaded Biquad Peaking Equalizer (`31Hz`..`16kHz`) with presets.
+  - [x] Real-time FFT (`fftw3f`) Spectrum Analyzer & Oscilloscope data feed for Top Deck & `[Visualizations]` tab.
+- [x] Wire Transport Controls (`Prev`, unified `Play/Pause`, `Stop`, `Next`, `Seek`, `Shuffle`, `Repeat`) and keyboard shortcuts (`Space`, `S`, `P`/`Ctrl+Left`, `N`/`Ctrl+Right`, `Left`/`Right`, `Ctrl+Up`/`Ctrl+Down`, `M`, `R`, `F1`–`F5`, `Tab`, `Ctrl+O`, `Ctrl+L`, `Ctrl+Q`) to active Queue.
 
 ---
 
 ## Phase 3: Unified SQLite3 WAL Database, TagLib Scanner & Playlists
-- [ ] Implement `DatabaseManager` (`xcmusic.db` in WAL mode) creating all core & AutoDJ tables.
-- [ ] Implement multi-threaded `LibraryScanner` using `TagLib` and `xxHash64` (`filepath + mtime`) with embedded album art extraction (`stb_image` $\rightarrow$ OpenGL texture).
-- [ ] Connect Media Library UI (`Local Media`, `Artists` filter pane, `Albums` filter pane, incremental Search, Track Table sorting, 5-star Rating updates, Play History tracking) to SQLite queries.
-- [ ] Implement Playlist management (SQLite internal playlists + `.m3u` / `.m3u8` import/export).
+- [x] Implement `DatabaseManager` (`xcmusic.db` in WAL mode) creating all core, session persistence (`player_session`, `session_queue`), & AutoDJ tables.
+- [x] Implement multi-threaded `LibraryScanner` using `TagLib` and `xxHash64` (`filepath + mtime`) with embedded album art extraction (`stb_image` $\rightarrow$ OpenGL texture).
+- [x] Connect Media Library UI (`Local Media`, `Artists` filter pane, `Albums` filter pane with `Ctrl+Click` / `Shift+Click` multi-selection & context menus, incremental Search, Track Table sorting, 5-star Rating updates, Play History tracking) to SQLite queries.
+- [x] Implement Playlist management (SQLite internal playlists + `.m3u` / `.m3u8` import/export) and persistent session state restoration across restarts.
 
 ---
 
-## Phase 4: MPRIS2 D-Bus Integration (`sd-bus`)
-- [ ] Implement `org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player` interfaces using `libsystemd` (`sd-bus`).
-- [ ] Support remote commands (`Play`, `Pause`, `PlayPause`, `Stop`, `Next`, `Previous`, `Seek`, `SetPosition`) and property broadcasts (`PlaybackStatus`, `Metadata`, `Volume`, `LoopStatus`, `Shuffle`).
-- [ ] Verify integration with `playerctl` and desktop Wayland media controls.
+## Phase 4: Desktop Integration — MPRIS2 D-Bus (`sd-bus`) & System Tray ("Close to Tray")
+- [ ] **MPRIS2 D-Bus Service (`src/mpris/`)**:
+  - [ ] Implement `org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player` interfaces using `libsystemd` (`sd-bus`).
+  - [ ] Support remote commands (`Play`, `Pause`, `PlayPause`, `Stop`, `Next`, `Previous`, `Seek`, `SetPosition`, `Raise`, `Quit`) and property broadcasts (`PlaybackStatus`, `Metadata`, `Volume`, `LoopStatus`, `Shuffle`).
+  - [ ] Verify integration with `playerctl` and desktop Wayland media controls.
+- [ ] **System Tray & Background Minimization ("Close to Tray")**:
+  - [ ] Add a persistent toggleable setting (`close_to_tray`) in the `[Options]` panel and `Options` top menu (persisted in `player_session` table in `xcmusic.db`).
+  - [ ] When `close_to_tray` is enabled and `[X]` (or window close request) is triggered, hide the SDL3 Wayland window (`SDL_HideWindow`) while keeping the main loop, `AudioEngine`, DSP worker, AutoDJ engine, and `MPRIS2` D-Bus service alive in the background (throttling UI OpenGL rendering while hidden to save CPU/GPU).
+  - [ ] Implement System Tray icon (`SDL3` `SDL_Tray` / `StatusNotifierItem` over `sd-bus`) supporting:
+    - **Left-Click / Activate**: Restore and focus the main `xcMusic` window (`SDL_ShowWindow` + `SDL_RaiseWindow`).
+    - **Right-Click Context Menu**: Display current track status (`Artist - Title`), `Play / Pause`, `Next Track`, `Previous Track`, `Stop`, `Toggle AutoDJ`, `Show / Hide Window`, and `Quit xcMusic` (full exit).
 
 ---
 

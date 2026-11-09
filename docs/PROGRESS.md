@@ -5,13 +5,87 @@
 ---
 
 ## Current Project State
-- **Current Phase**: Phase 0 Completed $\rightarrow$ Ready for **Phase 1 (Wayland Window Shell & Full Prototype UI Layout)** and **Phase 2 (Core Audio Engine)**.
-- **Active Branch**: `develop` (branched from stable `main` baseline).
-- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja).
+- **Current Phase**: Phase 3 + Stable MVP Release (`main` & `develop` synced) $\rightarrow$ Ready for **Phase 4 (Desktop Integration: MPRIS2 D-Bus via `sd-bus` & System Tray "Close to Tray")**.
+- **Active Branch**: `develop` (merged to `main` for the first stable release checkpoint).
+- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja); `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, `.m3u8` import/export, multi-select filter panes, session persistence, unified Play/Pause toggle, Dual-Deck DSP, FFTW3f visualizer, and Dear ImGui layout checks (both populated and empty DB states).
 
 ---
 
 ## Session Log
+
+### Session 4 — 2026-11-09: Phase 3 — Unified SQLite3 WAL Database, Multi-Threaded TagLib Scanner & Playlists
+- **Completed**:
+  1. **Unified SQLite3 WAL `DatabaseManager` (`src/db/database.hpp`, `src/db/database.cpp`)**:
+     - Implemented thread-safe CRUD operations over `xcmusic.db` (`WAL` journal mode + `foreign_keys = ON`) for watched folders (`library_folders`), tracks (`tracks` + `autodj_analysis` left join), play history (`play_history`), and internal playlists (`playlists`, `playlist_items`).
+     - Added transactional batch upserting (`upsert_tracks_batch`) preserving user ratings and play counts across rescans, missing-file pruning (`prune_missing_tracks`), 5-star rating persistence (`update_track_rating`), and `.m3u` / `.m3u8` playlist import & export (`import_m3u8`, `export_m3u8`).
+  2. **Multi-Threaded `LibraryScanner` & Cover Art Extractor (`src/db/library_scanner.hpp`, `src/db/library_scanner.cpp`)**:
+     - Implemented parallel directory walker and `TagLib` worker thread pool computing `xxHash64(canonical_path + mtime)` (`track_id`) and `xxHash32` (`artist_hash`, `album_hash`), extracting UTF-8 tags (`title`, `artist`, `album`, `genre`, `year`, `track`, `BPM`, `INITIALKEY`/`KEY`, and stream properties), and reporting atomic progress counters for live UI feedback.
+     - Implemented `extract_cover_art_rgba` using TagLib 2.0 `complexProperties("PICTURE")` + folder `cover.jpg`/`folder.jpg` fallback decoded via `stb_image.h` and uploaded to an OpenGL 2D texture in `AppWindow::update_cover_art_texture()`.
+  3. **Removed Hardcoded Placeholder Tracks & Wired Media Library UI (`src/ui/ui_state.hpp`, `src/ui/ui_state.cpp`, `src/ui/app_window.cpp`)**:
+     - Removed all 18 dummy tracks; `UiState` now loads real persisted tracks, watched folders (defaulting to `~/Music` on first run), playlists, and play history from `xcmusic.db`.
+     - Connected all 4 Library Navigation views (`Local Media`, `Playlists`, `Devices / Portables`, `History`), added Track Table column sorting (`ImGuiTableFlags_Sortable`), right-click track context menus (Play, Enqueue, Add to Playlist, Set Rating, Send to AutoDJ), and a full `Manage Media Library` modal with folder management and live scan progress bar.
+  4. **Comfort & UX Polish Features (`src/db/database.hpp`, `src/db/database.cpp`, `src/ui/ui_state.hpp`, `src/ui/ui_state.cpp`, `src/ui/app_window.cpp`)**:
+     - **Filter Pane Multi-Selection (`Ctrl+Click` / `Shift+Click`) & Context Menus**: Implemented `selected_artist_mask` and `selected_album_mask` in `UiState` supporting individual toggle (`Ctrl+Click`) and range selection (`Shift+Click`) across both the `Artists` and `Albums` filter panes, plus right-click context menus (`Play Now`, `Enqueue at End`, `Send to AutoDJ Deck B`, `Add to SQLite Playlist`) and double-click playback on filter entries.
+     - **Persistent Player Session State (`player_session` & `session_queue` tables)**: Added `DbSessionState` and `save_session_state` / `load_session_state` to `DatabaseManager` and `UiState`, persisting volume, stereo balance, seek position (`elapsed_sec`), active queue tracks and cursor position, repeat/shuffle modes, 10-band EQ gains + preamp + enabled/preset, active color theme, and workspace/top-deck tab selections across restarts.
+     - **Equalizer & Preamp Double-Click Reset**: Fixed double-click reset on the Preamp (`##Pre`), 10-band EQ (`##B`), and stereo balance (`##PanSlider`) sliders by calling `ImGui::ClearActiveID()` alongside resetting the gain/balance to `0.0f` so `ImGui::VSliderFloat` / `ImGui::SliderFloat` does not overwrite the reset value while the mouse button remains held on the second click.
+     - **Top Bar Dropdown Menus (`File | Play | Options | View | Help`)**: Positioned all 5 top-bar popups directly below the `26px` titlebar (`ImVec2(btn_min[m].x, p_min.y + 26.0f)`) so they never obscure the top bar buttons, and added automatic hover-switching between menus when any top-bar dropdown is open.
+     - **Unified Play/Pause Button & Keyboard Shortcuts (`src/ui/ui_state.cpp`, `src/ui/app_window.cpp`)**:
+       - Unified `Play` and `Pause` into a single toggle button (`Play` / `Pause`) in Top Deck 2A and the `Play` menu (`UiState::transport_play_pause_toggle`).
+       - Implemented `AppWindow::handle_keyboard_shortcuts` supporting `Space` (Play/Pause toggle), `S` (Stop), `P` / `Ctrl+Left` (Previous track), `N` / `Ctrl+Right` (Next track), `Left` / `Right` (Seek $\pm 5\text{ s}$), `Ctrl+Up` / `Ctrl+Down` (Volume $\pm 5\%$), `M` (Shuffle), `R` (Repeat mode), `E` / `Ctrl+O` (Open Browser/Eject), `Ctrl+L` (Manage Library Folders), `F1`–`F4` (Switch workspace tabs), `F5` (Rescan library), `Tab` (Collapse/Expand playlist queue), and `Ctrl+Q` (Quit).
+     - **Roadmap Update for System Tray / Background Minimization**: Expanded Phase 4 in `docs/ROADMAP.md` and `docs/ARCHITECTURE.md` to include a toggleable "Close to Tray" setting (`SDL_Tray` / `StatusNotifierItem` over `sd-bus`) keeping playback alive when `[X]` is clicked, with left-click window restore and right-click playback context menu.
+     - **First Stable Release Checkpoint on `main`**: Merged verified `develop` branch into `main` for the first stable release milestone.
+
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 4 (Desktop Integration — MPRIS2 D-Bus via `sd-bus` & System Tray "Close to Tray")**:
+     - Complete `src/mpris/mpris_service.h` and `src/mpris/mpris_service.c` implementing `org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player` over the user session D-Bus (`sd-bus`).
+     - Implement the toggleable "Close to Tray" minimization logic and system tray icon (`SDL3` `SDL_Tray` / `StatusNotifierItem` over `sd-bus`) with left-click window restore and right-click playback control menu.
+
+### Session 3 — 2026-11-09: Phase 2 — Core Audio Engine, Dual-Deck Clock & 10-Band EQ DSP
+- **Completed**:
+  1. **Multi-Format Audio Decoder (`src/audio/decoder.hpp`, `src/audio/decoder.cpp`)**:
+     - Implemented `TrackDecoder` supporting real audio files in **MP3, FLAC, WAV** (`miniaudio`), **Ogg Vorbis** (`libvorbisfile`), and **Opus** (`opusfile`), plus a deterministic stereo multi-oscillator synth fallback synced to `bpm` and `camelot_key` when playing built-in demo tracks whose paths do not exist on disk.
+  2. **Master Bus & Dual-Deck DSP Primitives (`src/dsp/dsp_primitives.h`, `src/dsp/dsp_primitives.c`)**:
+     - Completed C17 `xcm_spsc_clear`, 3-Band Linkwitz-Riley 4th-order (`24 dB/oct` at `200 Hz` and `3500 Hz`) stereo crossover processor (`xcm_lr4_process_stereo`), and logarithmic volume + constant-power stereo pan/balance processor (`xcm_apply_volume_pan_stereo`).
+  3. **Real-Time FFTW3f Spectrum & Oscilloscope Analyzer (`src/dsp/fft_analyzer.hpp`, `src/dsp/fft_analyzer.cpp`)**:
+     - Implemented `FftAnalyzer` consuming post-EQ stereo PCM frames from the lock-free visualizer `SPSC` ring buffer into a $N=2048$ Hann-windowed sliding buffer, executing `fftw3f` r2c DFT, mapping bins logarithmically to 64 bands (`28 Hz`–`18 kHz`) with $+3\text{ dB/oct}$ perceptual tilt, and exporting 256 time-domain samples for the stereo oscilloscope.
+  4. **Dual-Deck Audio Engine & RT Callback (`src/audio/audio_engine.hpp`, `src/audio/audio_engine.cpp`)**:
+     - Implemented `AudioEngine` managing `miniaudio` playback (`periodSizeInFrames = 512`, $\approx 11.6\text{ ms}$ latency at $44.1\text{ kHz}$), a lock-free `ma_data_callback`, and a background DSP Mixing Worker thread blending Deck A & Deck B (with equal-power Mid/High crossfading and $p=0.5$ LR4 Bass Swap) through the 10-band Graphic EQ and Volume/Pan stages.
+  5. **UI Transport & Visualizer Wiring (`src/ui/ui_state.cpp`, `src/ui/theme.cpp`, `src/ui/app_window.cpp`)**:
+     - Connected `Play`, `Pause`, `Stop`, `Prev`, `Next`, `Seek`, `Shuffle`, `Repeat`, `Volume`, `Pan/Bal`, 10-Band EQ sliders, Media Library / Queue double-click, and `[Browser / File Info]` file double-click directly to `AudioEngine`.
+     - Wired the Top Deck and `[Visualizations]` tab to render real FFT spectrum bars and real time-domain waveform samples from `FftAnalyzer`.
+  6. **UI Bugfixes (`src/ui/app_window.cpp`)**:
+     - Fixed `Missing PopStyleColor()` assertion crash when toggling `Repeat` (to `Off`), `Shuffle`, EQ `Auto`, and `AutoDJ` buttons by capturing the pre-click boolean state before `ImGui::PushStyleColor` / `ImGui::PopStyleColor` and applying theme style changes at the start of `render_frame()`.
+     - Fixed horizontal X-alignment shift on multi-line stacked widgets (`[Themes]` buttons, `[Options]` controls, `[AutoDJ]` transition template radio buttons, and `[Browser]` list) where `WindowPadding = (0, 0)` caused subsequent lines after `ImGui::SetCursorPos(ImVec2(x, y))` to revert to `X = 0.0f`.
+  7. **Multilingual Unicode Font Stack & UTF-8 Metadata (`CMakeLists.txt`, `src/ui/theme.hpp`, `src/ui/theme.cpp`, `src/ui/ui_state.cpp`)**:
+     - Enabled `IMGUI_USE_WCHAR32` (32-bit `ImWchar` codepoints up to `U+10FFFF`) alongside `IMGUI_ENABLE_FREETYPE` (Dear ImGui 1.93 dynamic on-demand glyph baking).
+     - Implemented `configure_multilingual_fonts()` in `src/ui/theme.cpp`: loads a primary monospace font matching the pro-audio theme (`JetBrainsMono-Regular.otf` / `AdwaitaMono` / `SourceCodePro` / `FiraCode` / `LiberationMono`, or optional user override at `assets/fonts/primary.ttf`) and merges system fallback fonts (`NotoSansMono`, `DejaVuSans`, `NotoSansCJK-Regular.ttc`, `DroidSansFallbackFull`, Japanese, Arabic, Hebrew, Thai, Devanagari, Emoji) for seamless Latin, Extended Latin (`Č, Ć, Đ, Š, Ž`), Cyrillic, Greek, and CJK (Chinese/Japanese/Korean) rendering.
+     - Updated `UiState::play_external_file()` to extract UTF-8 tags (`TagLib::String::to8Bit(true)`) when loading local audio files.
+
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 3 (Unified SQLite3 WAL Database, TagLib Scanner & Playlists)**:
+     - Implement multi-threaded directory scanning using `TagLib` and `xxHash64` (`filepath + mtime`) in `src/db/`, extract embedded cover art to OpenGL textures via `stb_image`, persist tracks/ratings/history/playlists to `xcmusic.db`, and add `.m3u` / `.m3u8` import/export.
+
+### Session 2 — 2026-11-08: Phase 1 — Wayland Window Shell & Full Prototype UI Layout
+- **Completed**:
+  1. **Custom Borderless Wayland Window (`src/ui/app_window.cpp`)**:
+     - Added `SDL_WINDOW_BORDERLESS` with `SDL_SetWindowHitTest` (`AppWindow::hit_test_callback`) supporting native Wayland 8-way edge/corner resizing and `26px` titlebar dragging while keeping menus (`File | Play | Options | View | Help`) and window controls (`[_] [#] [X]`) interactive.
+  2. **Top Deck (`155px` fixed height, 4-column grid `280px | 1fr | 220px | 300px`)**:
+     - **2A Transport (`280px`)**: Interactive `Prev`, `Play`, `Pause`, `Stop`, `Next`, `Eject` buttons, `Volume` (`0..100%`) and `Pan/Bal` (`-1..+1`, double-click reset) sliders, `Seek Bar` scrubber, and `Shuffle`/`Repeat` toggles.
+     - **2B Track Info & Visualizer (`1fr`)**: Smooth scrolling Track Title Marquee, clickable Digital Clock (`elapsed / total` vs `-remaining / total`), animated 28-band Spectrum Analyzer / Stereo Oscilloscope (click to cycle modes), and Stream Specs (`kbps`, `kHz`, `Stereo`, `BPM / Camelot Key`).
+     - **2C Tabbed Panel (`220px`)**: `[EQ]` (On/Auto/Presets + Preamp & 10-band vertical biquad sliders), `[Options]` (PipeWire/PulseAudio/ALSA selector, latency slider, Gapless/ReplayGain toggles), and `[Themes]` (4 live color themes).
+     - **2D Now Playing (`300px`)**: `135x135` 1:1 square Album Art box with animated vinyl disc graphic + metadata (`Artist`, `Album`, `Genre`, `Year`) and interactive 5-star `Rating`.
+  3. **Main Workspace (`1fr` Left Tabbed Workspace + `300px` Right Docked Playlist Queue)**:
+     - **`[Media Library]` Tab**: `200px` Left Tree Navigation + Right Content Area with live incremental Search bar, `42%` height dual `Artists (Count)` and `Albums (Year / Count)` filter panes, virtualized `ImGuiListClipper` Track Table, and bottom action/status bar.
+     - **`[AutoDJ]` Tab**: Master AutoDJ online toggle, mix pool selector, MIR indexer status, Dual-Deck Live Telemetry (`Deck A` vs `Deck B` with BPM/ratio, Camelot key, vocal activity, and structural cue markers), Transition Template selector (`T1`–`T4`) with crossfade progress, and Depth-3 Width-8 Beam Search preview.
+     - **`[Visualizations]` Tab**: Full-workspace 64-band FFT spectrum & stereo oscilloscope studio.
+     - **`[Browser / File Info]` Tab**: Interactive `std::filesystem` directory browser + detailed Track & MIR descriptor inspector.
+     - **Right Docked Playlist Queue (`300px`, collapsible)**: Active queue tracklist highlighting the current track (`> 2. Artist - Title <`), `[Collapse]`/`[>>]` toggle, and bottom `[+Add] [-Rem] [Sel] [Misc] [List Opts]` controls.
+  4. **Theme Engine (`src/ui/theme.hpp`, `src/ui/theme.cpp`)**:
+     - Implemented `Classic Dark`, `Winamp Retro`, `Amber CRT`, and `Wireframe Light` palettes plus custom dashed-border (`1px dashed`) drawing matching `_temp/UI_prototype.html`.
+
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 2 (Core Audio Engine & Real-Time DSP)**:
+     - Wire `miniaudio` playback device and multi-format audio decoder (`MP3`, `FLAC`, `WAV`, `Ogg Vorbis`, `Opus`) in `src/audio/audio_engine.cpp` so clicking `Play` / double-clicking files in the browser or library plays real audio through the 10-band EQ and feeds real FFT spectrum data (`fftw3f`) to the UI visualizer.
 
 ### Session 1 — 2026-11-08: Architecture, Environment Setup & Project Scaffolding
 - **Completed**:

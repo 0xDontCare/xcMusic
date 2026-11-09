@@ -58,7 +58,10 @@ target_include_directories(imgui SYSTEM PUBLIC
     "${IMGUI_DIR}/misc/freetype"
 )
 
-target_compile_definitions(imgui PUBLIC IMGUI_ENABLE_FREETYPE)
+target_compile_definitions(imgui PUBLIC
+    IMGUI_ENABLE_FREETYPE
+    IMGUI_USE_WCHAR32
+)
 
 target_link_libraries(imgui PUBLIC
     PkgConfig::SDL3
@@ -72,9 +75,14 @@ target_link_libraries(imgui PUBLIC
 add_executable(xcMusic
     src/main.cpp
     src/dsp/dsp_primitives.c
+    src/dsp/fft_analyzer.cpp
+    src/audio/decoder.cpp
     src/audio/audio_engine.cpp
     src/db/database.cpp
+    src/db/library_scanner.cpp
     src/mpris/mpris_service.c
+    src/ui/ui_state.cpp
+    src/ui/theme.cpp
     src/ui/app_window.cpp
 )
 

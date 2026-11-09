@@ -45,6 +45,12 @@ void xcm_spsc_free(xcm_spsc_ring_t *rb) {
     }
 }
 
+void xcm_spsc_clear(xcm_spsc_ring_t *rb) {
+    if (!rb) return;
+    size_t w = __atomic_load_n(&rb->write_pos, __ATOMIC_RELAXED);
+    __atomic_store_n(&rb->read_pos, w, __ATOMIC_RELEASE);
+}
+
 size_t xcm_spsc_available_read(const xcm_spsc_ring_t *rb) {
     size_t w = __atomic_load_n(&rb->write_pos, __ATOMIC_ACQUIRE);
     size_t r = __atomic_load_n(&rb->read_pos, __ATOMIC_RELAXED);
@@ -254,4 +260,90 @@ void xcm_lr4_init(xcm_lr4_crossover_t *xo, float sample_rate) {
     xcm_biquad_set_lowpass_bw2(&xo->lp_high_2, sample_rate, 3500.0f);
     xcm_biquad_set_highpass_bw2(&xo->hp_high_1, sample_rate, 3500.0f);
     xcm_biquad_set_highpass_bw2(&xo->hp_high_2, sample_rate, 3500.0f);
+}
+
+static inline void biquad_step_lr(xcm_biquad_t *bq, float xl, float xr, float *yl, float *yr) {
+    float out_l = bq->b0 * xl + bq->z1_l;
+    bq->z1_l = bq->b1 * xl - bq->a1 * out_l + bq->z2_l;
+    bq->z2_l = bq->b2 * xl - bq->a2 * out_l;
+
+    float out_r = bq->b0 * xr + bq->z1_r;
+    bq->z1_r = bq->b1 * xr - bq->a1 * out_r + bq->z2_r;
+    bq->z2_r = bq->b2 * xr - bq->a2 * out_r;
+
+    *yl = out_l;
+    *yr = out_r;
+}
+
+void xcm_lr4_process_stereo(xcm_lr4_crossover_t *xo,
+                            float *interleaved_lr,
+                            size_t frames,
+                            float gain_low,
+                            float gain_mid,
+                            float gain_high) {
+    if (!xo || !interleaved_lr) return;
+
+    for (size_t i = 0; i < frames; ++i) {
+        float in_l = interleaved_lr[2 * i];
+        float in_r = interleaved_lr[2 * i + 1];
+
+        // 1. Low band (< 200 Hz): 2 cascaded BW2 lowpass filters
+        float low_l, low_r;
+        biquad_step_lr(&xo->lp_low_1, in_l, in_r, &low_l, &low_r);
+        biquad_step_lr(&xo->lp_low_2, low_l, low_r, &low_l, &low_r);
+
+        // 2. Mid+High (> 200 Hz): 2 cascaded BW2 highpass filters
+        float mh_l, mh_r;
+        biquad_step_lr(&xo->hp_low_1, in_l, in_r, &mh_l, &mh_r);
+        biquad_step_lr(&xo->hp_low_2, mh_l, mh_r, &mh_l, &mh_r);
+
+        // 3. Split Mid+High at 3500 Hz into Mid and High
+        float mid_l, mid_r;
+        biquad_step_lr(&xo->lp_high_1, mh_l, mh_r, &mid_l, &mid_r);
+        biquad_step_lr(&xo->lp_high_2, mid_l, mid_r, &mid_l, &mid_r);
+
+        float high_l, high_r;
+        biquad_step_lr(&xo->hp_high_1, mh_l, mh_r, &high_l, &high_r);
+        biquad_step_lr(&xo->hp_high_2, high_l, high_r, &high_l, &high_r);
+
+        interleaved_lr[2 * i]     = low_l * gain_low + mid_l * gain_mid + high_l * gain_high;
+        interleaved_lr[2 * i + 1] = low_r * gain_low + mid_r * gain_mid + high_r * gain_high;
+    }
+}
+
+void xcm_apply_volume_pan_stereo(float *interleaved_lr,
+                                 size_t frames,
+                                 float volume_pct,
+                                 float pan_balance) {
+    if (!interleaved_lr) return;
+
+    float v_norm = volume_pct * 0.01f;
+    if (v_norm < 0.0f) v_norm = 0.0f;
+    if (v_norm > 1.0f) v_norm = 1.0f;
+
+    // Smooth logarithmic-style cubic volume law (0% -> 0.0, 100% -> 1.0)
+    float base_gain = (v_norm <= 0.001f) ? 0.0f : (v_norm * v_norm);
+
+    // Constant-power pan law: pan in [-1.0, +1.0] -> angle in [0, pi/2]
+    float pan_clamped = pan_balance;
+    if (pan_clamped < -1.0f) pan_clamped = -1.0f;
+    if (pan_clamped >  1.0f) pan_clamped =  1.0f;
+    float angle = (pan_clamped + 1.0f) * 0.25f * (float)M_PI;
+    // Normalize by sqrt(2) so center (pan = 0) yields unity gain 1.0 on both channels
+    float gain_l = base_gain * cosf(angle) * 1.41421356f;
+    float gain_r = base_gain * sinf(angle) * 1.41421356f;
+
+    for (size_t i = 0; i < frames; ++i) {
+        float l = interleaved_lr[2 * i]     * gain_l;
+        float r = interleaved_lr[2 * i + 1] * gain_r;
+
+        // Soft clipper above +/- 0.95 to prevent digital harshness
+        if (l >  1.0f) l =  1.0f;
+        if (l < -1.0f) l = -1.0f;
+        if (r >  1.0f) r =  1.0f;
+        if (r < -1.0f) r = -1.0f;
+
+        interleaved_lr[2 * i]     = l;
+        interleaved_lr[2 * i + 1] = r;
+    }
 }

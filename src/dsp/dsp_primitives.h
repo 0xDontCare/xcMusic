@@ -24,6 +24,7 @@ typedef struct {
 
 bool   xcm_spsc_init(xcm_spsc_ring_t *rb, size_t capacity_frames, size_t channels);
 void   xcm_spsc_free(xcm_spsc_ring_t *rb);
+void   xcm_spsc_clear(xcm_spsc_ring_t *rb);
 size_t xcm_spsc_available_read(const xcm_spsc_ring_t *rb);
 size_t xcm_spsc_available_write(const xcm_spsc_ring_t *rb);
 size_t xcm_spsc_push(xcm_spsc_ring_t *rb, const float *frames, size_t frame_count);
@@ -74,6 +75,20 @@ typedef struct {
 } xcm_lr4_crossover_t;
 
 void xcm_lr4_init(xcm_lr4_crossover_t *xo, float sample_rate);
+void xcm_lr4_process_stereo(xcm_lr4_crossover_t *xo,
+                            float *interleaved_lr,
+                            size_t frames,
+                            float gain_low,
+                            float gain_mid,
+                            float gain_high);
+
+/**
+ * Logarithmic volume (0..100%) + Constant-Power Pan/Balance (-1.0 L .. +1.0 R).
+ */
+void xcm_apply_volume_pan_stereo(float *interleaved_lr,
+                                 size_t frames,
+                                 float volume_pct,
+                                 float pan_balance);
 
 #ifdef __cplusplus
 }

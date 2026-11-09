@@ -6,6 +6,15 @@
 
 #include "audio/audio_engine.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 namespace xcm {
 
 AudioEngine::AudioEngine() = default;
@@ -14,10 +23,25 @@ AudioEngine::~AudioEngine() {
     shutdown();
 }
 
+void AudioEngine::ma_data_callback(ma_device* pDevice, void* pOutput, const void* /*pInput*/, uint32_t frameCount) {
+    auto* engine = static_cast<AudioEngine*>(pDevice->pUserData);
+    auto* out_f32 = static_cast<float*>(pOutput);
+    if (!engine || !out_f32) {
+        return;
+    }
+
+    size_t popped = xcm_spsc_pop(&engine->master_ring_, out_f32, frameCount);
+    if (popped < frameCount) {
+        std::memset(&out_f32[popped * 2], 0, (frameCount - popped) * 2 * sizeof(float));
+    }
+}
+
 bool AudioEngine::init_dsp_buffers(float sample_rate) {
     if (initialized_) {
         return true;
     }
+    sample_rate_ = (sample_rate > 8000.0f) ? sample_rate : 44100.0f;
+
     if (!xcm_spsc_init(&master_ring_, 16384, 2)) {
         return false;
     }
@@ -25,19 +49,273 @@ bool AudioEngine::init_dsp_buffers(float sample_rate) {
         xcm_spsc_free(&master_ring_);
         return false;
     }
-    xcm_eq10_init(&master_eq_, sample_rate);
-    xcm_lr4_init(&deck_a_xo_, sample_rate);
-    xcm_lr4_init(&deck_b_xo_, sample_rate);
+    if (!fft_analyzer_.init(sample_rate_)) {
+        xcm_spsc_free(&visualizer_ring_);
+        xcm_spsc_free(&master_ring_);
+        return false;
+    }
+
+    xcm_eq10_init(&master_eq_, sample_rate_);
+    xcm_lr4_init(&deck_a_xo_, sample_rate_);
+    xcm_lr4_init(&deck_b_xo_, sample_rate_);
+
+    // Open initial default deck so DSP stream is ready immediately
+    deck_a_.open("", static_cast<uint32_t>(sample_rate_), 123.0f, 8, 212.0, true);
+    deck_b_.open("", static_cast<uint32_t>(sample_rate_), 126.0f, 8, 217.0, true);
+    track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
+
     initialized_ = true;
     return true;
 }
 
+bool AudioEngine::start_device() {
+    if (!initialized_ && !init_dsp_buffers(44100.0f)) {
+        return false;
+    }
+    if (device_started_) {
+        return true;
+    }
+
+    ma_dev_ = new ma_device{};
+    ma_device_config dev_cfg = ma_device_config_init(ma_device_type_playback);
+    dev_cfg.playback.format   = ma_format_f32;
+    dev_cfg.playback.channels = 2;
+    dev_cfg.sampleRate        = static_cast<ma_uint32>(sample_rate_);
+    dev_cfg.periodSizeInFrames = 512; // ~11.6 ms @ 44.1 kHz (< 15 ms target per AutoDJ Spec)
+    dev_cfg.dataCallback      = &AudioEngine::ma_data_callback;
+    dev_cfg.pUserData         = this;
+
+    if (ma_device_init(nullptr, &dev_cfg, ma_dev_) == MA_SUCCESS) {
+        if (ma_device_start(ma_dev_) == MA_SUCCESS) {
+            has_hw_device_.store(true, std::memory_order_release);
+        } else {
+            ma_device_uninit(ma_dev_);
+            delete ma_dev_;
+            ma_dev_ = nullptr;
+        }
+    } else {
+        delete ma_dev_;
+        ma_dev_ = nullptr;
+    }
+
+    worker_running_.store(true, std::memory_order_release);
+    dsp_thread_ = std::thread(&AudioEngine::dsp_worker_loop, this);
+    device_started_ = true;
+    return true;
+}
+
 void AudioEngine::shutdown() {
+    worker_running_.store(false, std::memory_order_release);
+    if (dsp_thread_.joinable()) {
+        dsp_thread_.join();
+    }
+
+    if (ma_dev_) {
+        ma_device_uninit(ma_dev_);
+        delete ma_dev_;
+        ma_dev_ = nullptr;
+    }
+    has_hw_device_.store(false, std::memory_order_relaxed);
+    device_started_ = false;
+
     if (initialized_) {
-        xcm_spsc_free(&master_ring_);
+        std::lock_guard<std::mutex> lock(deck_mutex_);
+        deck_a_.close();
+        deck_b_.close();
+        fft_analyzer_.shutdown();
         xcm_spsc_free(&visualizer_ring_);
+        xcm_spsc_free(&master_ring_);
         initialized_ = false;
     }
+}
+
+bool AudioEngine::load_track(const std::string& filepath,
+                             float nominal_bpm,
+                             uint8_t camelot_key,
+                             double duration_hint_sec,
+                             bool auto_play) {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    bool ok = deck_a_.open(filepath, static_cast<uint32_t>(sample_rate_),
+                           nominal_bpm, camelot_key, duration_hint_sec, true);
+    xcm_spsc_clear(&master_ring_);
+    playback_pos_sec_.store(0.0, std::memory_order_relaxed);
+    track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
+    track_finished_.store(false, std::memory_order_relaxed);
+    playing_.store(auto_play && ok, std::memory_order_release);
+    return ok;
+}
+
+bool AudioEngine::load_deck_b(const std::string& filepath,
+                              float nominal_bpm,
+                              uint8_t camelot_key,
+                              double duration_hint_sec) {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    return deck_b_.open(filepath, static_cast<uint32_t>(sample_rate_),
+                        nominal_bpm, camelot_key, duration_hint_sec, true);
+}
+
+void AudioEngine::set_playing(bool play) {
+    playing_.store(play, std::memory_order_release);
+}
+
+void AudioEngine::stop() {
+    playing_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    deck_a_.seek_to_second(0.0);
+    xcm_spsc_clear(&master_ring_);
+    playback_pos_sec_.store(0.0, std::memory_order_relaxed);
+}
+
+void AudioEngine::seek(double position_sec) {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    deck_a_.seek_to_second(position_sec);
+    xcm_spsc_clear(&master_ring_);
+    playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
+}
+
+void AudioEngine::set_volume_pan(float volume_pct, float pan_balance) noexcept {
+    volume_pct_.store(volume_pct, std::memory_order_relaxed);
+    pan_balance_.store(pan_balance, std::memory_order_relaxed);
+}
+
+void AudioEngine::set_crossfade(float progress_0_to_1, bool active) noexcept {
+    crossfade_pos_.store(std::clamp(progress_0_to_1, 0.0f, 1.0f), std::memory_order_relaxed);
+    crossfade_active_.store(active, std::memory_order_relaxed);
+}
+
+AudioStreamInfo AudioEngine::active_stream_info() const {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    return deck_a_.stream_info();
+}
+
+size_t AudioEngine::render_dsp_block(size_t frame_count) {
+    if (!initialized_ || frame_count == 0) {
+        return 0;
+    }
+
+    constexpr size_t kMaxBlock = 512;
+    size_t n = std::min(frame_count, kMaxBlock);
+    float buf_a[kMaxBlock * 2] = {0.0f};
+    float buf_b[kMaxBlock * 2] = {0.0f};
+
+    size_t got_a = 0;
+    {
+        std::lock_guard<std::mutex> lock(deck_mutex_);
+        got_a = deck_a_.read_stereo_frames(buf_a, n);
+        playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
+
+        if (got_a == 0) {
+            track_finished_.store(true, std::memory_order_release);
+            return 0;
+        }
+
+        if (crossfade_active_.load(std::memory_order_relaxed)) {
+            size_t got_b = deck_b_.read_stereo_frames(buf_b, got_a);
+            if (got_b < got_a) {
+                deck_b_.seek_to_second(0.0);
+                deck_b_.read_stereo_frames(&buf_b[got_b * 2], got_a - got_b);
+            }
+        }
+    }
+
+    // Dual-Deck Mixing with Equal-Power Mid/High & LR4 Bass Swap (AutoDJ Spec Section 6.2)
+    if (crossfade_active_.load(std::memory_order_relaxed)) {
+        float p = crossfade_pos_.load(std::memory_order_relaxed);
+        float gain_a_mh = std::cos(p * 0.5f * static_cast<float>(M_PI));
+        float gain_b_mh = std::sin(p * 0.5f * static_cast<float>(M_PI));
+
+        // Piecewise Bass-Swap envelope centered at p = 0.5
+        float gain_a_low = (p < 0.45f) ? 1.0f : ((p > 0.55f) ? 0.0f : (0.55f - p) * 10.0f);
+        float gain_b_low = 1.0f - gain_a_low;
+
+        xcm_lr4_process_stereo(&deck_a_xo_, buf_a, got_a, gain_a_low, gain_a_mh, gain_a_mh);
+        xcm_lr4_process_stereo(&deck_b_xo_, buf_b, got_a, gain_b_low, gain_b_mh, gain_b_mh);
+
+        for (size_t i = 0; i < got_a * 2; ++i) {
+            buf_a[i] += buf_b[i];
+        }
+    }
+
+    // Master Bus 1: 10-Band Cascaded Biquad Graphic Equalizer + Preamp
+    xcm_eq10_process_stereo(&master_eq_, buf_a, got_a);
+
+    // Push post-EQ signal to Visualizer SPSC Ring Buffer (pre-master-fader so spectrum works at low vol)
+    xcm_spsc_push(&visualizer_ring_, buf_a, got_a);
+
+    // Master Bus 2: Logarithmic Volume & Constant-Power Stereo Pan/Balance
+    float vol = volume_pct_.load(std::memory_order_relaxed);
+    float pan = pan_balance_.load(std::memory_order_relaxed);
+    xcm_apply_volume_pan_stereo(buf_a, got_a, vol, pan);
+
+    // Push final master signal to Audio Output SPSC Ring Buffer
+    if (has_hw_device_.load(std::memory_order_relaxed)) {
+        xcm_spsc_push(&master_ring_, buf_a, got_a);
+    }
+
+    return got_a;
+}
+
+void AudioEngine::dsp_worker_loop() {
+    constexpr size_t kBlockFrames = 256;
+    const auto block_duration = std::chrono::microseconds(
+        static_cast<int64_t>((static_cast<double>(kBlockFrames) / sample_rate_) * 1e6)
+    );
+
+    while (worker_running_.load(std::memory_order_acquire)) {
+        if (!playing_.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+
+        if (has_hw_device_.load(std::memory_order_relaxed)) {
+            // Keep roughly 2048 frames (~46 ms) queued in master_ring_ for the RT callback
+            if (xcm_spsc_available_read(&master_ring_) < 2048) {
+                render_dsp_block(kBlockFrames);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        } else {
+            // Software clock fallback when running without an audio output device
+            auto t0 = std::chrono::steady_clock::now();
+            render_dsp_block(kBlockFrames);
+            std::this_thread::sleep_until(t0 + block_duration);
+        }
+    }
+}
+
+bool AudioEngine::update_visualizer(float out_bars_64[64],
+                                    float out_peaks_64[64],
+                                    float out_scope_256[256],
+                                    float smoothing,
+                                    double dt_sec) {
+    size_t consumed = fft_analyzer_.consume_and_compute(&visualizer_ring_);
+    const float* raw_bands = fft_analyzer_.bands_64();
+    const float* raw_scope = fft_analyzer_.scope_samples();
+
+    const bool is_play = playing_.load(std::memory_order_relaxed);
+    const float alpha  = std::clamp(smoothing, 0.1f, 0.95f);
+
+    for (int i = 0; i < 64; ++i) {
+        float target = is_play ? raw_bands[i] : 0.02f;
+        out_bars_64[i] = out_bars_64[i] * alpha + target * (1.0f - alpha);
+        if (out_bars_64[i] > out_peaks_64[i]) {
+            out_peaks_64[i] = out_bars_64[i];
+        } else {
+            out_peaks_64[i] = std::max(0.02f, out_peaks_64[i] - static_cast<float>(dt_sec * 0.35));
+        }
+    }
+
+    if (out_scope_256) {
+        if (is_play) {
+            std::memcpy(out_scope_256, raw_scope, 256 * sizeof(float));
+        } else {
+            for (int i = 0; i < 256; ++i) {
+                out_scope_256[i] *= 0.85f;
+            }
+        }
+    }
+
+    return consumed > 0;
 }
 
 } // namespace xcm
