@@ -17,9 +17,14 @@ public:
     bool init(const char* title, int width, int height,
               xcm_eq10_t* eq_ptr,
               AudioEngine* audio_ptr = nullptr,
-              DatabaseManager* db_ptr = nullptr);
+              DatabaseManager* db_ptr = nullptr,
+              xcm_mpris_service_t* mpris_ptr = nullptr);
     int  run_loop();
     void shutdown();
+    void process_mpris_and_tray();
+    void request_window_close_or_tray();
+    void restore_from_tray();
+    bool is_hidden_to_tray() const noexcept { return window_hidden_to_tray_; }
     bool verify_headless_ui_pass(xcm_eq10_t* eq_ptr,
                                  AudioEngine* audio_ptr = nullptr,
                                  DatabaseManager* db_ptr = nullptr);
@@ -47,12 +52,14 @@ private:
     void render_playlist_queue(float width, float height, const ThemePalette& pal);
     void render_modals(const ThemePalette& pal);
 
-    SDL_Window*   window_           = nullptr;
-    SDL_GLContext gl_context_       = nullptr;
-    unsigned int  cover_art_gl_tex_ = 0;
-    bool          running_          = false;
-    uint64_t      last_ticks_       = 0;
-    UiState       state_{};
+    SDL_Window*          window_                 = nullptr;
+    SDL_GLContext        gl_context_             = nullptr;
+    xcm_mpris_service_t* mpris_                  = nullptr;
+    unsigned int         cover_art_gl_tex_       = 0;
+    bool                 running_                = false;
+    bool                 window_hidden_to_tray_  = false;
+    uint64_t             last_ticks_             = 0;
+    UiState              state_{};
 };
 
 } // namespace xcm

@@ -5,13 +5,31 @@
 ---
 
 ## Current Project State
-- **Current Phase**: Phase 3 + Stable MVP Release (`main` & `develop` synced) $\rightarrow$ Ready for **Phase 4 (Desktop Integration: MPRIS2 D-Bus via `sd-bus` & System Tray "Close to Tray")**.
-- **Active Branch**: `develop` (merged to `main` for the first stable release checkpoint).
-- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja); `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, `.m3u8` import/export, multi-select filter panes, session persistence, unified Play/Pause toggle, Dual-Deck DSP, FFTW3f visualizer, and Dear ImGui layout checks (both populated and empty DB states).
+- **Current Phase**: Phase 4 Completed (`v0.2.0` on `main` & `develop`) $\rightarrow$ Ready for **Phase 5 (AutoDJ Offline MIR Indexer & Graph Pathfinder)**.
+- **Active Branch**: `develop` (synced with `main` at `v0.2.0`).
+- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja); `dbus-run-session -- ./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, `.m3u8` import/export, multi-select filter panes, session persistence, MPRIS2 D-Bus + StatusNotifierItem/DBusMenu system tray loopback, Close-to-Tray minimization, Dual-Deck DSP, FFTW3f visualizer, and Dear ImGui layout checks.
 
 ---
 
 ## Session Log
+
+### Session 5 — 2026-11-10: Phase 4 — MPRIS2 D-Bus (`sd-bus`), StatusNotifierItem System Tray & Close-to-Tray
+- **Completed**:
+  1. **MPRIS2 D-Bus Service (`src/mpris/mpris_service.h`, `src/mpris/mpris_service.c`)**:
+     - Implemented full `org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player` vtables on `/org/mpris/MediaPlayer2` (`org.mpris.MediaPlayer2.xcMusic`) over `libsystemd` (`sd-bus`).
+     - Added non-blocking polling (`xcm_mpris_poll`), command queue (`Play`, `Pause`, `PlayPause`, `Stop`, `Next`, `Previous`, `Seek`, `SetPosition`, `OpenUri`, `Volume`, `LoopStatus`, `Shuffle`, `Raise`, `Quit`), `Seeked` signal emission (`xcm_mpris_emit_seeked`), and live `PropertiesChanged` signal broadcasting (`xcm_mpris_update_state`).
+  2. **Wayland System Tray (`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu`)**:
+     - Implemented native D-Bus `StatusNotifierItem` on `/StatusNotifierItem` and `com.canonical.dbusmenu` on `/MenuBar` registered with `org.kde.StatusNotifierWatcher`.
+     - Generated a procedural $32 \times 32$ ARGB32 vinyl/spindle tray icon (`generate_tray_icon_argb32`) whose accent ring color dynamically reflects state (Electric Cyan when playing, Neon Emerald when AutoDJ is active, Warm Amber when paused).
+     - Wired **Left-Click** (`Activate`) to restore/focus the main window, **Middle-Click** (`SecondaryActivate`) to toggle Play/Pause, **Mouse Scroll** (`Scroll`) to adjust volume ($\pm 5\%$), and **Right-Click** (`com.canonical.dbusmenu`) to present a native context menu (`Now Playing` status header, `Restore / Focus xcMusic Window`, `Play / Pause`, `Stop`, `Next Track`, `Previous Track`, `AutoDJ Mixing Engine` checkmark toggle, and `Quit xcMusic`).
+  3. **Toggleable "Close to Tray" Minimization Logic (`src/db/database.cpp`, `src/ui/ui_state.cpp`, `src/ui/app_window.cpp`)**:
+     - Added `close_to_tray` to `UiState` and persisted it in `player_session` inside `xcmusic.db` (with automatic schema migration for existing DBs), exposed via the `[Options]` panel (`Close [X] to System Tray`) and the top `Options` menu.
+     - Updated `[X]` and `SDL_EVENT_WINDOW_CLOSE_REQUESTED` handling (`AppWindow::request_window_close_or_tray`) to hide the `SDL_Window` (`SDL_HideWindow`) and suspend OpenGL/ImGui rendering while keeping the main loop, `AudioEngine`, AutoDJ engine, and `MPRIS2`/Tray D-Bus services running until restored or quit (`Ctrl+Q` / Tray `Quit`).
+
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 5 (AutoDJ Offline MIR Indexer & Graph Pathfinder)**:
+     - Implement Milestone 5.1 (`src/autodj/indexer`): $44.1\text{ kHz}$ STFT ($N=2048, H=512$), sub-band log-spectral flux ODF, autocorrelation tempo & Ellis DP beat tracker, Foote's $64\times 64$ checkerboard novelty cues, Mid/Side vocal activity detector, and Krumhansl-Kessler 24-key Camelot profiler persisted to `autodj_analysis` and `autodj_cues`.
+     - Implement Milestone 5.2 (`src/autodj/planner`): Pairwise cue transition cost function, Tabu set, Artist/Album cooldown buffers, and Depth-3 Width-8 Beam Search with Boltzmann soft-min selection.
 
 ### Session 4 — 2026-11-09: Phase 3 — Unified SQLite3 WAL Database, Multi-Threaded TagLib Scanner & Playlists
 - **Completed**:

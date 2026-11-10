@@ -586,6 +586,9 @@ void UiState::transport_seek(double sec) {
     if (audio_engine) {
         audio_engine->seek(elapsed_sec);
     }
+    if (mpris_service) {
+        xcm_mpris_emit_seeked(mpris_service, static_cast<int64_t>(elapsed_sec * 1e6));
+    }
 }
 
 void UiState::play_external_file(const std::string& filepath) {
@@ -1018,6 +1021,7 @@ void UiState::save_session_to_db() {
     s.buffer_latency_ms   = buffer_latency_ms;
     s.gapless_playback    = gapless_playback;
     s.replaygain_enabled  = replaygain_enabled;
+    s.close_to_tray       = close_to_tray;
 
     s.queue_track_ids.reserve(queue_track_indices.size());
     for (int idx : queue_track_indices) {
@@ -1066,6 +1070,7 @@ void UiState::load_session_from_db() {
     buffer_latency_ms  = std::clamp(s.buffer_latency_ms, 4, 40);
     gapless_playback   = s.gapless_playback;
     replaygain_enabled = s.replaygain_enabled;
+    close_to_tray      = s.close_to_tray;
 
     std::error_code ec;
     if (!s.browser_current_dir.empty() && std::filesystem::is_directory(s.browser_current_dir, ec)) {
