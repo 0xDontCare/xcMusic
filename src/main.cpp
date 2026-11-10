@@ -223,11 +223,12 @@ int run_headless_verification() {
         return 1;
     }
 
-    // Verify Session State Persistence (Volume, Pan, Seek, Queue, Repeat, EQ, Theme)
+    // Verify Session State Persistence (Volume, Pan, Seek, Queue, Repeat, EQ, Theme, Close-to-Tray)
     ui.volume_pct = 64.0f;
     ui.pan_balance = -0.25f;
     ui.repeat_mode = xcm::RepeatMode::Off;
     ui.shuffle_enabled = true;
+    ui.close_to_tray = true;
     ui.theme_id = xcm::ThemeId::WinampRetro;
     ui.queue_track_indices = {0, 1};
     ui.active_queue_pos = 1;
@@ -241,6 +242,7 @@ int run_headless_verification() {
         std::fabs(restored_ui.pan_balance - (-0.25f)) > 0.01f ||
         restored_ui.repeat_mode != xcm::RepeatMode::Off ||
         !restored_ui.shuffle_enabled ||
+        !restored_ui.close_to_tray ||
         restored_ui.theme_id != xcm::ThemeId::WinampRetro ||
         restored_ui.queue_track_indices.size() != 2 ||
         restored_ui.active_queue_pos != 1 ||
@@ -251,12 +253,57 @@ int run_headless_verification() {
     std::printf("  [OK] Phase 3 UI State (%zu SQLite tracks, Multi-Select Filters, Session Persistence verified)\n",
                 ui.all_tracks.size());
 
-    // 6. Verify full Dear ImGui layout pass across all 4 Workspace Tabs, 4 Library Views & 4 Color Themes
+    // 6. Verify Phase 4 MPRIS2 D-Bus + StatusNotifierItem / DBusMenu System Tray & Close-to-Tray
+    xcm_mpris_service_t* mpris_test = xcm_mpris_create();
+    if (!mpris_test) {
+        std::fprintf(stderr, "[FAIL] Phase 4 xcm_mpris_create failed.\n");
+        return 1;
+    }
+    xcm_mpris_state_t mstate{};
+    mstate.playback_status = 1;
+    mstate.loop_status     = 1;
+    mstate.shuffle         = true;
+    mstate.autodj_enabled  = true;
+    mstate.window_visible  = true;
+    mstate.volume          = 0.82;
+    mstate.position_us     = 45000000;
+    mstate.length_us       = 180000000;
+    mstate.track_id        = ui.all_tracks[0].track_id;
+    mstate.track_num       = 1;
+    mstate.bpm_int         = 124;
+    std::snprintf(mstate.title,  sizeof(mstate.title),  "%s", ui.all_tracks[0].title.c_str());
+    std::snprintf(mstate.artist, sizeof(mstate.artist), "%s", ui.all_tracks[0].artist.c_str());
+    std::snprintf(mstate.album,  sizeof(mstate.album),  "%s", ui.all_tracks[0].album.c_str());
+    xcm_mpris_update_state(mpris_test, &mstate);
+    xcm_mpris_emit_seeked(mpris_test, 50000000);
+    xcm_mpris_poll(mpris_test);
+    if (!xcm_mpris_verify_loopback(mpris_test)) {
+        std::fprintf(stderr, "[FAIL] Phase 4 MPRIS2 & System Tray D-Bus loopback verification failed.\n");
+        xcm_mpris_destroy(mpris_test);
+        return 1;
+    }
+    xcm_mpris_destroy(mpris_test);
+
+    // 7. Verify full Dear ImGui layout pass across all 4 Workspace Tabs, 4 Library Views & 4 Color Themes
     xcm::AppWindow test_win;
     if (!test_win.verify_headless_ui_pass(&audio.master_eq(), &audio, &db)) {
         std::fprintf(stderr, "[FAIL] Headless UI layout verification failed.\n");
         return 1;
     }
+
+    // Verify Close-to-Tray minimization & window restore state transitions
+    test_win.state().close_to_tray = true;
+    test_win.request_window_close_or_tray();
+    if (!test_win.is_hidden_to_tray()) {
+        std::fprintf(stderr, "[FAIL] Close-to-tray failed to hide window state.\n");
+        return 1;
+    }
+    test_win.restore_from_tray();
+    if (test_win.is_hidden_to_tray()) {
+        std::fprintf(stderr, "[FAIL] Restore-from-tray failed to restore window state.\n");
+        return 1;
+    }
+    std::printf("  [OK] Phase 4 Desktop Integration (MPRIS2 D-Bus, StatusNotifierItem + DBusMenu System Tray, Close-to-Tray)\n");
 
     // Also verify empty library state (0 tracks) renders cleanly without assertions
     xcm::DatabaseManager empty_db;
@@ -293,7 +340,7 @@ int main(int argc, char* argv[]) {
     xcm_mpris_service_t* mpris = xcm_mpris_create();
 
     xcm::AppWindow window;
-    if (!window.init("xcMusic", 1360, 820, &audio.master_eq(), &audio, &db)) {
+    if (!window.init("xcMusic", 1360, 820, &audio.master_eq(), &audio, &db, mpris)) {
         xcm_mpris_destroy(mpris);
         return 1;
     }

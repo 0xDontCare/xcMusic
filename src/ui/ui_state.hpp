@@ -4,6 +4,7 @@
 #include "db/database.hpp"
 #include "db/library_scanner.hpp"
 #include "dsp/dsp_primitives.h"
+#include "mpris/mpris_service.h"
 
 #include <cstdint>
 #include <string>
@@ -103,13 +104,14 @@ struct UiState {
     MiniVisMode     mini_vis_mode = MiniVisMode::Spectrum;
     double          anim_time_sec = 0.0;
 
-    // Equalizer, Audio Engine & SQLite Database binding
-    bool             eq_auto = false;
-    int              eq_preset_idx = 0;
-    xcm_eq10_t*      master_eq = nullptr;
-    AudioEngine*     audio_engine = nullptr;
-    DatabaseManager* db_manager = nullptr;
-    LibraryScanner   scanner{};
+    // Equalizer, Audio Engine, MPRIS2 & SQLite Database binding
+    bool                 eq_auto = false;
+    int                  eq_preset_idx = 0;
+    xcm_eq10_t*          master_eq = nullptr;
+    AudioEngine*         audio_engine = nullptr;
+    DatabaseManager*     db_manager = nullptr;
+    xcm_mpris_service_t* mpris_service = nullptr;
+    LibraryScanner       scanner{};
 
     // Decoded Cover Art for Active Track (uploaded to OpenGL texture by AppWindow)
     std::vector<uint8_t> cover_art_rgba;
@@ -122,6 +124,7 @@ struct UiState {
     int             buffer_latency_ms = 12;
     bool            gapless_playback = true;
     bool            replaygain_enabled = true;
+    bool            close_to_tray = false;
 
     // Media Library state (SQLite backed)
     std::vector<UiTrack> all_tracks;

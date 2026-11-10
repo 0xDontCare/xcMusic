@@ -92,6 +92,7 @@ struct DbSessionState {
     int                   buffer_latency_ms    = 12;
     bool                  gapless_playback     = true;
     bool                  replaygain_enabled   = true;
+    bool                  close_to_tray        = false;
     std::vector<uint64_t> queue_track_ids;
 };
 

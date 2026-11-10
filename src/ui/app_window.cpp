@@ -52,10 +52,14 @@ SDL_HitTestResult SDLCALL AppWindow::hit_test_callback(SDL_Window* win, const SD
 }
 
 bool AppWindow::init(const char* title, int width, int height,
-                     xcm_eq10_t* eq_ptr, AudioEngine* audio_ptr, DatabaseManager* db_ptr) {
+                     xcm_eq10_t* eq_ptr, AudioEngine* audio_ptr,
+                     DatabaseManager* db_ptr, xcm_mpris_service_t* mpris_ptr) {
+    mpris_ = mpris_ptr;
     state_.init_defaults(eq_ptr, audio_ptr, db_ptr);
+    state_.mpris_service = mpris_ptr;
 
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "[AppWindow] SDL_Init failed: %s\n", SDL_GetError());
@@ -142,16 +146,129 @@ void AppWindow::update_cover_art_texture() {
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
+void AppWindow::request_window_close_or_tray() {
+    if (state_.close_to_tray) {
+        window_hidden_to_tray_ = true;
+        if (window_) {
+            SDL_HideWindow(window_);
+        }
+        state_.save_session_to_db();
+    } else {
+        running_ = false;
+    }
+}
+
+void AppWindow::restore_from_tray() {
+    window_hidden_to_tray_ = false;
+    if (window_) {
+        SDL_ShowWindow(window_);
+        SDL_RaiseWindow(window_);
+    }
+}
+
+void AppWindow::process_mpris_and_tray() {
+    if (!mpris_) return;
+
+    xcm_mpris_poll(mpris_);
+
+    xcm_mpris_command_t cmd{};
+    while (xcm_mpris_pop_command(mpris_, &cmd)) {
+        switch (cmd.type) {
+            case XCM_MPRIS_CMD_PLAY:
+                state_.transport_play();
+                break;
+            case XCM_MPRIS_CMD_PAUSE:
+                if (state_.playback_status == PlaybackStatus::Playing) {
+                    state_.transport_pause_toggle();
+                }
+                break;
+            case XCM_MPRIS_CMD_PLAY_PAUSE:
+                state_.transport_play_pause_toggle();
+                break;
+            case XCM_MPRIS_CMD_STOP:
+                state_.transport_stop();
+                break;
+            case XCM_MPRIS_CMD_NEXT:
+                state_.transport_next();
+                break;
+            case XCM_MPRIS_CMD_PREV:
+                state_.transport_prev();
+                break;
+            case XCM_MPRIS_CMD_SEEK_REL_US:
+                state_.transport_seek(state_.elapsed_sec + static_cast<double>(cmd.arg_i64) / 1e6);
+                break;
+            case XCM_MPRIS_CMD_SET_POS_US:
+                state_.transport_seek(static_cast<double>(cmd.arg_i64) / 1e6);
+                break;
+            case XCM_MPRIS_CMD_SET_VOLUME:
+                state_.volume_pct = std::clamp(static_cast<float>(cmd.arg_f64 * 100.0), 0.0f, 100.0f);
+                break;
+            case XCM_MPRIS_CMD_VOLUME_DELTA:
+                state_.volume_pct = std::clamp(state_.volume_pct + static_cast<float>(cmd.arg_f64 * 100.0), 0.0f, 100.0f);
+                break;
+            case XCM_MPRIS_CMD_SET_LOOP_STATUS:
+                state_.repeat_mode = static_cast<RepeatMode>(std::clamp(cmd.arg_i32, 0, 2));
+                break;
+            case XCM_MPRIS_CMD_SET_SHUFFLE:
+                state_.shuffle_enabled = (cmd.arg_i32 != 0);
+                break;
+            case XCM_MPRIS_CMD_TOGGLE_AUTODJ:
+                state_.autodj_enabled = !state_.autodj_enabled;
+                break;
+            case XCM_MPRIS_CMD_RAISE_WINDOW:
+            case XCM_MPRIS_CMD_TOGGLE_WINDOW:
+                restore_from_tray();
+                break;
+            case XCM_MPRIS_CMD_OPEN_URI:
+                if (cmd.str_arg[0] != '\0') {
+                    state_.play_external_file(cmd.str_arg);
+                }
+                break;
+            case XCM_MPRIS_CMD_QUIT:
+                running_ = false;
+                break;
+            case XCM_MPRIS_CMD_NONE:
+            default:
+                break;
+        }
+    }
+
+    xcm_mpris_state_t mstate{};
+    mstate.playback_status = static_cast<int>(state_.playback_status);
+    mstate.loop_status     = static_cast<int>(state_.repeat_mode);
+    mstate.shuffle         = state_.shuffle_enabled;
+    mstate.autodj_enabled  = state_.autodj_enabled;
+    mstate.window_visible  = !window_hidden_to_tray_;
+    mstate.volume          = std::clamp(static_cast<double>(state_.volume_pct) / 100.0, 0.0, 1.0);
+    mstate.position_us     = static_cast<int64_t>(state_.elapsed_sec * 1e6);
+
+    if (const UiTrack* cur = state_.current_track()) {
+        mstate.length_us = static_cast<int64_t>(cur->duration_sec * 1e6);
+        mstate.track_id  = cur->track_id;
+        mstate.track_num = cur->track_num;
+        mstate.bpm_int   = static_cast<int>(std::round(cur->bpm));
+        std::snprintf(mstate.title,    sizeof(mstate.title),    "%s", cur->title.c_str());
+        std::snprintf(mstate.artist,   sizeof(mstate.artist),   "%s", cur->artist.c_str());
+        std::snprintf(mstate.album,    sizeof(mstate.album),    "%s", cur->album.c_str());
+        std::snprintf(mstate.genre,    sizeof(mstate.genre),    "%s", cur->genre.c_str());
+        std::snprintf(mstate.filepath, sizeof(mstate.filepath), "%s", cur->filepath.c_str());
+    }
+
+    xcm_mpris_update_state(mpris_, &mstate);
+}
+
 int AppWindow::run_loop() {
     while (running_) {
         SDL_Event event{};
         while (SDL_PollEvent(&event)) {
-            ImGui_ImplSDL3_ProcessEvent(&event);
+            if (!window_hidden_to_tray_) {
+                ImGui_ImplSDL3_ProcessEvent(&event);
+            }
             if (event.type == SDL_EVENT_QUIT) {
                 running_ = false;
             } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                        event.window.windowID == SDL_GetWindowID(window_)) {
-                running_ = false;
+                request_window_close_or_tray();
             }
         }
 
@@ -163,8 +280,14 @@ int AppWindow::run_loop() {
         }
 
         state_.tick(dt_sec);
-        update_cover_art_texture();
-        render_frame(dt_sec);
+        process_mpris_and_tray();
+
+        if (!window_hidden_to_tray_) {
+            update_cover_art_texture();
+            render_frame(dt_sec);
+        } else {
+            SDL_Delay(16);
+        }
     }
     return 0;
 }
@@ -437,6 +560,7 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
         if (ImGui::MenuItem("Audio Options Panel")) state_.top_deck_tab = TopDeckRightTab::Options;
         if (ImGui::MenuItem("Color Themes Panel")) state_.top_deck_tab = TopDeckRightTab::ColorThemes;
         ImGui::Separator();
+        ImGui::MenuItem("Close [X] to System Tray", nullptr, &state_.close_to_tray);
         if (ImGui::MenuItem("Enable AutoDJ Engine", nullptr, &state_.autodj_enabled)) {
             state_.workspace_tab = WorkspaceTab::AutoDJ;
         }
@@ -490,9 +614,14 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(210, 50, 50, 255));
     if (ImGui::Button("[X]", ImVec2(26.0f, 20.0f))) {
-        running_ = false;
+        request_window_close_or_tray();
     }
     ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", state_.close_to_tray
+                                    ? "Minimize to System Tray (Ctrl+Q to Quit)"
+                                    : "Close xcMusic (Ctrl+Q)");
+    }
 
     ImGui::PopStyleVar(2);
 
@@ -880,9 +1009,14 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
         ImGui::SetNextItemWidth(width - 14.0f);
         ImGui::SliderInt("##Latency", &state_.buffer_latency_ms, 4, 40, "Buffer: %d ms");
         ImGui::SetCursorPosX(7.0f);
-        ImGui::Checkbox("Gapless Dual-Deck", &state_.gapless_playback);
+        ImGui::Checkbox("Gapless", &state_.gapless_playback);
+        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::Checkbox("ReplayGain", &state_.replaygain_enabled);
         ImGui::SetCursorPosX(7.0f);
-        ImGui::Checkbox("ReplayGain Norm", &state_.replaygain_enabled);
+        ImGui::Checkbox("Close [X] to System Tray", &state_.close_to_tray);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("When enabled, pressing [X] hides the window to the system tray\nand keeps playback & MPRIS2 running (use Ctrl+Q or Tray menu to quit).");
+        }
         ImGui::PopStyleVar();
 
     } else {

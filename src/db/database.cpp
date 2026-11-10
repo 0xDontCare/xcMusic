@@ -194,7 +194,8 @@ bool DatabaseManager::initialize_schema() {
             audio_backend_idx    INTEGER NOT NULL DEFAULT 0,
             buffer_latency_ms    INTEGER NOT NULL DEFAULT 12,
             gapless_playback     INTEGER NOT NULL DEFAULT 1,
-            replaygain_enabled   INTEGER NOT NULL DEFAULT 1
+            replaygain_enabled   INTEGER NOT NULL DEFAULT 1,
+            close_to_tray        INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS session_queue (
@@ -203,7 +204,14 @@ bool DatabaseManager::initialize_schema() {
         );
     )SQL";
 
-    return execute_sql_unlocked(kSchemaSql);
+    if (!execute_sql_unlocked(kSchemaSql)) {
+        return false;
+    }
+
+    // Migrate existing pre-Phase-4 databases that do not yet have close_to_tray column
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN close_to_tray INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    return true;
 }
 
 // =============================================================================
@@ -795,7 +803,7 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             theme_id, workspace_tab, top_deck_tab, library_nav, playlist_collapsed,
             eq_enabled, eq_auto, eq_preset_idx, preamp_db, eq_bands_blob,
             sort_column_idx, sort_ascending, browser_current_dir,
-            audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled
+            audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled, close_to_tray
         ) VALUES (
             1,
             ?1, ?2, ?3,
@@ -805,7 +813,7 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20,
             ?21, ?22, ?23,
-            ?24, ?25, ?26, ?27
+            ?24, ?25, ?26, ?27, ?28
         );
     )SQL";
 
@@ -843,6 +851,7 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
     sqlite3_bind_int(stmt,    25, state.buffer_latency_ms);
     sqlite3_bind_int(stmt,    26, state.gapless_playback ? 1 : 0);
     sqlite3_bind_int(stmt,    27, state.replaygain_enabled ? 1 : 0);
+    sqlite3_bind_int(stmt,    28, state.close_to_tray ? 1 : 0);
 
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
@@ -878,7 +887,8 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
             theme_id, workspace_tab, top_deck_tab, library_nav, playlist_collapsed,
             eq_enabled, eq_auto, eq_preset_idx, preamp_db, eq_bands_blob,
             sort_column_idx, sort_ascending, browser_current_dir,
-            audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled
+            audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled,
+            COALESCE(close_to_tray, 0)
         FROM player_session
         WHERE session_id = 1;
     )SQL";
@@ -926,6 +936,7 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
     out_state.buffer_latency_ms    = sqlite3_column_int(stmt, 24);
     out_state.gapless_playback     = (sqlite3_column_int(stmt, 25) != 0);
     out_state.replaygain_enabled   = (sqlite3_column_int(stmt, 26) != 0);
+    out_state.close_to_tray        = (sqlite3_column_int(stmt, 27) != 0);
 
     sqlite3_finalize(stmt);
 

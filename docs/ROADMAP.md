@@ -44,16 +44,17 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 4: Desktop Integration — MPRIS2 D-Bus (`sd-bus`) & System Tray ("Close to Tray")
-- [ ] **MPRIS2 D-Bus Service (`src/mpris/`)**:
-  - [ ] Implement `org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player` interfaces using `libsystemd` (`sd-bus`).
-  - [ ] Support remote commands (`Play`, `Pause`, `PlayPause`, `Stop`, `Next`, `Previous`, `Seek`, `SetPosition`, `Raise`, `Quit`) and property broadcasts (`PlaybackStatus`, `Metadata`, `Volume`, `LoopStatus`, `Shuffle`).
-  - [ ] Verify integration with `playerctl` and desktop Wayland media controls.
-- [ ] **System Tray & Background Minimization ("Close to Tray")**:
-  - [ ] Add a persistent toggleable setting (`close_to_tray`) in the `[Options]` panel and `Options` top menu (persisted in `player_session` table in `xcmusic.db`).
-  - [ ] When `close_to_tray` is enabled and `[X]` (or window close request) is triggered, hide the SDL3 Wayland window (`SDL_HideWindow`) while keeping the main loop, `AudioEngine`, DSP worker, AutoDJ engine, and `MPRIS2` D-Bus service alive in the background (throttling UI OpenGL rendering while hidden to save CPU/GPU).
-  - [ ] Implement System Tray icon (`SDL3` `SDL_Tray` / `StatusNotifierItem` over `sd-bus`) supporting:
+- [x] **MPRIS2 D-Bus Service (`src/mpris/`)**:
+  - [x] Implement `org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player` interfaces using `libsystemd` (`sd-bus`).
+  - [x] Support remote commands (`Play`, `Pause`, `PlayPause`, `Stop`, `Next`, `Previous`, `Seek`, `SetPosition`, `Raise`, `Quit`) and property broadcasts (`PlaybackStatus`, `Metadata`, `Volume`, `LoopStatus`, `Shuffle`).
+  - [x] Verify integration with `playerctl` / D-Bus client round-trip and desktop Wayland media controls.
+- [x] **System Tray & Background Minimization ("Close to Tray")**:
+  - [x] Add a persistent toggleable setting (`close_to_tray`) in the `[Options]` panel and `Options` top menu (persisted in `player_session` table in `xcmusic.db`).
+  - [x] When `close_to_tray` is enabled and `[X]` (or window close request) is triggered, hide the SDL3 Wayland window (`SDL_HideWindow`) while keeping the main loop, `AudioEngine`, DSP worker, AutoDJ engine, and `MPRIS2` D-Bus service alive in the background (throttling UI OpenGL rendering while hidden to save CPU/GPU).
+  - [x] Implement System Tray icon (`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` over `sd-bus`) supporting:
     - **Left-Click / Activate**: Restore and focus the main `xcMusic` window (`SDL_ShowWindow` + `SDL_RaiseWindow`).
-    - **Right-Click Context Menu**: Display current track status (`Artist - Title`), `Play / Pause`, `Next Track`, `Previous Track`, `Stop`, `Toggle AutoDJ`, `Show / Hide Window`, and `Quit xcMusic` (full exit).
+    - **Middle-Click / Scroll**: Toggle `Play / Pause` on middle-click and adjust volume ($\pm 5\%$) on scroll wheel.
+    - **Right-Click Context Menu**: Display current track status (`Artist - Title`), `Restore / Focus Window`, `Play / Pause`, `Stop`, `Next Track`, `Previous Track`, `AutoDJ Mixing Engine` toggle, and `Quit xcMusic` (full exit).
 
 ---
 
