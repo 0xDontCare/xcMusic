@@ -80,6 +80,7 @@ add_executable(xcMusic
     src/audio/audio_engine.cpp
     src/autodj/indexer.cpp
     src/autodj/planner.cpp
+    src/autodj/mixer.cpp
     src/db/database.cpp
     src/db/library_scanner.cpp
     src/mpris/mpris_service.c

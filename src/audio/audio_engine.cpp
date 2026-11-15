@@ -54,6 +54,12 @@ bool AudioEngine::init_dsp_buffers(float sample_rate) {
         xcm_spsc_free(&master_ring_);
         return false;
     }
+    if (!autodj_mixer_.init(sample_rate_)) {
+        fft_analyzer_.shutdown();
+        xcm_spsc_free(&visualizer_ring_);
+        xcm_spsc_free(&master_ring_);
+        return false;
+    }
 
     xcm_eq10_init(&master_eq_, sample_rate_);
     xcm_lr4_init(&deck_a_xo_, sample_rate_);
@@ -119,6 +125,7 @@ void AudioEngine::shutdown() {
         std::lock_guard<std::mutex> lock(deck_mutex_);
         deck_a_.close();
         deck_b_.close();
+        autodj_mixer_.shutdown();
         fft_analyzer_.shutdown();
         xcm_spsc_free(&visualizer_ring_);
         xcm_spsc_free(&master_ring_);
@@ -127,7 +134,7 @@ void AudioEngine::shutdown() {
 }
 
 bool AudioEngine::load_track(const std::string& filepath,
-                             float /*nominal_bpm*/,
+                             float nominal_bpm,
                              uint8_t /*camelot_key*/,
                              double /*duration_hint_sec*/,
                              bool auto_play) {
@@ -144,10 +151,13 @@ bool AudioEngine::load_track(const std::string& filepath,
     }
 
     last_error_.clear();
+    autodj_mixer_.reset();
+    autodj_mixer_.set_deck_a_grid(nominal_bpm, {}, {});
     xcm_spsc_clear(&master_ring_);
     playback_pos_sec_.store(0.0, std::memory_order_relaxed);
     track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
     track_finished_.store(false, std::memory_order_relaxed);
+    autodj_transition_completed_.store(false, std::memory_order_relaxed);
     pending_stop_reset_.store(false, std::memory_order_relaxed);
 
     // Start from 0 gain so Play ramps smoothly over ~22 ms
@@ -158,11 +168,52 @@ bool AudioEngine::load_track(const std::string& filepath,
 }
 
 bool AudioEngine::load_deck_b(const std::string& filepath,
-                              float /*nominal_bpm*/,
+                              float nominal_bpm,
                               uint8_t /*camelot_key*/,
                               double /*duration_hint_sec*/) {
     std::lock_guard<std::mutex> lock(deck_mutex_);
-    return deck_b_.open(filepath, static_cast<uint32_t>(sample_rate_));
+    bool ok = deck_b_.open(filepath, static_cast<uint32_t>(sample_rate_));
+    if (ok) {
+        autodj_mixer_.set_deck_b_grid(nominal_bpm, {}, {});
+    }
+    return ok;
+}
+
+void AudioEngine::set_deck_a_beat_grid(float nominal_bpm,
+                                       const std::vector<double>& beats,
+                                       const std::vector<uint8_t>& downbeats) {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    autodj_mixer_.set_deck_a_grid(nominal_bpm, beats, downbeats);
+}
+
+void AudioEngine::set_deck_b_beat_grid(float nominal_bpm,
+                                       const std::vector<double>& beats,
+                                       const std::vector<uint8_t>& downbeats) {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    autodj_mixer_.set_deck_b_grid(nominal_bpm, beats, downbeats);
+}
+
+void AudioEngine::schedule_autodj_transition(const TransitionCommand& cmd, bool engage_immediately) {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    autodj_mixer_.schedule_transition(cmd, deck_b_, engage_immediately);
+}
+
+void AudioEngine::trigger_autodj_transition_now(TransitionTemplateId fallback_tpl) {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    autodj_enabled_.store(true, std::memory_order_relaxed);
+    autodj_mixer_.trigger_transition_now(deck_a_, deck_b_, fallback_tpl);
+}
+
+void AudioEngine::set_autodj_manual_override(TransitionTemplateId tpl, float progress_0_to_1, bool active) {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    crossfade_pos_.store(std::clamp(progress_0_to_1, 0.0f, 1.0f), std::memory_order_relaxed);
+    crossfade_active_.store(active, std::memory_order_relaxed);
+    autodj_mixer_.set_manual_override(tpl, progress_0_to_1, active);
+}
+
+AutoDjTelemetry AudioEngine::autodj_telemetry() const {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    return autodj_mixer_.telemetry();
 }
 
 void AudioEngine::set_playing(bool play) {
@@ -230,7 +281,6 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
     constexpr size_t kMaxBlock = 512;
     size_t n = std::min(frame_count, kMaxBlock);
     float buf_a[kMaxBlock * 2] = {0.0f};
-    float buf_b[kMaxBlock * 2] = {0.0f};
 
     size_t got_a = 0;
     {
@@ -240,8 +290,33 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
             return 0;
         }
 
-        got_a = deck_a_.read_stereo_frames(buf_a, n);
-        if (!pending_stop_reset_.load(std::memory_order_relaxed)) {
+        const bool adj_on   = autodj_enabled_.load(std::memory_order_relaxed);
+        const bool xfade_on = crossfade_active_.load(std::memory_order_relaxed);
+
+        // If legacy set_crossfade() was called directly without AutoDjMixer manual override, sync it
+        if (xfade_on && !adj_on) {
+            autodj_mixer_.set_manual_override(
+                autodj_mixer_.telemetry().active_template,
+                crossfade_pos_.load(std::memory_order_relaxed),
+                true
+            );
+        }
+
+        bool promote_deck_b = false;
+        got_a = autodj_mixer_.process_block(deck_a_, deck_b_, buf_a, n, adj_on || xfade_on, promote_deck_b);
+
+        if (promote_deck_b && deck_b_.is_open()) {
+            // Seamless Dual-Deck promotion: move Deck B (at its exact post-transition playback
+            // position) into Deck A and engage the 4-bar post-transition pitch/tempo recovery glide!
+            deck_a_.close();
+            deck_a_ = std::move(deck_b_);
+            autodj_mixer_.on_deck_b_promoted_to_a();
+            track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
+            playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
+            crossfade_pos_.store(0.0f, std::memory_order_relaxed);
+            crossfade_active_.store(false, std::memory_order_relaxed);
+            autodj_transition_completed_.store(true, std::memory_order_release);
+        } else if (!pending_stop_reset_.load(std::memory_order_relaxed)) {
             playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
         }
 
@@ -251,32 +326,6 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
             target_playing_.store(false, std::memory_order_release);
             fade_gain_.store(0.0f, std::memory_order_relaxed);
             return 0;
-        }
-
-        if (crossfade_active_.load(std::memory_order_relaxed) && deck_b_.is_open()) {
-            size_t got_b = deck_b_.read_stereo_frames(buf_b, got_a);
-            if (got_b < got_a) {
-                deck_b_.seek_to_second(0.0);
-                deck_b_.read_stereo_frames(&buf_b[got_b * 2], got_a - got_b);
-            }
-        }
-    }
-
-    // Dual-Deck Mixing with Equal-Power Mid/High & LR4 Bass Swap (AutoDJ Spec Section 6.2)
-    if (crossfade_active_.load(std::memory_order_relaxed)) {
-        float p = crossfade_pos_.load(std::memory_order_relaxed);
-        float gain_a_mh = std::cos(p * 0.5f * static_cast<float>(M_PI));
-        float gain_b_mh = std::sin(p * 0.5f * static_cast<float>(M_PI));
-
-        // Piecewise Bass-Swap envelope centered at p = 0.5
-        float gain_a_low = (p < 0.45f) ? 1.0f : ((p > 0.55f) ? 0.0f : (0.55f - p) * 10.0f);
-        float gain_b_low = 1.0f - gain_a_low;
-
-        xcm_lr4_process_stereo(&deck_a_xo_, buf_a, got_a, gain_a_low, gain_a_mh, gain_a_mh);
-        xcm_lr4_process_stereo(&deck_b_xo_, buf_b, got_a, gain_b_low, gain_b_mh, gain_b_mh);
-
-        for (size_t i = 0; i < got_a * 2; ++i) {
-            buf_a[i] += buf_b[i];
         }
     }
 

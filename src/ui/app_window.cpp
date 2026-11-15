@@ -1,4 +1,5 @@
 #include "ui/app_window.hpp"
+#include "audio/audio_engine.hpp"
 #include "core/version.hpp"
 
 #include <SDL3/SDL_opengl.h>
@@ -2228,12 +2229,7 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
 
     ImGui::SameLine();
     if (ImGui::Button("[Trigger Transition Now]", ImVec2(162.0f, 24.0f)) && !state_.all_tracks.empty()) {
-        state_.autodj_enabled = true;
-        state_.autodj_transition_active = true;
-        state_.autodj_transition_progress = 0.0f;
-        if (!state_.autodj_planner.last_plan().valid) {
-            state_.compute_autodj_next_plan(false);
-        }
+        state_.trigger_autodj_transition_now();
     }
 
     ImGui::SameLine();
@@ -2283,47 +2279,98 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
                                  : state_.all_tracks[state_.autodj_deck_b_track % state_.all_tracks.size()];
 
     const auto& last_plan = state_.autodj_planner.last_plan();
+    const AutoDjTelemetry& tel = state_.autodj_telemetry;
 
     auto draw_deck_card = [&](const char* deck_title, const UiTrack& trk, ImVec2 d_min, ImVec2 d_max, bool is_outgoing) {
         dl->AddRectFilled(d_min, d_max, pal.bg_recessed);
         draw_dashed_rect(dl, d_min, d_max, pal.border_dashed);
 
-        dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 8.0f), pal.accent_primary, deck_title);
+        dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 7.0f), pal.accent_primary, deck_title);
+
+        // 4/4 Master Beat-Phase LEDs in top-right of Deck Card
+        uint8_t active_beat_in_bar = tel.beat_in_bar % 4U;
+        for (int b = 0; b < 4; ++b) {
+            ImVec2 led_min(d_max.x - 92.0f + b * 20.0f, d_min.y + 7.0f);
+            ImVec2 led_max(led_min.x + 15.0f, led_min.y + 13.0f);
+            bool lit = (b == static_cast<int>(active_beat_in_bar));
+            ImU32 fill_col = lit ? ((b == 0) ? pal.vis_peak : pal.accent_secondary) : pal.bg_main;
+            dl->AddRectFilled(led_min, led_max, fill_col);
+            dl->AddRect(led_min, led_max, pal.border_subtle);
+        }
+
+        double deck_pos = is_outgoing ? (tel.deck_a_pos_sec > 0.0 ? tel.deck_a_pos_sec : state_.elapsed_sec)
+                                      : tel.deck_b_pos_sec;
         char meta[256];
-        std::snprintf(meta, sizeof(meta), "%s — %s\nAlbum: %s  |  Duration: %s  |  Beats: %u",
-                      trk.artist.c_str(), trk.title.c_str(), trk.album.c_str(),
-                      UiState::format_time(trk.duration_sec).c_str(), trk.num_beats);
-        dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 28.0f), pal.text_primary, meta);
+        std::snprintf(meta, sizeof(meta), "%s — %s\nPos: %s / %s  |  Bar: %u.%u  |  Beats: %u",
+                      trk.artist.c_str(), trk.title.c_str(),
+                      UiState::format_time(deck_pos).c_str(),
+                      UiState::format_time(trk.duration_sec).c_str(),
+                      tel.current_bar_index + 1U,
+                      static_cast<unsigned>(active_beat_in_bar + 1U),
+                      trk.num_beats);
+        dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 25.0f), pal.text_primary, meta);
 
         char dsp_stats[256];
-        float stretch_ratio = is_outgoing ? 1.000f : (trk.bpm / std::max(1.0f, track_a.bpm));
-        std::snprintf(dsp_stats, sizeof(dsp_stats),
-                      "BPM: %.1f (Ratio: %.3fx)   |   Camelot Key: %s   |   Vocal Prob: %.2f   |   Energy: %.2f",
-                      trk.bpm, stretch_ratio, UiState::camelot_key_name(trk.camelot_key),
-                      trk.vocal_activity, trk.global_energy);
-        dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 66.0f), pal.accent_secondary, dsp_stats);
+        float stretch_ratio = is_outgoing
+                                  ? (tel.post_glide_active ? tel.time_stretch_ratio : 1.000f)
+                                  : (tel.transition_active ? tel.time_stretch_ratio : (trk.bpm / std::max(1.0f, track_a.bpm)));
+        float pitch_ct = is_outgoing
+                             ? (tel.post_glide_active ? tel.pitch_shift_cents : 0.0f)
+                             : (tel.transition_active ? tel.pitch_shift_cents : 0.0f);
+        float g_low  = is_outgoing ? tel.gain_a_low  : tel.gain_b_low;
+        float g_mid  = is_outgoing ? tel.gain_a_mid  : tel.gain_b_mid;
+        float g_high = is_outgoing ? tel.gain_a_high : tel.gain_b_high;
 
-        // Structural Cue Timeline (SEC_INTRO / SEC_BODY / SEC_DROP / SEC_OUTRO)
-        ImVec2 wf_min(d_min.x + 10.0f, d_min.y + 92.0f);
-        ImVec2 wf_max(d_max.x - 10.0f, d_max.y - 12.0f);
+        std::snprintf(dsp_stats, sizeof(dsp_stats),
+                      "BPM: %.1f (%.3fx, %+.0fct) | Key: %s | LR4 [L:%.2f M:%.2f H:%.2f]",
+                      trk.bpm, stretch_ratio, pitch_ct,
+                      UiState::camelot_key_name(trk.camelot_key),
+                      g_low, g_mid, g_high);
+        dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 62.0f), pal.accent_secondary, dsp_stats);
+
+        // Beat-Grid & Structural Cue Timeline (SEC_INTRO / SEC_BODY / SEC_DROP / SEC_OUTRO)
+        ImVec2 wf_min(d_min.x + 10.0f, d_min.y + 84.0f);
+        ImVec2 wf_max(d_max.x - 10.0f, d_max.y - 10.0f);
         if (wf_max.y > wf_min.y + 16.0f) {
             dl->AddRectFilled(wf_min, wf_max, pal.bg_main);
             dl->AddRect(wf_min, wf_max, pal.border_subtle);
             float wf_w = wf_max.x - wf_min.x;
             float wf_h = wf_max.y - wf_min.y;
 
+            const PlannerTrackNode* pnode = state_.autodj_planner.find_node(trk.track_id);
+            const double dur = std::max(1.0, trk.duration_sec);
+
+            // Draw Beat-Grid & Downbeat Bar Ticks from MIR analysis
+            if (pnode && !pnode->beat_timestamps.empty()) {
+                size_t step = std::max<size_t>(1, pnode->beat_timestamps.size() / 96);
+                for (size_t bi = 0; bi < pnode->beat_timestamps.size(); bi += step) {
+                    float rel = static_cast<float>(std::clamp(pnode->beat_timestamps[bi] / dur, 0.0, 1.0));
+                    float bx  = wf_min.x + wf_w * rel;
+                    bool is_db = (bi < pnode->is_downbeat.size() && pnode->is_downbeat[bi] != 0);
+                    float tick_h = is_db ? (wf_h * 0.35f) : (wf_h * 0.16f);
+                    dl->AddLine(ImVec2(bx, wf_max.y - tick_h), ImVec2(bx, wf_max.y),
+                                is_db ? pal.border_strong : pal.border_subtle, 1.0f);
+                }
+            }
+
+            // Highlight active T2 Beat-Looper region on Deck B
+            if (!is_outgoing && tel.looper_engaged && tel.loop_end_sec > tel.loop_start_sec) {
+                float lx0 = wf_min.x + wf_w * static_cast<float>(std::clamp(tel.loop_start_sec / dur, 0.0, 1.0));
+                float lx1 = wf_min.x + wf_w * static_cast<float>(std::clamp(tel.loop_end_sec / dur, 0.0, 1.0));
+                dl->AddRectFilled(ImVec2(lx0, wf_min.y), ImVec2(lx1, wf_max.y),
+                                  IM_COL32(40, 200, 140, 55));
+            }
+
             for (int b = 0; b < 48; ++b) {
                 float x = wf_min.x + (wf_w * b) / 48.0f;
                 float env = 0.35f + 0.55f * std::sin(b * 0.25f + (is_outgoing ? 0.5f : 1.7f));
                 env = std::clamp(env, 0.15f, 0.92f);
-                float h_bar = wf_h * env * 0.8f;
+                float h_bar = wf_h * env * 0.75f;
                 dl->AddLine(ImVec2(x, (wf_min.y + wf_max.y) * 0.5f - h_bar * 0.5f),
                             ImVec2(x, (wf_min.y + wf_max.y) * 0.5f + h_bar * 0.5f),
                             is_outgoing ? pal.vis_bar_low : pal.vis_bar_high, 2.0f);
             }
 
-            const PlannerTrackNode* pnode = state_.autodj_planner.find_node(trk.track_id);
-            const double dur = std::max(1.0, trk.duration_sec);
             if (pnode && !pnode->cues.empty()) {
                 for (const auto& cue : pnode->cues) {
                     float rel = static_cast<float>(std::clamp(cue.timestamp_sec / dur, 0.02, 0.98));
@@ -2334,6 +2381,11 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
                     dl->AddLine(ImVec2(cx, wf_min.y), ImVec2(cx, wf_max.y), col, 1.5f);
                 }
             }
+
+            // Live Playhead Cursor on Deck Timeline
+            float playhead_rel = static_cast<float>(std::clamp(deck_pos / dur, 0.0, 1.0));
+            float ph_x = wf_min.x + wf_w * playhead_rel;
+            dl->AddLine(ImVec2(ph_x, wf_min.y), ImVec2(ph_x, wf_max.y), pal.accent_primary, 2.0f);
 
             // Highlight scheduled active transition CuePoint (OUT-CUE on Deck A, IN-CUE on Deck B)
             if (last_plan.valid) {
@@ -2394,13 +2446,25 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
         bool sel = (static_cast<int>(state_.autodj_active_template) == t);
         if (ImGui::RadioButton(kTemplates[t], sel)) {
             state_.autodj_active_template = static_cast<TransitionTemplateId>(t);
+            if (state_.audio_engine && state_.autodj_transition_active) {
+                state_.audio_engine->set_autodj_manual_override(
+                    state_.autodj_active_template, state_.autodj_transition_progress, true);
+            }
         }
     }
 
     ImGui::SetCursorPosX(18.0f);
     ImGui::SetNextItemWidth(half_w - 24.0f);
-    ImGui::SliderFloat("##TransProg", &state_.autodj_transition_progress, 0.0f, 1.0f,
-                       "Crossfade Progress p = %.2f (Bass Swap @ p=0.50)");
+    if (ImGui::SliderFloat("##TransProg", &state_.autodj_transition_progress, 0.0f, 1.0f,
+                           "Crossfade Progress p = %.2f (Bass Swap @ p=0.50)")) {
+        state_.autodj_transition_active = (state_.autodj_transition_progress > 0.001f);
+        if (state_.audio_engine) {
+            state_.audio_engine->set_autodj_manual_override(
+                state_.autodj_active_template,
+                state_.autodj_transition_progress,
+                state_.autodj_transition_active);
+        }
+    }
     ImGui::PopStyleVar();
 
     // Right Bottom Box: Beam Search (D=3, W=8) & Sinusoidal Energy Arc (P_arc = 10)

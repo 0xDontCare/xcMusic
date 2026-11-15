@@ -2,6 +2,7 @@
 
 #include "autodj/autodj_types.h"
 #include "autodj/indexer.hpp"
+#include "autodj/mixer.hpp"
 #include "autodj/planner.hpp"
 #include "db/database.hpp"
 #include "db/library_scanner.hpp"
@@ -225,9 +226,11 @@ struct UiState {
     TransitionTemplateId autodj_active_template = TRANS_T1_PHRASE_BLEND_BASS_SWAP;
     float                autodj_transition_progress = 0.0f; // 0.0 .. 1.0
     bool                 autodj_transition_active = false;
+    bool                 autodj_prefetch_triggered = false;
     int                  autodj_deck_a_track = 0;
     int                  autodj_deck_b_track = 0;
     int                  autodj_tracks_played_in_arc = 0;
+    AutoDjTelemetry      autodj_telemetry{};
 
     // Full Visualizations tab state
     int   full_vis_mode = 0; // 0=Spectrum, 1=Oscilloscope, 2=Vectorscope, 3=Spectrogram
@@ -253,6 +256,7 @@ struct UiState {
     void trigger_mir_indexing(bool reanalyze_all = false);
     void rebuild_autodj_planner_pool();
     void compute_autodj_next_plan(bool commit_step = false);
+    void trigger_autodj_transition_now();
     void prune_library_missing_files();
     void clear_library_database();
     void set_track_rating(int track_idx, int rating);

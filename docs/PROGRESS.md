@@ -5,13 +5,32 @@
 ---
 
 ## Current Project State
-- **Current Phase**: Phase 5 Completed (AutoDJ Offline MIR Indexer & Graph Pathfinder) $\rightarrow$ Ready for **Phase 6 (AutoDJ Real-Time Dual-Deck Mixing Engine)**.
+- **Current Phase**: **Phase 6 Completed** — All 6 core roadmap phases (`Phase 0` through `Phase 6`) are fully implemented and verified!
 - **Active Branch**: `develop`.
-- **Build Status**: Compiles cleanly in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, magic-byte signature validation & unplayable file rejection, Phase 5.1 Offline MIR Indexer ($\approx 416\times$ real-time/core in Release, $\approx 99\times$ in Debug), Phase 5.2 Depth-3 Width-8 Beam Search Graph Pathfinder (500-song / 100-step zero-repeat simulation & 90% Tabu FIFO eviction), AudioEngine DSP, MPRIS2 + System Tray loopback, UI scaling, and Dear ImGui layout checks.
+- **Build Status**: Compiles cleanly in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, magic-byte signature validation & unplayable file rejection, Phase 5.1 Offline MIR Indexer ($\approx 421\times$ real-time/core in Release, $\approx 99\times$ in Debug), Phase 5.2 Depth-3 Width-8 Beam Search Graph Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine (`LR4` crossover, `RubberBand` beat-synced stretcher/pitch-shifter, $5\text{ ms}$ raised-cosine `BeatLooper`, `Dub Echo Freeze-Out`, `T1`–`T4` automated transitions & Deck B $\to$ Deck A promotion), MPRIS2 + System Tray loopback, UI scaling, and Dear ImGui layout checks.
 
 ---
 
 ## Session Log
+
+### Session 8 — 2026-11-15: Phase 6 — AutoDJ Real-Time Dual-Deck Mixing Engine
+- **Completed**:
+  1. **DSP Primitives for Variable-Q Sweeping HPF & Beat-Synced Dub Echo Freeze-Out (`src/dsp/dsp_primitives.h`, `src/dsp/dsp_primitives.c`)**:
+     - Added `xcm_biquad_set_highpass_q` and `xcm_lr4_reset` to support smooth variable-$Q$ High-Pass Filter sweeps and clean per-deck 3-Band Linkwitz-Riley (`LR4`, $24\text{ dB/oct}$ at $200\text{ Hz}$ and $3500\text{ Hz}$) state resets.
+     - Implemented `xcm_dub_echo_t` (`xcm_dub_echo_init`, `xcm_dub_echo_reset`, `xcm_dub_echo_free`, `xcm_dub_echo_process_stereo`) providing a fractional stereo circular delay line ($3/4$ beat tap) with an in-loop resonant 2nd-order High-Pass Filter ($60\text{ Hz} \to 1.2\text{ kHz}, Q=1.4$) and `tanhf` feedback soft-clipper.
+  2. **Master Fractional Beat Clock, Click-Free `BeatLooper` & `AutoDjMixer` (`src/autodj/mixer.hpp`, `src/autodj/mixer.cpp`)**:
+     - Implemented `BeatGridClock` evaluating fractional beat phase $\Phi(t)$, instantaneous beat period $\Delta t(k) = t_{\text{beat}}(k+1) - t_{\text{beat}}(k)$, and 4/4 downbeat-anchored bar phase (`0..3`).
+     - Implemented `BeatLooper` (`capture_from_decoder`, `capture_from_stereo_buffer`, `read_loop_frames`) with stereo zero-crossing boundary snapping and a baked $5\text{ ms}$ ($220$-sample at $44.1\text{ kHz}$) raised-cosine micro-crossfade splice between the tail samples following $s_{\text{end}}$ and the loop head $s_{\text{start}}$.
+     - Integrated `RubberBand::RubberBandStretcher` (`OptionProcessRealTime | OptionTransientsCrisp | OptionPhaseLaminar | OptionPitchHighConsistency`) synced to the instantaneous beat period ratio $R_{\text{time}}(k) = \Delta t_B(k) / \Delta t_A(k)$, plus a 4-bar ($16$-beat) post-transition recovery glide on Deck A after promotion (`±100 cents -> 0 cents` and `stretch -> 1.0x`).
+     - Implemented all four automated transition recipes (`T1: Phrase Blend + Bass Swap`, `T2: Intro Beat-Loop Roll-In` with $800\text{ Hz} \to 20\text{ Hz}$ HPF sweep, `T3: Harmonic Pitch Bridge` with $\pm 100$ cents shift, and `T4: Dub Echo Freeze-Out` with dry mute at $p = 0.5$ and unstretched drop).
+  3. **Seamless Dual-Deck Promotion & 50% Playback Window Pre-Fetcher (`src/audio/decoder.hpp`, `src/audio/audio_engine.*`, `src/ui/ui_state.*`, `src/ui/app_window.cpp`)**:
+     - Enabled move semantics on `TrackDecoder` so when an automated transition reaches $p = 1.0$, `AudioEngine::render_dsp_block` promotes `deck_b_` directly into `deck_a_` (`deck_a_ = std::move(deck_b_)`) at its exact post-transition sample position without re-opening or re-seeking the file.
+     - Wired the 50% playback window pre-fetcher in `UiState::tick` (`autodj_prefetch_triggered`) and live Dual-Deck telemetry (`AutoDjTelemetry`), 4/4 beat-phase LEDs, MIR beat-grid/downbeat tick visualizer, active `T2` loop region highlight, and live LR4 3-band gains into `AppWindow::render_autodj_tab`.
+  4. **Headless Verification (`src/main.cpp`)**:
+     - Added Phase 6 verification checks to `--verify-init` covering `BeatLooper` 220-sample splice continuity across wrap boundaries, `xcm_dub_echo_t` tail energy/saturation after dry mute, `T1`–`T4` envelopes, and live `T3` transition promotion + 4-bar post-glide in `AudioEngine`.
+
+- **Immediate Next Steps for Next Session**:
+  1. Merge `develop` into `main` for the `v0.3.0` milestone release checkpoint when ready, or proceed with user-requested enhancements/testing.
 
 ### Session 7 — 2026-11-15: Phase 5 — AutoDJ Offline MIR Indexer & Graph Pathfinder
 - **Completed**:

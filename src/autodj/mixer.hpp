@@ -1,0 +1,283 @@
+#pragma once
+
+#include "audio/decoder.hpp"
+#include "autodj/autodj_types.h"
+#include "dsp/dsp_primitives.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace RubberBand {
+class RubberBandStretcher;
+}
+
+namespace xcm {
+
+/**
+ * Snapshot of live Dual-Deck AutoDJ telemetry for the UI thread and verification tests.
+ */
+struct AutoDjTelemetry {
+    bool                 autodj_enabled        = false;
+    bool                 transition_scheduled  = false;
+    bool                 transition_active     = false;
+    bool                 post_glide_active     = false;
+    TransitionTemplateId active_template       = TRANS_T1_PHRASE_BLEND_BASS_SWAP;
+    float                transition_progress   = 0.0f;  // p in [0.0, 1.0]
+    float                post_glide_progress   = 0.0f;  // [0.0, 1.0] over 4 bars after T3/stretch
+
+    // Master Fractional Beat Clock telemetry
+    double               deck_a_pos_sec        = 0.0;
+    double               deck_b_pos_sec        = 0.0;
+    double               fractional_beat       = 0.0;   // Master beat phase Phi(t)
+    uint32_t             current_beat_index    = 0;
+    uint32_t             current_bar_index     = 0;
+    uint8_t              beat_in_bar           = 0;     // 0..3 (0 = downbeat)
+    float                master_bpm            = 124.0f;
+    float                deck_a_bpm            = 124.0f;
+    float                deck_b_bpm            = 124.0f;
+
+    // Phase-Vocoder (RubberBand), Pitch Bridge, Looper & Dub Echo telemetry
+    float                time_stretch_ratio    = 1.0f;  // R_time(k) = dt_B(k) / dt_A(k)
+    float                pitch_shift_cents     = 0.0f;  // +/- 100 cents during T3
+    float                active_hpf_cutoff_hz  = 20.0f; // T2 (800->20Hz) or T4 (60->1500Hz)
+    float                dub_echo_feedback     = 0.0f;  // 0.0 .. 0.68 during T4
+    bool                 looper_engaged        = false;
+    uint32_t             loop_iteration        = 0;
+    double               loop_start_sec        = 0.0;
+    double               loop_end_sec          = 0.0;
+
+    // Per-Deck 3-Band Linkwitz-Riley (LR4) Crossover Envelope Gains
+    float                gain_a_low            = 1.0f;
+    float                gain_a_mid            = 1.0f;
+    float                gain_a_high           = 1.0f;
+    float                gain_b_low            = 0.0f;
+    float                gain_b_mid            = 0.0f;
+    float                gain_b_high           = 0.0f;
+
+    uint64_t             outgoing_track_id     = 0;
+    uint64_t             incoming_track_id     = 0;
+    double               out_cue_sec           = 0.0;
+    double               in_cue_sec            = 0.0;
+    uint8_t              overlap_bars          = 8;
+};
+
+/**
+ * Sample-accurate Fractional Beat Clock backed by a track's MIR beat grid.
+ */
+struct BeatGridClock {
+    float                nominal_bpm = 124.0f;
+    std::vector<double>  beat_timestamps;
+    std::vector<uint8_t> is_downbeat;
+
+    void configure(float bpm,
+                   const std::vector<double>& beats,
+                   const std::vector<uint8_t>& downbeats);
+
+    /**
+     * Evaluates fractional beat Phi(t), instantaneous beat duration dt(k),
+     * beat index k, and bar phase (0..3) at playback timestamp t_sec.
+     */
+    void evaluate(double t_sec,
+                  double& out_fractional_beat,
+                  double& out_beat_period_sec,
+                  uint32_t& out_beat_idx,
+                  uint8_t& out_beat_in_bar) const;
+};
+
+/**
+ * Click-Free 2/4-Bar Beat-Looper with 5 ms (220-sample @ 44.1 kHz) raised-cosine splice
+ * and zero-crossing boundary snapping (per _temp/AutoDJ_Spec.md Section 6.1 T2 & 6.2).
+ */
+class BeatLooper {
+public:
+    BeatLooper() = default;
+
+    /**
+     * Captures a loop region [start_sec, end_sec] from an open TrackDecoder,
+     * snapping start/end to stereo zero-crossings and baking a 5 ms raised-cosine
+     * micro-crossfade splice between the tail following end_sec and pre-roll before start_sec.
+     */
+    bool capture_from_decoder(TrackDecoder& decoder,
+                              float sample_rate,
+                              double start_sec,
+                              double end_sec);
+
+    /**
+     * Captures a loop region directly from an in-memory stereo float buffer (used for
+     * unit/continuity verification and pre-decoded buffers).
+     */
+    bool capture_from_stereo_buffer(const float* stereo_pcm,
+                                    size_t total_frames,
+                                    float sample_rate,
+                                    size_t start_frame,
+                                    size_t loop_frames);
+
+    void reset() noexcept;
+
+    /**
+     * Reads `frames` stereo samples from the active loop, wrapping click-free across
+     * the baked 5 ms raised-cosine splice boundary and incrementing `iteration_count()`.
+     */
+    void read_loop_frames(float* out_stereo, size_t frames) noexcept;
+
+    bool     is_captured() const noexcept { return !loop_pcm_.empty() && loop_frames_ > 0; }
+    size_t   loop_frames() const noexcept { return loop_frames_; }
+    size_t   splice_frames() const noexcept { return splice_frames_; }
+    uint32_t iteration_count() const noexcept { return iteration_count_; }
+    double   start_sec() const noexcept { return start_sec_; }
+    double   end_sec() const noexcept { return end_sec_; }
+
+private:
+    std::vector<float> loop_pcm_; // Baked click-free loop buffer of length loop_frames_ * 2
+    size_t             loop_frames_     = 0;
+    size_t             splice_frames_   = 220;
+    size_t             read_cursor_     = 0;
+    uint32_t           iteration_count_ = 0;
+    double             start_sec_       = 0.0;
+    double             end_sec_         = 0.0;
+};
+
+/**
+ * Phase 6 Real-Time Dual-Deck Mixing Engine (`src/autodj/mixer`).
+ * Coordinates:
+ *  - Per-deck 3-Band Linkwitz-Riley (LR4, 24 dB/oct at 200 Hz and 3500 Hz) crossovers
+ *  - librubberband real-time time-stretcher & pitch-shifter synced to Master Beat Clock
+ *  - Click-free Beat-Looper (5 ms raised-cosine splice) + sweeping Butterworth HPF
+ *  - Beat-synced Dub Echo Freeze-Out (3/4 beat delay + sweeping resonant HPF)
+ *  - Automated execution of Transition Templates T1, T2, T3, and T4
+ */
+class AutoDjMixer {
+public:
+    AutoDjMixer();
+    ~AutoDjMixer();
+
+    AutoDjMixer(const AutoDjMixer&) = delete;
+    AutoDjMixer& operator=(const AutoDjMixer&) = delete;
+
+    bool init(float sample_rate = 44100.0f);
+    void shutdown();
+    void reset();
+
+    void set_deck_a_grid(float nominal_bpm,
+                         const std::vector<double>& beats,
+                         const std::vector<uint8_t>& downbeats);
+
+    void set_deck_b_grid(float nominal_bpm,
+                         const std::vector<double>& beats,
+                         const std::vector<uint8_t>& downbeats);
+
+    /**
+     * Schedules a TransitionCommand from the Graph Pathfinder (AutoDjPlanner).
+     * When Deck A reaches `cmd.out_cue.timestamp_sec` (or `trigger_now()` is called),
+     * the transition engages automatically.
+     */
+    void schedule_transition(const TransitionCommand& cmd,
+                             TrackDecoder& deck_b_decoder,
+                             bool engage_immediately = false);
+
+    /**
+     * Immediately engages the scheduled (or manual fallback) transition at Deck A's
+     * current playback position.
+     */
+    void trigger_transition_now(TrackDecoder& deck_a_decoder,
+                                TrackDecoder& deck_b_decoder,
+                                TransitionTemplateId fallback_template = TRANS_T1_PHRASE_BLEND_BASS_SWAP);
+
+    /**
+     * Allows manual override of the transition template and progress slider from UI.
+     */
+    void set_manual_override(TransitionTemplateId tpl, float progress_0_to_1, bool active);
+
+    /**
+     * Evaluates deterministic LR4 crossover gains, HPF cutoff, and Dub Echo parameters
+     * for a given template `tpl`, normalized progress `p` in [0, 1], and overlap beats.
+     */
+    static void compute_template_envelope(TransitionTemplateId tpl,
+                                          float p,
+                                          uint32_t overlap_beats,
+                                          float& out_gain_a_low,
+                                          float& out_gain_a_mid,
+                                          float& out_gain_a_high,
+                                          float& out_gain_b_low,
+                                          float& out_gain_b_mid,
+                                          float& out_gain_b_high,
+                                          float& out_hpf_cutoff_hz,
+                                          float& out_echo_dry_gain,
+                                          float& out_echo_wet_gain,
+                                          float& out_echo_feedback);
+
+    /**
+     * Renders `frames` stereo samples of Dual-Deck audio.
+     * Sets `out_promote_deck_b = true` when an automated transition reaches p >= 1.0
+     * so `AudioEngine` can promote Deck B to Deck A seamlessly without re-seeking.
+     */
+    size_t process_block(TrackDecoder& deck_a,
+                         TrackDecoder& deck_b,
+                         float* out_stereo,
+                         size_t frames,
+                         bool autodj_enabled,
+                         bool& out_promote_deck_b);
+
+    /**
+     * Called by AudioEngine immediately after swapping `deck_b_` into `deck_a_` at the
+     * end of a transition. Transfers Deck B's beat grid and engages the 4-bar post-transition
+     * pitch/tempo glide back to natural 1.0x / 0 cents if needed.
+     */
+    void on_deck_b_promoted_to_a();
+
+    const AutoDjTelemetry& telemetry() const noexcept { return telemetry_; }
+    const BeatLooper&      looper() const noexcept { return looper_; }
+
+private:
+    size_t read_stretched_frames(RubberBand::RubberBandStretcher* stretcher,
+                                 TrackDecoder& decoder,
+                                  BeatLooper* active_looper,
+                                 double time_ratio,
+                                 double pitch_scale,
+                                 float* out_stereo,
+                                 size_t desired_frames);
+
+    bool                                                 initialized_          = false;
+    float                                                sample_rate_          = 44100.0f;
+
+    xcm_lr4_crossover_t                                  deck_a_xo_{};
+    xcm_lr4_crossover_t                                  deck_b_xo_{};
+    xcm_biquad_t                                         deck_b_roll_hpf_{};
+    xcm_dub_echo_t                                       deck_a_dub_echo_{};
+
+    std::unique_ptr<RubberBand::RubberBandStretcher>     stretcher_b_;
+    std::unique_ptr<RubberBand::RubberBandStretcher>     stretcher_a_glide_;
+
+    BeatGridClock                                        clock_a_{};
+    BeatGridClock                                        clock_b_{};
+    BeatLooper                                           looper_{};
+
+    TransitionCommand                                    scheduled_cmd_{};
+    bool                                                 has_scheduled_cmd_    = false;
+    bool                                                 transition_active_    = false;
+    bool                                                 manual_override_      = false;
+    bool                                                 loop_released_        = false;
+    double                                               transition_start_sec_ = 0.0;
+    double                                               transition_dur_sec_   = 15.0;
+    uint32_t                                             overlap_beats_        = 32;
+
+    // Post-transition 4-bar (16-beat) recovery glide on Deck A after promotion
+    bool                                                 post_glide_active_    = false;
+    double                                               post_glide_elapsed_   = 0.0;
+    double                                               post_glide_dur_sec_   = 8.0;
+    float                                                post_glide_init_cents_ = 0.0f;
+    float                                                post_glide_init_ratio_ = 1.0f;
+
+    // Pre-allocated scratch buffers for RubberBand de-interleaving
+    std::vector<float>                                   rb_in_interleaved_;
+    std::vector<float>                                   rb_in_l_;
+    std::vector<float>                                   rb_in_r_;
+    std::vector<float>                                   rb_out_l_;
+    std::vector<float>                                   rb_out_r_;
+
+    AutoDjTelemetry                                      telemetry_{};
+};
+
+} // namespace xcm

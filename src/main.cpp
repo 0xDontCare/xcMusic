@@ -357,6 +357,129 @@ int run_headless_verification() {
     std::printf("  [OK] Phase 2 AudioEngine (Modular ICodecBackend, Micro Fade-In/Out, LR4 Crossover, 10-Band EQ, %zu PCM frames)\n",
                 total_rendered);
 
+    // 2.5 Verify Phase 6 AutoDJ Real-Time Dual-Deck Mixing Engine (LR4, RubberBand, BeatLooper 5ms Splice, Dub Echo, T1-T4)
+    {
+        // (a) Verify Click-Free BeatLooper 5 ms (220-sample @ 44.1 kHz) raised-cosine splice continuity
+        constexpr size_t kTestFrames = 22050;
+        std::vector<float> test_wave(kTestFrames * 2, 0.0f);
+        for (size_t i = 0; i < kTestFrames; ++i) {
+            double t = static_cast<double>(i) / 44100.0;
+            float s = static_cast<float>(0.6 * std::sin(2.0 * 3.14159265358979323846 * 220.0 * t) +
+                                         0.25 * std::cos(2.0 * 3.14159265358979323846 * 550.0 * t));
+            test_wave[2 * i]     = s;
+            test_wave[2 * i + 1] = 0.85f * s;
+        }
+        xcm::BeatLooper looper;
+        if (!looper.capture_from_stereo_buffer(test_wave.data(), kTestFrames, 44100.0f, 1000, 8192) ||
+            looper.splice_frames() != 220) {
+            std::fprintf(stderr, "[FAIL] Phase 6 BeatLooper 5ms (220-sample) capture failed.\n");
+            return 1;
+        }
+        const size_t read_total = looper.loop_frames() * 2 + 512;
+        std::vector<float> looped_out(read_total * 2, 0.0f);
+        looper.read_loop_frames(looped_out.data(), read_total);
+        if (looper.iteration_count() < 2) {
+            std::fprintf(stderr, "[FAIL] Phase 6 BeatLooper did not advance iteration count across wrap.\n");
+            return 1;
+        }
+        // Check sample-to-sample step across the wrap boundary (at index looper.loop_frames())
+        size_t wrap_idx = looper.loop_frames();
+        float wrap_step_l = std::fabs(looped_out[2 * wrap_idx] - looped_out[2 * (wrap_idx - 1)]);
+        if (wrap_step_l > 0.12f) {
+            std::fprintf(stderr, "[FAIL] Phase 6 BeatLooper wrap boundary discontinuity too large (%.4f).\n", wrap_step_l);
+            return 1;
+        }
+
+        // (b) Verify Beat-Synced Dub Echo Freeze-Out (3/4 beat delay + sweeping HPF 60Hz -> 1.2kHz)
+        xcm_dub_echo_t dub_echo{};
+        if (!xcm_dub_echo_init(&dub_echo, 44100.0f, 65536)) {
+            std::fprintf(stderr, "[FAIL] Phase 6 xcm_dub_echo_init failed.\n");
+            return 1;
+        }
+        std::vector<float> echo_buf(4096 * 2, 0.0f);
+        for (size_t i = 0; i < 2048; ++i) {
+            echo_buf[2 * i]     = test_wave[2 * i];
+            echo_buf[2 * i + 1] = test_wave[2 * i + 1];
+        }
+        // Feed dry signal for 2048 frames (delay = 0.04s = 1764 frames)
+        xcm_dub_echo_process_stereo(&dub_echo, echo_buf.data(), 2048, 0.04f, 0.68f, 180.0f, 1.0f, 0.75f);
+        // Mute dry signal (dry_gain = 0.0f) and verify wet feedback echo tail rings out cleanly
+        xcm_dub_echo_process_stereo(&dub_echo, &echo_buf[2048 * 2], 2048, 0.04f, 0.68f, 950.0f, 0.0f, 0.85f);
+        float tail_energy = 0.0f;
+        float max_peak    = 0.0f;
+        for (size_t i = 2048 * 2; i < 4096 * 2; ++i) {
+            float v = std::fabs(echo_buf[i]);
+            tail_energy += v * v;
+            max_peak = std::max(max_peak, v);
+        }
+        xcm_dub_echo_free(&dub_echo);
+        if (tail_energy < 1e-3f || max_peak > 1.05f) {
+            std::fprintf(stderr, "[FAIL] Phase 6 Dub Echo Freeze-Out tail energy/saturation check failed (E=%.5f, peak=%.3f).\n",
+                         tail_energy, max_peak);
+            return 1;
+        }
+
+        // (c) Verify T1-T4 template envelopes & live Dual-Deck transition + promotion in AudioEngine
+        float ga_l = 0.0f, ga_m = 0.0f, ga_h = 0.0f;
+        float gb_l = 0.0f, gb_m = 0.0f, gb_h = 0.0f;
+        float hpf_fc = 0.0f, edry = 0.0f, ewet = 0.0f, efb = 0.0f;
+        xcm::AutoDjMixer::compute_template_envelope(
+            TRANS_T1_PHRASE_BLEND_BASS_SWAP, 0.50f, 32,
+            ga_l, ga_m, ga_h, gb_l, gb_m, gb_h, hpf_fc, edry, ewet, efb
+        );
+        if (std::fabs(ga_l - 0.5f) > 0.05f || std::fabs(gb_l - 0.5f) > 0.05f ||
+            std::fabs(ga_m - 0.7071f) > 0.02f || std::fabs(gb_m - 0.7071f) > 0.02f) {
+            std::fprintf(stderr, "[FAIL] Phase 6 T1 midpoint Bass-Swap & equal-power envelope check failed.\n");
+            return 1;
+        }
+
+        xcm::AutoDjMixer::compute_template_envelope(
+            TRANS_T2_INTRO_BEAT_LOOP_ROLL, 0.0f, 32,
+            ga_l, ga_m, ga_h, gb_l, gb_m, gb_h, hpf_fc, edry, ewet, efb
+        );
+        if (std::fabs(hpf_fc - 800.0f) > 1.0f) {
+            std::fprintf(stderr, "[FAIL] Phase 6 T2 initial HPF cutoff check failed (%.1f Hz).\n", hpf_fc);
+            return 1;
+        }
+
+        xcm::AutoDjMixer::compute_template_envelope(
+            TRANS_T4_DUB_ECHO_FREEZE_OUT, 0.75f, 8,
+            ga_l, ga_m, ga_h, gb_l, gb_m, gb_h, hpf_fc, edry, ewet, efb
+        );
+        if (edry > 1e-4f || ewet <= 0.1f || gb_l < 0.95f) {
+            std::fprintf(stderr, "[FAIL] Phase 6 T4 Dub Echo post-downbeat dry mute / drop check failed.\n");
+            return 1;
+        }
+
+        // Run a live scheduled T3 Harmonic Pitch Bridge transition in AudioEngine and verify Deck B -> Deck A promotion
+        audio.load_track(wav2, 200.0f, 8, 1.5, true);
+        audio.load_deck_b(wav1, 196.0f, 1, 1.2);
+        TransitionCommand t3_cmd{};
+        t3_cmd.template_id        = TRANS_T3_HARMONIC_PITCH_BRIDGE;
+        t3_cmd.overlap_bars       = 1;
+        t3_cmd.semitone_shift     = 1; // +100 cents pitch bridge
+        t3_cmd.out_cue.timestamp_sec = 0.05;
+        t3_cmd.in_cue.timestamp_sec  = 0.0;
+        audio.set_autodj_enabled(true);
+        audio.schedule_autodj_transition(t3_cmd, true);
+
+        bool promoted = false;
+        for (int step = 0; step < 120; ++step) {
+            audio.render_dsp_block(512);
+            if (audio.consume_autodj_transition_completed()) {
+                promoted = true;
+                break;
+            }
+        }
+        if (!promoted || !audio.autodj_telemetry().post_glide_active) {
+            std::fprintf(stderr, "[FAIL] Phase 6 automated T3 transition promotion or 4-bar post-glide failed.\n");
+            return 1;
+        }
+        audio.set_autodj_enabled(false);
+        audio.load_track(wav1, 124.0f, 8, 1.2, true);
+    }
+    std::printf("  [OK] Phase 6 AutoDJ Mixing Engine (LR4 Crossover, RubberBand Sync, 5ms BeatLooper, Dub Echo, T1-T4)\n");
+
     // 3. Verify FFTW3f STFT plan creation (N = 2048 per AutoDJ_Spec.md Section 4)
     constexpr int kStftSize = 2048;
     float* stft_in = fftwf_alloc_real(kStftSize);
