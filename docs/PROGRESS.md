@@ -5,13 +5,42 @@
 ---
 
 ## Current Project State
-- **Current Phase**: Phase 4 Completed (`v0.2.0` on `main` & `develop`) $\rightarrow$ Ready for **Phase 5 (AutoDJ Offline MIR Indexer & Graph Pathfinder)**.
-- **Active Branch**: `develop` (synced with `main` at `v0.2.0`).
-- **Build Status**: Compiles cleanly via `./scripts/build.sh` (CMake + Ninja); `dbus-run-session -- ./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, `.m3u8` import/export, multi-select filter panes, session persistence, MPRIS2 D-Bus + StatusNotifierItem/DBusMenu system tray loopback, Close-to-Tray minimization, Dual-Deck DSP, FFTW3f visualizer, and Dear ImGui layout checks.
+- **Current Phase**: Phase 4.5 Completed (`v0.2.1` — Player Refinements & Polish from `_temp/notes.txt`).
+- **Active Branch**: `develop` (`v0.2.1`).
+- **Build Status**: Compiles cleanly in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, magic-byte signature validation & unplayable file rejection, cumulative multi-level track sorting, shuffle history navigation, micro fade-in/out DSP, MPRIS2 `mpris:artUrl` + System Tray loopback, UI scaling, and Dear ImGui layout checks.
 
 ---
 
 ## Session Log
+
+### Session 6 — 2026-11-15: Phase 4.5 (Patch `v0.2.1`) — Player Refinements & Polish (`_temp/notes.txt`)
+- **Completed**:
+  1. **Media Library Track Table & Cumulative Multi-Level Sorting (`src/db/database.*`, `src/db/library_scanner.*`, `src/ui/ui_state.*`, `src/ui/app_window.cpp`)**:
+     - Added `disc_num` to `tracks` table in `xcmusic.db` (with automatic `ALTER TABLE` migration) and extracted `DISCNUMBER`/`DISC`/`TPOS` tags in `LibraryScanner::scan_single_file`.
+     - Added `[Columns]` visibility popup and `table_column_mask` (persisted in `player_session`) allowing dynamic toggling of 12 data columns (`Track #`, `Disc #`, `Title`, `Artist`, `Album`, `Genre`, `Year`, `Rating`, `BPM / Key`, `Bitrate`, `Play Count`, `Length`).
+     - Implemented cumulative `std::stable_sort` (`UiState::apply_column_sort` & `sort_history`) so clicking `Track #` followed by `Disc #` preserves the previous sorted order within each disc, plus a `[Reset Sort]` button.
+  2. **Version Header, GNU AGPLv3+ License & "About xcMusic" Modal (`src/core/version.hpp`, `LICENSE.md`, `src/ui/app_window.cpp`)**:
+     - Created `src/core/version.hpp` (`XCMUSIC_VERSION_STRING = "v0.2.1"`, `XCMUSIC_LICENSE_SPDX = "AGPL-3.0-or-later"`) and `LICENSE.md` in project root containing the full **GNU Affero General Public License v3.0 or later** and third-party compatibility table.
+     - Updated `"About xcMusic"` modal to display `v0.2.1`, clickable `[View GNU AGPLv3 License Online]` / `[Open Local LICENSE.md]` buttons, and a 14-row external library acknowledgements table with clickable `[Open Repo]` links (`SDL_OpenURL`).
+  3. **Help Dropdown — Keyboard Shortcuts Window (`src/ui/app_window.cpp`)**:
+     - Added `"Keyboard Shortcuts..."` (`?`) to `Menu_Help` opening a dedicated reference modal listing all keyboard and mouse shortcuts.
+  4. **Modular TrackDecoder & Magic-Byte Format Probing (`src/audio/decoder.hpp`, `src/audio/decoder.cpp`, `src/db/library_scanner.cpp`)**:
+     - Removed the procedural `SynthDemo` fallback completely; opening an incompatible or corrupted file now fails cleanly, increments `scanner.files_rejected()` during library scans (preventing unplayable files from entering `xcmusic.db`), and opens an `"Unplayable Audio File"` error modal when triggered interactively.
+     - Implemented `TrackDecoder::probe_magic_signature` inspecting actual file magic bytes (`ID3v2` + two-frame MPEG sync validation, `fLaC`, `RIFF/RF64....WAVE`, `FORM....AIFF/AIFC`, `OggS` + `\x01vorbis` / `OpusHead` / `\x7FFLAC`) instead of relying on file extension.
+     - Refactored `TrackDecoder` around a modular `ICodecBackend` interface (`OpusCodecBackend`, `VorbisCodecBackend`, `MiniaudioCodecBackend`).
+  5. **MPRIS2 Album Cover (`mpris:artUrl`) (`src/db/library_scanner.cpp`, `src/mpris/mpris_service.*`, `src/ui/app_window.cpp`)**:
+     - Cached embedded album art to `$XDG_RUNTIME_DIR/xcmusic_cover_<uid>.jpg/.png` (or resolved folder cover art) as a `file://` URI and exported `mpris:artUrl` and `xesam:discNumber` in the MPRIS2 `Metadata` dictionary.
+  6. **Playback Refinements — Micro Fades, Shuffle History & Deferred Seek (`src/audio/audio_engine.*`, `src/ui/ui_state.*`, `src/ui/app_window.cpp`)**:
+     - Added $\approx 22\text{ ms}$ S-curve fade-in / fade-out envelope (`fade_gain_`, `target_playing_`, `pending_stop_reset_`) on `Play`, `Pause`, and `Stop` in `AudioEngine::render_dsp_block`.
+     - Added `shuffle_history` and `shuffle_history_cursor` in `UiState` so `Prev` steps backward through previously played shuffled tracks and `Next` steps forward before drawing a new random track.
+     - Updated `##SeekBar` so dragging previews the target timestamp on the Digital Clock (`[SEEKING]`) while audio continues playing normally, committing `transport_seek` only on mouse release.
+  7. **DPI / Resolution UI Scaling & Wider Top Deck "Now Playing" (`src/ui/theme.*`, `src/ui/app_window.*`)**:
+     - Added automatic DPI/resolution scaling (`compute_effective_ui_scale` using `SDL_GetWindowDisplayScale` and viewport dimensions) plus manual override (`Auto`, `100%`, `125%`, `150%`, `175%`, `200%` in `Menu_View -> UI Scale` and `[Options]`), scaling `ImGuiStyle::FontScaleMain` and panel geometry proportionally.
+     - Widened Top Deck Column 2D (`Album Art & Now Playing Info`) by `+100px` leftward (`300px` $\rightarrow$ `400px` base width), shrinking Column 2B (`Spectrum Analyzer & Track Marquee`).
+
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 5 (AutoDJ Offline MIR Indexer & Graph Pathfinder)**:
+     - Implement Milestone 5.1 (`src/autodj/indexer`) and Milestone 5.2 (`src/autodj/planner`).
 
 ### Session 5 — 2026-11-10: Phase 4 — MPRIS2 D-Bus (`sd-bus`), StatusNotifierItem System Tray & Close-to-Tray
 - **Completed**:
@@ -25,11 +54,20 @@
   3. **Toggleable "Close to Tray" Minimization Logic (`src/db/database.cpp`, `src/ui/ui_state.cpp`, `src/ui/app_window.cpp`)**:
      - Added `close_to_tray` to `UiState` and persisted it in `player_session` inside `xcmusic.db` (with automatic schema migration for existing DBs), exposed via the `[Options]` panel (`Close [X] to System Tray`) and the top `Options` menu.
      - Updated `[X]` and `SDL_EVENT_WINDOW_CLOSE_REQUESTED` handling (`AppWindow::request_window_close_or_tray`) to hide the `SDL_Window` (`SDL_HideWindow`) and suspend OpenGL/ImGui rendering while keeping the main loop, `AudioEngine`, AutoDJ engine, and `MPRIS2`/Tray D-Bus services running until restored or quit (`Ctrl+Q` / Tray `Quit`).
+  4. **Roadmap Update for Patch `v0.2.1` (`_temp/notes.txt`)**:
+     - Added **Phase 4.5 (`v0.2.1` — Player Refinements & Polish)** to `docs/ROADMAP.md` and `docs/ARCHITECTURE.md` covering all 7 categories from `_temp/notes.txt`.
 
 - **Immediate Next Steps for Next Session**:
-  1. **Phase 5 (AutoDJ Offline MIR Indexer & Graph Pathfinder)**:
-     - Implement Milestone 5.1 (`src/autodj/indexer`): $44.1\text{ kHz}$ STFT ($N=2048, H=512$), sub-band log-spectral flux ODF, autocorrelation tempo & Ellis DP beat tracker, Foote's $64\times 64$ checkerboard novelty cues, Mid/Side vocal activity detector, and Krumhansl-Kessler 24-key Camelot profiler persisted to `autodj_analysis` and `autodj_cues`.
-     - Implement Milestone 5.2 (`src/autodj/planner`): Pairwise cue transition cost function, Tabu set, Artist/Album cooldown buffers, and Depth-3 Width-8 Beam Search with Boltzmann soft-min selection.
+  1. **Phase 4.5 (Patch `v0.2.1` — Player Refinements & Polish from `_temp/notes.txt`)**:
+     - Implement toggleable columns, `disc_num` metadata, additional sortable columns, and cumulative `std::stable_sort` + `[Reset Sort]` in the Media Library Track Table.
+     - Update `About xcMusic` with live version string (`v0.2.1`), clickable third-party library acknowledgements, and `LICENSE.md` (`AGPL-3.0-or-later`).
+     - Add `Keyboard Shortcuts...` modal window to the `Help` dropdown menu.
+     - Refactor `TrackDecoder` to remove the synthesized fallback, validate audio formats by magic bytes/signatures, and use a modular codec-probing backend interface.
+     - Add `mpris:artUrl` album cover export to the MPRIS2 `Metadata` dictionary.
+     - Add smooth Play/Pause/Stop micro-fades ($\approx 20\text{ ms}$), Shuffle history stack for `Prev`/`Next`, and deferred Seek Bar scrubbing (commit seek on mouse release, preview on Digital Clock).
+     - Add DPI / resolution UI scaling and widen Top Deck Column 2D (`Now Playing & Album Art`) leftward (shrinking Column 2B `Spectrum Analyzer & Marquee`).
+  2. **Phase 5 (AutoDJ Offline MIR Indexer & Graph Pathfinder)**:
+     - Implement Milestone 5.1 (`src/autodj/indexer`) and Milestone 5.2 (`src/autodj/planner`).
 
 ### Session 4 — 2026-11-09: Phase 3 — Unified SQLite3 WAL Database, Multi-Threaded TagLib Scanner & Playlists
 - **Completed**:

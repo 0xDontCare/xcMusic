@@ -58,6 +58,34 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 
 ---
 
+## Phase 4.5: Patch `v0.2.1` — Player Refinements & Polish (`_temp/notes.txt`)
+- [x] **1. Media Library Track Table & Multi-Level Sorting**:
+  - [x] Enable toggleable columns (`[Columns]` popup + column visibility bitmask persisted in `player_session`).
+  - [x] Add `disc_num` column to `tracks` table in `xcmusic.db` (with automatic schema migration) and extract `DISCNUMBER` via `TagLib` in `LibraryScanner`.
+  - [x] Expose additional sortable columns (`Track #`, `Disc #`, `Title`, `Artist`, `Album`, `Genre`, `Year`, `Rating`, `BPM / Key`, `Bitrate`, `Play Count`, `Length`).
+  - [x] Preserve previous sorted order when clicking the next sorting column (`std::stable_sort` / cumulative sort history so sorting by `Track #` then `Disc #` yields tracks ordered by `Track #` within each `Disc #`) + add a `[Reset Sort]` option.
+- [x] **2. "About xcMusic" Window & Project Licensing**:
+  - [x] Centralize version constant (`XCMUSIC_VERSION_STRING = "v0.2.1"`) and display it in the `About xcMusic` window and title/MPRIS metadata.
+  - [x] Add an acknowledgements list for external libraries (`SDL3`, `Dear ImGui`, `miniaudio`, `SQLite3`, `TagLib`, `libvorbis`/`libogg`, `opusfile`, `libFLAC`, `FreeType2`, `RubberBand`, `FFTW3`, `xxHash`, `systemd sd-bus`, `stb_image`) with clickable links (`SDL_OpenURL`) to their repositories.
+  - [x] Add `LICENSE.md` (**GNU AGPLv3**, `AGPL-3.0-or-later`) in the project root and include license details in the `About xcMusic` modal.
+- [x] **3. Help Dropdown — Keyboard Shortcuts Window**:
+  - [x] Add `"Keyboard Shortcuts..."` to the `Help` top-bar dropdown menu opening a dedicated window listing all keyboard and mouse shortcuts.
+- [x] **4. Track Decoder & Format Probing**:
+  - [x] Remove the procedural synthesized audio fallback (`SynthDemo`) when an incompatible or unreadable file is passed; reject unplayable files during library scanning and show a clear user notification/status message when playback fails.
+  - [x] Validate audio files by magic signature / header bytes (`ID3` / MPEG sync, `fLaC`, `RIFF....WAVE`, `OggS` + `vorbis` vs `OpusHead`, `FORM....AIFF`) rather than relying solely on file extension.
+  - [x] Refactor `TrackDecoder` into a modular codec-probing backend architecture (`ICodecBackend`) for easy addition of future codecs.
+- [x] **5. MPRIS2 D-Bus Album Cover**:
+  - [x] Export/cache current track's album cover (`file://...`) and include `mpris:artUrl` in the `org.mpris.MediaPlayer2.Player` `Metadata` dictionary.
+- [x] **6. Playback Engine Refinements**:
+  - [x] Add smooth micro fade-in / fade-out ($\approx 22\text{ ms}$ S-curve gain ramp) on `Play`, `Pause`, and `Stop` transitions in `AudioEngine`.
+  - [x] Implement Shuffle playback history so `Prev` replays previously visited shuffled tracks in exact reverse order and `Next` advances cleanly.
+  - [x] Implement deferred seeking on the Seek Bar (`##SeekBar`): continue normal audio playback while dragging the slider (updating only the Digital Clock preview position) and commit the seek only on mouse release (`ImGui::IsItemDeactivatedAfterEdit()`).
+- [x] **7. UI Scaling & Top Deck Proportions**:
+  - [x] Implement proper DPI / resolution scaling (`SDL_GetWindowDisplayScale` / resolution-aware UI scale factor persisted in `player_session`) so fonts and panel dimensions scale cleanly beyond `1080p` (`1440p`, `4K`, HiDPI Wayland fractional scale).
+  - [x] Widen Top Deck Column 2D (`Album Art & Now Playing Info`) leftward (`+100px` base width, `300px` $\rightarrow$ `400px`), shrinking Column 2B (`Spectrum Analyzer & Track Marquee`) to give Now Playing metadata more breathing room.
+
+---
+
 ## Phase 5: AutoDJ Offline MIR Indexer & Graph Pathfinder
 - [ ] **Milestone 5.1 — Offline MIR Indexer (`src/autodj/indexer`)**:
   - [ ] $44.1\text{ kHz}$ float PCM resampler + Hann-windowed STFT ($N=2048, H=512$) via `fftw3f`.

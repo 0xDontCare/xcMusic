@@ -101,6 +101,7 @@ bool DatabaseManager::initialize_schema() {
             genre           TEXT NOT NULL DEFAULT '',
             year            INTEGER NOT NULL DEFAULT 0,
             track_num       INTEGER NOT NULL DEFAULT 0,
+            disc_num        INTEGER NOT NULL DEFAULT 1,
             duration_sec    REAL NOT NULL DEFAULT 0.0,
             bitrate_kbps    INTEGER NOT NULL DEFAULT 0,
             sample_rate     INTEGER NOT NULL DEFAULT 0,
@@ -195,7 +196,9 @@ bool DatabaseManager::initialize_schema() {
             buffer_latency_ms    INTEGER NOT NULL DEFAULT 12,
             gapless_playback     INTEGER NOT NULL DEFAULT 1,
             replaygain_enabled   INTEGER NOT NULL DEFAULT 1,
-            close_to_tray        INTEGER NOT NULL DEFAULT 0
+            close_to_tray        INTEGER NOT NULL DEFAULT 0,
+            ui_scale_mode        INTEGER NOT NULL DEFAULT 0,
+            table_column_mask    INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS session_queue (
@@ -208,8 +211,14 @@ bool DatabaseManager::initialize_schema() {
         return false;
     }
 
-    // Migrate existing pre-Phase-4 databases that do not yet have close_to_tray column
+    // Migrate existing databases to add newer columns seamlessly
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN disc_num INTEGER NOT NULL DEFAULT 1;",
+                 nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN close_to_tray INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN ui_scale_mode INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN table_column_mask INTEGER NOT NULL DEFAULT 0;",
                  nullptr, nullptr, nullptr);
     return true;
 }
@@ -306,11 +315,12 @@ bool DatabaseManager::upsert_track_unlocked(const DbTrackRecord& rec,
     sqlite3_bind_text(stmt_track,  10, rec.genre.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt_track,   11, rec.year);
     sqlite3_bind_int(stmt_track,   12, rec.track_num);
-    sqlite3_bind_double(stmt_track,13, rec.duration_sec);
-    sqlite3_bind_int(stmt_track,   14, rec.bitrate_kbps);
-    sqlite3_bind_int(stmt_track,   15, rec.sample_rate);
-    sqlite3_bind_int(stmt_track,   16, rec.channels);
-    sqlite3_bind_int(stmt_track,   17, rec.rating);
+    sqlite3_bind_int(stmt_track,   13, std::max(1, rec.disc_num));
+    sqlite3_bind_double(stmt_track,14, rec.duration_sec);
+    sqlite3_bind_int(stmt_track,   15, rec.bitrate_kbps);
+    sqlite3_bind_int(stmt_track,   16, rec.sample_rate);
+    sqlite3_bind_int(stmt_track,   17, rec.channels);
+    sqlite3_bind_int(stmt_track,   18, rec.rating);
 
     if (sqlite3_step(stmt_track) != SQLITE_DONE) {
         return false;
@@ -344,11 +354,11 @@ bool DatabaseManager::upsert_tracks_batch(const std::vector<DbTrackRecord>& reco
         INSERT INTO tracks (
             track_id, filepath, mtime, file_size,
             title, artist, artist_hash, album, album_hash, genre,
-            year, track_num, duration_sec, bitrate_kbps, sample_rate, channels, rating
+            year, track_num, disc_num, duration_sec, bitrate_kbps, sample_rate, channels, rating
         ) VALUES (
             ?1, ?2, ?3, ?4,
             ?5, ?6, ?7, ?8, ?9, ?10,
-            ?11, ?12, ?13, ?14, ?15, ?16, ?17
+            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
         )
         ON CONFLICT(filepath) DO UPDATE SET
             mtime        = excluded.mtime,
@@ -361,6 +371,7 @@ bool DatabaseManager::upsert_tracks_batch(const std::vector<DbTrackRecord>& reco
             genre        = excluded.genre,
             year         = excluded.year,
             track_num    = excluded.track_num,
+            disc_num     = excluded.disc_num,
             duration_sec = excluded.duration_sec,
             bitrate_kbps = excluded.bitrate_kbps,
             sample_rate  = excluded.sample_rate,
@@ -400,7 +411,7 @@ std::vector<DbTrackRecord> DatabaseManager::load_all_tracks() {
         SELECT
             t.track_id, t.filepath, t.mtime, t.file_size,
             t.title, t.artist, t.artist_hash, t.album, t.album_hash, t.genre,
-            t.year, t.track_num, t.duration_sec, t.bitrate_kbps, t.sample_rate, t.channels,
+            t.year, t.track_num, COALESCE(t.disc_num, 1), t.duration_sec, t.bitrate_kbps, t.sample_rate, t.channels,
             t.rating, t.play_count, t.last_played_at,
             COALESCE(a.status, 0),
             COALESCE(a.nominal_bpm, 120.0),
@@ -408,7 +419,7 @@ std::vector<DbTrackRecord> DatabaseManager::load_all_tracks() {
             COALESCE(a.global_energy, 0.72)
         FROM tracks t
         LEFT JOIN autodj_analysis a ON a.track_id = t.track_id
-        ORDER BY LOWER(t.artist) ASC, LOWER(t.album) ASC, t.track_num ASC, LOWER(t.title) ASC;
+        ORDER BY LOWER(t.artist) ASC, LOWER(t.album) ASC, COALESCE(t.disc_num, 1) ASC, t.track_num ASC, LOWER(t.title) ASC;
     )SQL";
 
     sqlite3_stmt* stmt = nullptr;
@@ -430,17 +441,18 @@ std::vector<DbTrackRecord> DatabaseManager::load_all_tracks() {
         r.genre          = safe_column_text(stmt, 9);
         r.year           = sqlite3_column_int(stmt, 10);
         r.track_num      = sqlite3_column_int(stmt, 11);
-        r.duration_sec   = sqlite3_column_double(stmt, 12);
-        r.bitrate_kbps   = sqlite3_column_int(stmt, 13);
-        r.sample_rate    = sqlite3_column_int(stmt, 14);
-        r.channels       = sqlite3_column_int(stmt, 15);
-        r.rating         = sqlite3_column_int(stmt, 16);
-        r.play_count     = sqlite3_column_int(stmt, 17);
-        r.last_played_at = sqlite3_column_int64(stmt, 18);
-        r.mir_status     = sqlite3_column_int(stmt, 19);
-        r.nominal_bpm    = static_cast<float>(sqlite3_column_double(stmt, 20));
-        r.camelot_key    = static_cast<uint8_t>(std::clamp(sqlite3_column_int(stmt, 21), 0, 23));
-        r.global_energy  = static_cast<float>(sqlite3_column_double(stmt, 22));
+        r.disc_num       = std::max(1, sqlite3_column_int(stmt, 12));
+        r.duration_sec   = sqlite3_column_double(stmt, 13);
+        r.bitrate_kbps   = sqlite3_column_int(stmt, 14);
+        r.sample_rate    = sqlite3_column_int(stmt, 15);
+        r.channels       = sqlite3_column_int(stmt, 16);
+        r.rating         = sqlite3_column_int(stmt, 17);
+        r.play_count     = sqlite3_column_int(stmt, 18);
+        r.last_played_at = sqlite3_column_int64(stmt, 19);
+        r.mir_status     = sqlite3_column_int(stmt, 20);
+        r.nominal_bpm    = static_cast<float>(sqlite3_column_double(stmt, 21));
+        r.camelot_key    = static_cast<uint8_t>(std::clamp(sqlite3_column_int(stmt, 22), 0, 23));
+        r.global_energy  = static_cast<float>(sqlite3_column_double(stmt, 23));
         r.vocal_activity = 0.15f + 0.55f * static_cast<float>((r.track_id >> 8) & 0xFF) / 255.0f;
         out.push_back(std::move(r));
     }
@@ -803,7 +815,8 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             theme_id, workspace_tab, top_deck_tab, library_nav, playlist_collapsed,
             eq_enabled, eq_auto, eq_preset_idx, preamp_db, eq_bands_blob,
             sort_column_idx, sort_ascending, browser_current_dir,
-            audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled, close_to_tray
+            audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled,
+            close_to_tray, ui_scale_mode, table_column_mask
         ) VALUES (
             1,
             ?1, ?2, ?3,
@@ -813,7 +826,7 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20,
             ?21, ?22, ?23,
-            ?24, ?25, ?26, ?27, ?28
+            ?24, ?25, ?26, ?27, ?28, ?29, ?30
         );
     )SQL";
 
@@ -852,6 +865,8 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
     sqlite3_bind_int(stmt,    26, state.gapless_playback ? 1 : 0);
     sqlite3_bind_int(stmt,    27, state.replaygain_enabled ? 1 : 0);
     sqlite3_bind_int(stmt,    28, state.close_to_tray ? 1 : 0);
+    sqlite3_bind_int(stmt,    29, state.ui_scale_mode);
+    sqlite3_bind_int64(stmt,  30, static_cast<sqlite3_int64>(state.table_column_mask));
 
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
@@ -888,7 +903,9 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
             eq_enabled, eq_auto, eq_preset_idx, preamp_db, eq_bands_blob,
             sort_column_idx, sort_ascending, browser_current_dir,
             audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled,
-            COALESCE(close_to_tray, 0)
+            COALESCE(close_to_tray, 0),
+            COALESCE(ui_scale_mode, 0),
+            COALESCE(table_column_mask, 0)
         FROM player_session
         WHERE session_id = 1;
     )SQL";
@@ -937,6 +954,8 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
     out_state.gapless_playback     = (sqlite3_column_int(stmt, 25) != 0);
     out_state.replaygain_enabled   = (sqlite3_column_int(stmt, 26) != 0);
     out_state.close_to_tray        = (sqlite3_column_int(stmt, 27) != 0);
+    out_state.ui_scale_mode        = sqlite3_column_int(stmt, 28);
+    out_state.table_column_mask    = static_cast<uint32_t>(sqlite3_column_int64(stmt, 29));
 
     sqlite3_finalize(stmt);
 

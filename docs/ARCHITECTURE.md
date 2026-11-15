@@ -101,6 +101,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     genre           TEXT NOT NULL DEFAULT '',
     year            INTEGER NOT NULL DEFAULT 0,
     track_num       INTEGER NOT NULL DEFAULT 0,
+    disc_num        INTEGER NOT NULL DEFAULT 1,
     duration_sec    REAL NOT NULL DEFAULT 0.0,
     bitrate_kbps    INTEGER NOT NULL DEFAULT 0,
     sample_rate     INTEGER NOT NULL DEFAULT 0,

@@ -70,11 +70,26 @@ int run_headless_verification() {
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::path tmp_dir = fs::temp_directory_path(ec) / "xcmusic_phase3_verify";
+    fs::remove_all(tmp_dir, ec);
     fs::create_directories(tmp_dir, ec);
     std::string wav1 = (tmp_dir / "01_Test_Track_Alpha.wav").string();
     std::string wav2 = (tmp_dir / "02_Test_Track_Beta.wav").string();
+    std::string wav3 = (tmp_dir / "03_Test_Track_Gamma.wav").string();
+    std::string fake_mp3 = (tmp_dir / "99_Corrupted_Fake.mp3").string();
     write_test_wav_file(wav1, 44100, 1200);
     write_test_wav_file(wav2, 44100, 1500);
+    write_test_wav_file(wav3, 44100, 1300);
+
+    // Write a non-audio text file disguised with a .mp3 extension to verify magic-byte rejection
+    {
+        std::ofstream bad_ofs(fake_mp3, std::ios::binary | std::ios::trunc);
+        bad_ofs << "NOT_AN_AUDIO_FILE_MAGIC_SIGNATURE_TEST_1234567890";
+    }
+    if (xcm::TrackDecoder::probe_magic_signature(fake_mp3).format != xcm::AudioCodecFormat::Unknown ||
+        xcm::TrackDecoder::probe_magic_signature(wav1).format != xcm::AudioCodecFormat::Wav) {
+        std::fprintf(stderr, "[FAIL] Phase 4.5 magic byte signature probing failed.\n");
+        return 1;
+    }
 
     {
         TagLib::FileRef f1(wav1.c_str());
@@ -84,7 +99,7 @@ int run_headless_verification() {
             f1.tag()->setAlbum(TagLib::String("Discovery Phase 3", TagLib::String::UTF8));
             f1.tag()->setGenre(TagLib::String("Electronic", TagLib::String::UTF8));
             f1.tag()->setYear(2026);
-            f1.tag()->setTrack(1);
+            f1.tag()->setTrack(2);
             f1.save();
         }
         TagLib::FileRef f2(wav2.c_str());
@@ -94,8 +109,18 @@ int run_headless_verification() {
             f2.tag()->setAlbum(TagLib::String("Homework", TagLib::String::UTF8));
             f2.tag()->setGenre(TagLib::String("House", TagLib::String::UTF8));
             f2.tag()->setYear(2001);
-            f2.tag()->setTrack(2);
+            f2.tag()->setTrack(1);
             f2.save();
+        }
+        TagLib::FileRef f3(wav3.c_str());
+        if (!f3.isNull() && f3.tag()) {
+            f3.tag()->setTitle(TagLib::String("Veridis Quo", TagLib::String::UTF8));
+            f3.tag()->setArtist(TagLib::String("Daft Punk", TagLib::String::UTF8));
+            f3.tag()->setAlbum(TagLib::String("Homework", TagLib::String::UTF8));
+            f3.tag()->setGenre(TagLib::String("House", TagLib::String::UTF8));
+            f3.tag()->setYear(2001);
+            f3.tag()->setTrack(3);
+            f3.save();
         }
     }
 
@@ -103,8 +128,9 @@ int run_headless_verification() {
     xcm::LibraryScanner scanner;
     size_t scanned_count = scanner.scan_directories_sync(db, {tmp_dir.string()});
     auto db_tracks = db.load_all_tracks();
-    if (scanned_count < 2 || db_tracks.size() < 2) {
-        std::fprintf(stderr, "[FAIL] Phase 3 LibraryScanner failed to index test WAV files.\n");
+    if (scanned_count != 3 || db_tracks.size() != 3 || scanner.files_rejected() < 1) {
+        std::fprintf(stderr, "[FAIL] Phase 3/4.5 LibraryScanner failed to index valid WAVs or reject fake MP3 (indexed=%zu, rejected=%zu).\n",
+                     db_tracks.size(), scanner.files_rejected());
         return 1;
     }
 
@@ -121,15 +147,26 @@ int run_headless_verification() {
         return 1;
     }
 
-    std::printf("  [OK] Phase 3 SQLite3 WAL + TagLib Scanner (%zu tracks indexed, 1 playlist, .m3u8 I/O)\n",
-                db_tracks.size());
+    std::printf("  [OK] Phase 3 SQLite3 WAL + TagLib Scanner (%zu valid tracks indexed, %zu fake file rejected, 1 playlist, .m3u8 I/O)\n",
+                db_tracks.size(), scanner.files_rejected());
 
-    // 2. Verify Audio Engine DSP SPSC ring buffers, Dual-Deck LR4 Crossovers, 10-band EQ & FFTW3f Analyzer
+    // 2. Verify Audio Engine DSP SPSC ring buffers, Dual-Deck LR4 Crossovers, 10-band EQ, Micro Fade & FFTW3f Analyzer
     xcm::AudioEngine audio;
     if (!audio.init_dsp_buffers(44100.0f)) {
         std::fprintf(stderr, "[FAIL] AudioEngine DSP buffers initialization failed.\n");
         return 1;
     }
+    if (!audio.load_track(wav1, 124.0f, 8, 1.2, true) ||
+        !audio.load_deck_b(wav2, 126.0f, 8, 1.5)) {
+        std::fprintf(stderr, "[FAIL] AudioEngine modular codec backend failed to open test WAV files.\n");
+        return 1;
+    }
+    if (audio.load_track(fake_mp3, 120.0f, 8, 1.0, true)) {
+        std::fprintf(stderr, "[FAIL] AudioEngine should reject unplayable fake MP3 without falling back to synth.\n");
+        return 1;
+    }
+    // Reload wav1 after testing rejection
+    audio.load_track(wav1, 124.0f, 8, 1.2, true);
     xcm_eq10_set_band_gain(&audio.master_eq(), 0, 3.5f);
     xcm_eq10_set_band_gain(&audio.master_eq(), 9, 2.5f);
     audio.set_volume_pan(85.0f, 0.0f);
@@ -149,7 +186,7 @@ int run_headless_verification() {
         std::fprintf(stderr, "[FAIL] AudioEngine DSP block rendering or FFT visualizer failed.\n");
         return 1;
     }
-    std::printf("  [OK] Phase 2 AudioEngine (Dual-Deck LR4 Crossover, 10-Band EQ, %zu PCM frames, 64-band FFT)\n",
+    std::printf("  [OK] Phase 2 AudioEngine (Modular ICodecBackend, Micro Fade-In/Out, LR4 Crossover, 10-Band EQ, %zu PCM frames)\n",
                 total_rendered);
 
     // 3. Verify FFTW3f STFT plan creation (N = 2048 per AutoDJ_Spec.md Section 4)
@@ -186,24 +223,65 @@ int run_headless_verification() {
     }
 
     // Verify Ctrl+Click and Shift+Click multi-selection in Artist & Album filter panes
+    // Artist 1 ("Daft Punk") has 2 tracks; Artist 2 ("Кино & Đorđe") has 1 track -> total 3 tracks
     ui.select_artist_item(1, false, false);
-    if (ui.filtered_track_indices.size() != 1) {
+    if (ui.filtered_track_indices.size() != 2) {
         std::fprintf(stderr, "[FAIL] Single artist filter selection failed.\n");
         return 1;
     }
     ui.select_artist_item(2, true, false); // Ctrl+Click second artist
-    if (ui.filtered_track_indices.size() != 2 || !ui.is_artist_selected(1) || !ui.is_artist_selected(2)) {
+    if (ui.filtered_track_indices.size() != 3 || !ui.is_artist_selected(1) || !ui.is_artist_selected(2)) {
         std::fprintf(stderr, "[FAIL] Ctrl+Click multi-artist filter selection failed.\n");
         return 1;
     }
     ui.select_album_item(1, false, false);
     ui.select_album_item(2, false, true); // Shift+Click second album
-    if (ui.filtered_track_indices.size() != 2 || !ui.is_album_selected(1) || !ui.is_album_selected(2)) {
+    if (ui.filtered_track_indices.size() != 3 || !ui.is_album_selected(1) || !ui.is_album_selected(2)) {
         std::fprintf(stderr, "[FAIL] Shift+Click multi-album filter selection failed.\n");
         return 1;
     }
     ui.reset_library_filter_selections();
     ui.rebuild_library_filters();
+
+    // Verify cumulative multi-level stable sorting (Track # ascending, then Disc # ascending)
+    if (ui.all_tracks.size() >= 3) {
+        ui.all_tracks[0].disc_num  = 2; ui.all_tracks[0].track_num = 1;
+        ui.all_tracks[1].disc_num  = 1; ui.all_tracks[1].track_num = 2;
+        ui.all_tracks[2].disc_num  = 1; ui.all_tracks[2].track_num = 1;
+        ui.apply_column_sort(xcm::COL_TRACK_NUM, true);
+        ui.apply_column_sort(xcm::COL_DISC_NUM, true);
+        // Expected order: (Disc 1, Track 1) -> (Disc 1, Track 2) -> (Disc 2, Track 1)
+        const auto& r0 = ui.all_tracks[ui.filtered_track_indices[0]];
+        const auto& r1 = ui.all_tracks[ui.filtered_track_indices[1]];
+        const auto& r2 = ui.all_tracks[ui.filtered_track_indices[2]];
+        if (r0.disc_num != 1 || r0.track_num != 1 ||
+            r1.disc_num != 1 || r1.track_num != 2 ||
+            r2.disc_num != 2 || r2.track_num != 1) {
+            std::fprintf(stderr, "[FAIL] Phase 4.5 cumulative stable_sort (Track # then Disc #) failed.\n");
+            return 1;
+        }
+    }
+
+    // Verify Shuffle History (transport_next then transport_prev returns to exact previous shuffled queue pos)
+    ui.queue_track_indices = {0, 1, 2};
+    ui.active_queue_pos    = 0;
+    ui.shuffle_enabled     = true;
+    ui.reset_shuffle_history();
+    ui.transport_next();
+    int second_pos = ui.active_queue_pos;
+    ui.transport_next();
+    ui.elapsed_sec = 0.0; // Within 3s so Prev steps back in shuffle history rather than rewinding track
+    ui.transport_prev();
+    if (ui.active_queue_pos != second_pos) {
+        std::fprintf(stderr, "[FAIL] Phase 4.5 Shuffle History Prev navigation failed.\n");
+        return 1;
+    }
+    ui.elapsed_sec = 0.0;
+    ui.transport_prev();
+    if (ui.active_queue_pos != 0) {
+        std::fprintf(stderr, "[FAIL] Phase 4.5 Shuffle History initial track restoration failed.\n");
+        return 1;
+    }
 
     // Verify unified Play / Pause toggle (Stopped -> Playing -> Paused -> Playing)
     ui.transport_stop();
@@ -223,12 +301,15 @@ int run_headless_verification() {
         return 1;
     }
 
-    // Verify Session State Persistence (Volume, Pan, Seek, Queue, Repeat, EQ, Theme, Close-to-Tray)
+    // Verify Session State Persistence (Volume, Pan, Seek, Queue, Repeat, EQ, Theme, Close-to-Tray, UI Scale, Column Mask)
     ui.volume_pct = 64.0f;
     ui.pan_balance = -0.25f;
     ui.repeat_mode = xcm::RepeatMode::Off;
     ui.shuffle_enabled = true;
     ui.close_to_tray = true;
+    ui.ui_scale_mode = 2; // 125%
+    ui.set_column_visible(xcm::COL_BITRATE, true);
+    uint32_t expected_mask = ui.table_column_mask;
     ui.theme_id = xcm::ThemeId::WinampRetro;
     ui.queue_track_indices = {0, 1};
     ui.active_queue_pos = 1;
@@ -243,6 +324,8 @@ int run_headless_verification() {
         restored_ui.repeat_mode != xcm::RepeatMode::Off ||
         !restored_ui.shuffle_enabled ||
         !restored_ui.close_to_tray ||
+        restored_ui.ui_scale_mode != 2 ||
+        restored_ui.table_column_mask != expected_mask ||
         restored_ui.theme_id != xcm::ThemeId::WinampRetro ||
         restored_ui.queue_track_indices.size() != 2 ||
         restored_ui.active_queue_pos != 1 ||
@@ -250,10 +333,10 @@ int run_headless_verification() {
         std::fprintf(stderr, "[FAIL] Session state persistence across restarts failed.\n");
         return 1;
     }
-    std::printf("  [OK] Phase 3 UI State (%zu SQLite tracks, Multi-Select Filters, Session Persistence verified)\n",
+    std::printf("  [OK] Phase 3 & 4.5 UI State (%zu SQLite tracks, Cumulative Sort, Shuffle History, Session Persistence)\n",
                 ui.all_tracks.size());
 
-    // 6. Verify Phase 4 MPRIS2 D-Bus + StatusNotifierItem / DBusMenu System Tray & Close-to-Tray
+    // 6. Verify Phase 4 & 4.5 MPRIS2 D-Bus (including mpris:artUrl & xesam:discNumber) + System Tray
     xcm_mpris_service_t* mpris_test = xcm_mpris_create();
     if (!mpris_test) {
         std::fprintf(stderr, "[FAIL] Phase 4 xcm_mpris_create failed.\n");
@@ -270,10 +353,12 @@ int run_headless_verification() {
     mstate.length_us       = 180000000;
     mstate.track_id        = ui.all_tracks[0].track_id;
     mstate.track_num       = 1;
+    mstate.disc_num        = 1;
     mstate.bpm_int         = 124;
-    std::snprintf(mstate.title,  sizeof(mstate.title),  "%s", ui.all_tracks[0].title.c_str());
-    std::snprintf(mstate.artist, sizeof(mstate.artist), "%s", ui.all_tracks[0].artist.c_str());
-    std::snprintf(mstate.album,  sizeof(mstate.album),  "%s", ui.all_tracks[0].album.c_str());
+    std::snprintf(mstate.title,   sizeof(mstate.title),   "%s", ui.all_tracks[0].title.c_str());
+    std::snprintf(mstate.artist,  sizeof(mstate.artist),  "%s", ui.all_tracks[0].artist.c_str());
+    std::snprintf(mstate.album,   sizeof(mstate.album),   "%s", ui.all_tracks[0].album.c_str());
+    std::snprintf(mstate.art_url, sizeof(mstate.art_url), "file:///tmp/xcmusic_verify_cover.jpg");
     xcm_mpris_update_state(mpris_test, &mstate);
     xcm_mpris_emit_seeked(mpris_test, 50000000);
     xcm_mpris_poll(mpris_test);

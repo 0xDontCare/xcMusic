@@ -24,7 +24,7 @@ struct ThemePalette {
 };
 
 ThemePalette get_theme_palette(ThemeId id);
-void         apply_imgui_theme(ThemeId id);
+void         apply_imgui_theme(ThemeId id, float ui_scale = 1.0f);
 bool         configure_multilingual_fonts(float base_size_px = 13.0f);
 
 void draw_dashed_rect(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max, ImU32 col,
