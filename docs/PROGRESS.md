@@ -5,8 +5,8 @@
 ---
 
 ## Current Project State
-- **Current Phase**: Phase 4.5 Completed (`v0.2.1` — Player Refinements & Polish from `_temp/notes.txt`).
-- **Active Branch**: `develop` (`v0.2.1`).
+- **Current Phase**: Phase 4.5 Completed (`v0.2.1` — Player Refinements & Polish merged to `main`) $\rightarrow$ Ready for **Phase 5 (AutoDJ Offline MIR Indexer & Graph Pathfinder)**.
+- **Active Branch**: `develop` (synced with `main` at `v0.2.1`).
 - **Build Status**: Compiles cleanly in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, magic-byte signature validation & unplayable file rejection, cumulative multi-level track sorting, shuffle history navigation, micro fade-in/out DSP, MPRIS2 `mpris:artUrl` + System Tray loopback, UI scaling, and Dear ImGui layout checks.
 
 ---
