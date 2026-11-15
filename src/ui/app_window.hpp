@@ -34,6 +34,7 @@ public:
 private:
     static SDL_HitTestResult SDLCALL hit_test_callback(SDL_Window* win, const SDL_Point* area, void* data);
 
+    float compute_effective_ui_scale(float vp_w, float vp_h) const;
     void update_cover_art_texture();
     void handle_keyboard_shortcuts();
     void render_frame(double dt_sec);

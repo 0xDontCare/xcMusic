@@ -50,12 +50,14 @@ typedef struct xcm_mpris_state {
     int64_t  length_us;       // microseconds
     uint64_t track_id;
     int      track_num;
+    int      disc_num;
     int      bpm_int;
     char     title[256];
     char     artist[256];
     char     album[256];
     char     genre[128];
     char     filepath[512];
+    char     art_url[512];
 } xcm_mpris_state_t;
 
 xcm_mpris_service_t *xcm_mpris_create(void);

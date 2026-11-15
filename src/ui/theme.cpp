@@ -89,15 +89,17 @@ ThemePalette get_theme_palette(ThemeId id) {
     }
 }
 
-void apply_imgui_theme(ThemeId id) {
+void apply_imgui_theme(ThemeId id, float ui_scale) {
     ThemePalette pal = get_theme_palette(id);
     ImGuiStyle& style = ImGui::GetStyle();
+    const float s = std::clamp(ui_scale, 0.75f, 3.0f);
 
+    style.FontScaleMain     = s;
     style.WindowPadding     = ImVec2(0.0f, 0.0f);
-    style.FramePadding      = ImVec2(5.0f, 3.0f);
-    style.CellPadding       = ImVec2(5.0f, 3.0f);
-    style.ItemSpacing       = ImVec2(5.0f, 4.0f);
-    style.ItemInnerSpacing  = ImVec2(4.0f, 4.0f);
+    style.FramePadding      = ImVec2(std::round(5.0f * s), std::round(3.0f * s));
+    style.CellPadding       = ImVec2(std::round(5.0f * s), std::round(3.0f * s));
+    style.ItemSpacing       = ImVec2(std::round(5.0f * s), std::round(4.0f * s));
+    style.ItemInnerSpacing  = ImVec2(std::round(4.0f * s), std::round(4.0f * s));
     style.WindowRounding    = 0.0f;
     style.ChildRounding     = 0.0f;
     style.FrameRounding     = 1.0f;
@@ -108,7 +110,8 @@ void apply_imgui_theme(ThemeId id) {
     style.WindowBorderSize  = 1.0f;
     style.ChildBorderSize   = 1.0f;
     style.FrameBorderSize   = 1.0f;
-    style.ScrollbarSize     = 11.0f;
+    style.ScrollbarSize     = std::round(11.0f * s);
+    style.GrabMinSize       = std::round(10.0f * s);
 
     auto to_vec4 = [](ImU32 c) -> ImVec4 {
         return ImGui::ColorConvertU32ToFloat4(c);

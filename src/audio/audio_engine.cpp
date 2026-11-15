@@ -59,11 +59,8 @@ bool AudioEngine::init_dsp_buffers(float sample_rate) {
     xcm_lr4_init(&deck_a_xo_, sample_rate_);
     xcm_lr4_init(&deck_b_xo_, sample_rate_);
 
-    // Open initial default deck so DSP stream is ready immediately
-    deck_a_.open("", static_cast<uint32_t>(sample_rate_), 123.0f, 8, 212.0, true);
-    deck_b_.open("", static_cast<uint32_t>(sample_rate_), 126.0f, 8, 217.0, true);
-    track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
-
+    track_duration_sec_.store(0.0, std::memory_order_relaxed);
+    fade_gain_.store(0.0f, std::memory_order_relaxed);
     initialized_ = true;
     return true;
 }
@@ -130,40 +127,72 @@ void AudioEngine::shutdown() {
 }
 
 bool AudioEngine::load_track(const std::string& filepath,
-                             float nominal_bpm,
-                             uint8_t camelot_key,
-                             double duration_hint_sec,
+                             float /*nominal_bpm*/,
+                             uint8_t /*camelot_key*/,
+                             double /*duration_hint_sec*/,
                              bool auto_play) {
     std::lock_guard<std::mutex> lock(deck_mutex_);
-    bool ok = deck_a_.open(filepath, static_cast<uint32_t>(sample_rate_),
-                           nominal_bpm, camelot_key, duration_hint_sec, true);
+    bool ok = deck_a_.open(filepath, static_cast<uint32_t>(sample_rate_));
+    if (!ok) {
+        last_error_ = deck_a_.last_error();
+        target_playing_.store(false, std::memory_order_release);
+        playing_.store(false, std::memory_order_release);
+        fade_gain_.store(0.0f, std::memory_order_relaxed);
+        track_duration_sec_.store(0.0, std::memory_order_relaxed);
+        playback_pos_sec_.store(0.0, std::memory_order_relaxed);
+        return false;
+    }
+
+    last_error_.clear();
     xcm_spsc_clear(&master_ring_);
     playback_pos_sec_.store(0.0, std::memory_order_relaxed);
     track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
     track_finished_.store(false, std::memory_order_relaxed);
-    playing_.store(auto_play && ok, std::memory_order_release);
-    return ok;
+    pending_stop_reset_.store(false, std::memory_order_relaxed);
+
+    // Start from 0 gain so Play ramps smoothly over ~22 ms
+    fade_gain_.store(0.0f, std::memory_order_relaxed);
+    target_playing_.store(auto_play, std::memory_order_release);
+    playing_.store(auto_play, std::memory_order_release);
+    return true;
 }
 
 bool AudioEngine::load_deck_b(const std::string& filepath,
-                              float nominal_bpm,
-                              uint8_t camelot_key,
-                              double duration_hint_sec) {
+                              float /*nominal_bpm*/,
+                              uint8_t /*camelot_key*/,
+                              double /*duration_hint_sec*/) {
     std::lock_guard<std::mutex> lock(deck_mutex_);
-    return deck_b_.open(filepath, static_cast<uint32_t>(sample_rate_),
-                        nominal_bpm, camelot_key, duration_hint_sec, true);
+    return deck_b_.open(filepath, static_cast<uint32_t>(sample_rate_));
 }
 
 void AudioEngine::set_playing(bool play) {
-    playing_.store(play, std::memory_order_release);
+    bool prev_target = target_playing_.exchange(play, std::memory_order_acq_rel);
+    if (play) {
+        pending_stop_reset_.store(false, std::memory_order_relaxed);
+        playing_.store(true, std::memory_order_release);
+    } else if (prev_target && !device_started_) {
+        // In synchronous headless mode without worker thread, update playing_ when faded
+        playing_.store(false, std::memory_order_release);
+    }
 }
 
 void AudioEngine::stop() {
+    target_playing_.store(false, std::memory_order_release);
+    playback_pos_sec_.store(0.0, std::memory_order_relaxed);
+
+    if (device_started_ && playing_.load(std::memory_order_relaxed) &&
+        fade_gain_.load(std::memory_order_relaxed) > 0.01f) {
+        // Let the DSP worker ramp gain down to 0 over ~22 ms and then rewind Deck A
+        pending_stop_reset_.store(true, std::memory_order_release);
+        return;
+    }
+
     playing_.store(false, std::memory_order_release);
+    fade_gain_.store(0.0f, std::memory_order_relaxed);
+    pending_stop_reset_.store(false, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(deck_mutex_);
     deck_a_.seek_to_second(0.0);
     xcm_spsc_clear(&master_ring_);
-    playback_pos_sec_.store(0.0, std::memory_order_relaxed);
 }
 
 void AudioEngine::seek(double position_sec) {
@@ -188,6 +217,11 @@ AudioStreamInfo AudioEngine::active_stream_info() const {
     return deck_a_.stream_info();
 }
 
+std::string AudioEngine::last_error() const {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    return last_error_;
+}
+
 size_t AudioEngine::render_dsp_block(size_t frame_count) {
     if (!initialized_ || frame_count == 0) {
         return 0;
@@ -201,15 +235,25 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
     size_t got_a = 0;
     {
         std::lock_guard<std::mutex> lock(deck_mutex_);
-        got_a = deck_a_.read_stereo_frames(buf_a, n);
-        playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
-
-        if (got_a == 0) {
-            track_finished_.store(true, std::memory_order_release);
+        if (!deck_a_.is_open()) {
+            playing_.store(false, std::memory_order_release);
             return 0;
         }
 
-        if (crossfade_active_.load(std::memory_order_relaxed)) {
+        got_a = deck_a_.read_stereo_frames(buf_a, n);
+        if (!pending_stop_reset_.load(std::memory_order_relaxed)) {
+            playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
+        }
+
+        if (got_a == 0) {
+            track_finished_.store(true, std::memory_order_release);
+            playing_.store(false, std::memory_order_release);
+            target_playing_.store(false, std::memory_order_release);
+            fade_gain_.store(0.0f, std::memory_order_relaxed);
+            return 0;
+        }
+
+        if (crossfade_active_.load(std::memory_order_relaxed) && deck_b_.is_open()) {
             size_t got_b = deck_b_.read_stereo_frames(buf_b, got_a);
             if (got_b < got_a) {
                 deck_b_.seek_to_second(0.0);
@@ -247,6 +291,34 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
     float pan = pan_balance_.load(std::memory_order_relaxed);
     xcm_apply_volume_pan_stereo(buf_a, got_a, vol, pan);
 
+    // Master Bus 3: Smooth Play / Pause / Stop micro fade-in & fade-out (~22 ms ramp)
+    const bool want_play = target_playing_.load(std::memory_order_relaxed);
+    const float fade_step = 1.0f / std::max(64.0f, 0.022f * sample_rate_);
+    float fg = fade_gain_.load(std::memory_order_relaxed);
+
+    for (size_t i = 0; i < got_a; ++i) {
+        if (want_play) {
+            fg = std::min(1.0f, fg + fade_step);
+        } else {
+            fg = std::max(0.0f, fg - fade_step);
+        }
+        // Smooth raised-cosine / S-curve shaping for click-free transitions
+        float shaped = fg * fg * (3.0f - 2.0f * fg);
+        buf_a[2 * i]     *= shaped;
+        buf_a[2 * i + 1] *= shaped;
+    }
+    fade_gain_.store(fg, std::memory_order_relaxed);
+
+    if (!want_play && fg <= 0.0001f) {
+        fade_gain_.store(0.0f, std::memory_order_relaxed);
+        playing_.store(false, std::memory_order_release);
+        if (pending_stop_reset_.exchange(false, std::memory_order_acq_rel)) {
+            std::lock_guard<std::mutex> lock(deck_mutex_);
+            deck_a_.seek_to_second(0.0);
+            playback_pos_sec_.store(0.0, std::memory_order_relaxed);
+        }
+    }
+
     // Push final master signal to Audio Output SPSC Ring Buffer
     if (has_hw_device_.load(std::memory_order_relaxed)) {
         xcm_spsc_push(&master_ring_, buf_a, got_a);
@@ -262,7 +334,8 @@ void AudioEngine::dsp_worker_loop() {
     );
 
     while (worker_running_.load(std::memory_order_acquire)) {
-        if (!playing_.load(std::memory_order_relaxed)) {
+        if (!playing_.load(std::memory_order_relaxed) &&
+            !target_playing_.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
         }
@@ -292,7 +365,7 @@ bool AudioEngine::update_visualizer(float out_bars_64[64],
     const float* raw_bands = fft_analyzer_.bands_64();
     const float* raw_scope = fft_analyzer_.scope_samples();
 
-    const bool is_play = playing_.load(std::memory_order_relaxed);
+    const bool is_play = target_playing_.load(std::memory_order_relaxed);
     const float alpha  = std::clamp(smoothing, 0.1f, 0.95f);
 
     for (int i = 0; i < 64; ++i) {

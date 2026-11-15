@@ -1,12 +1,16 @@
 #include "db/library_scanner.hpp"
+#include "audio/decoder.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <unistd.h>
 
 #include <fileref.h>
 #include <tag.h>
@@ -88,6 +92,35 @@ bool decode_rgba_and_downsample(const unsigned char* raw_pixels, int w, int h,
     return true;
 }
 
+std::string cache_embedded_cover_bytes(const char* data, size_t len) {
+    if (!data || len < 8) return "";
+    const auto* u = reinterpret_cast<const uint8_t*>(data);
+    const char* ext = ".img";
+    if (u[0] == 0x89 && u[1] == 'P' && u[2] == 'N' && u[3] == 'G') {
+        ext = ".png";
+    } else if (u[0] == 0xFF && u[1] == 0xD8) {
+        ext = ".jpg";
+    } else if (u[0] == 'B' && u[1] == 'M') {
+        ext = ".bmp";
+    }
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const char* xdg_run = std::getenv("XDG_RUNTIME_DIR");
+    fs::path dir = (xdg_run && xdg_run[0] != '\0' && fs::is_directory(xdg_run, ec))
+                       ? fs::path(xdg_run)
+                       : fs::temp_directory_path(ec);
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "xcmusic_cover_%u%s", static_cast<unsigned int>(getuid()), ext);
+    fs::path out_path = dir / fname;
+
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return "";
+    ofs.write(data, static_cast<std::streamsize>(len));
+    if (!ofs.good()) return "";
+    return std::string("file://") + out_path.string();
+}
+
 } // namespace
 
 LibraryScanner::~LibraryScanner() {
@@ -103,22 +136,39 @@ void LibraryScanner::stop() {
 }
 
 bool LibraryScanner::is_supported_audio_file(const std::string& filepath) {
-    std::error_code ec;
+    // Reject obvious non-audio metadata/playlist/image files quickly, then check magic signature
     std::string ext = to_lower_ascii(std::filesystem::path(filepath).extension().string());
-    return (ext == ".mp3" || ext == ".flac" || ext == ".wav" ||
-            ext == ".ogg" || ext == ".oga"  || ext == ".opus" ||
-            ext == ".m4a");
+    if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".gif" ||
+        ext == ".bmp" || ext == ".webp" || ext == ".txt" || ext == ".md"  ||
+        ext == ".cue" || ext == ".log"  || ext == ".m3u" || ext == ".m3u8"||
+        ext == ".db"  || ext == ".sqlite" || ext == ".json" || ext == ".xml" ||
+        ext == ".html"|| ext == ".pdf"  || ext == ".zip" || ext == ".tar") {
+        return false;
+    }
+
+    AudioFormatProbe probe = TrackDecoder::probe_magic_signature(filepath);
+    return probe.signature_valid && probe.format != AudioCodecFormat::Unknown;
 }
 
-bool LibraryScanner::scan_single_file(const std::string& filepath, DbTrackRecord& out_rec) {
+bool LibraryScanner::scan_single_file(const std::string& filepath,
+                                      DbTrackRecord& out_rec,
+                                      std::string* out_error) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::exists(filepath, ec) || !fs::is_regular_file(filepath, ec)) {
+        if (out_error) *out_error = "File does not exist: " + filepath;
         return false;
     }
 
     fs::path canon_p = fs::weakly_canonical(filepath, ec);
     std::string canon_str = ec ? filepath : canon_p.string();
+
+    // Validate magic signature AND actual codec decodability before indexing
+    AudioStreamInfo decoded_info{};
+    if (!TrackDecoder::is_decodable_audio_file(canon_str, &decoded_info, out_error)) {
+        return false;
+    }
+
     uint64_t fsize = fs::file_size(canon_str, ec);
     auto ftime = fs::last_write_time(canon_str, ec);
     int64_t mtime = ec ? current_unix_sec() : file_time_to_unix_sec(ftime);
@@ -135,10 +185,11 @@ bool LibraryScanner::scan_single_file(const std::string& filepath, DbTrackRecord
     out_rec.genre          = "Unknown";
     out_rec.year           = 0;
     out_rec.track_num      = 0;
-    out_rec.duration_sec   = 0.0;
-    out_rec.bitrate_kbps   = 0;
-    out_rec.sample_rate    = 44100;
-    out_rec.channels       = 2;
+    out_rec.disc_num       = 1;
+    out_rec.duration_sec   = decoded_info.duration_sec;
+    out_rec.bitrate_kbps   = decoded_info.bitrate_kbps;
+    out_rec.sample_rate    = decoded_info.sample_rate_hz;
+    out_rec.channels       = decoded_info.channels;
     out_rec.rating         = 0;
 
     // Seed deterministic initial BPM/Key/Energy from track_id until Phase 5 MIR STFT analysis runs
@@ -162,8 +213,17 @@ bool LibraryScanner::scan_single_file(const std::string& filepath, DbTrackRecord
             if (tag->year() > 0)   out_rec.year   = static_cast<int>(tag->year());
             if (tag->track() > 0)  out_rec.track_num = static_cast<int>(tag->track());
 
-            // Check PropertyMap for BPM and INITIALKEY/KEY tags
+            // Check PropertyMap for DISCNUMBER, BPM, and INITIALKEY/KEY tags
             TagLib::PropertyMap props = tag->properties();
+            for (const char* dname : {"DISCNUMBER", "DISC", "TPOS"}) {
+                if (props.contains(dname) && !props[dname].isEmpty()) {
+                    int dval = std::atoi(props[dname].front().to8Bit(true).c_str());
+                    if (dval >= 1 && dval <= 99) {
+                        out_rec.disc_num = dval;
+                        break;
+                    }
+                }
+            }
             if (props.contains("BPM") && !props["BPM"].isEmpty()) {
                 float bpm_val = std::strtof(props["BPM"].front().to8Bit(true).c_str(), nullptr);
                 if (bpm_val >= 50.0f && bpm_val <= 220.0f) {
@@ -203,6 +263,7 @@ size_t LibraryScanner::scan_directories_sync(DatabaseManager& db, const std::vec
 
     discovered_count_.store(0, std::memory_order_relaxed);
     processed_count_.store(0, std::memory_order_relaxed);
+    rejected_count_.store(0, std::memory_order_relaxed);
 
     // 1. Collect all supported audio files across watched directories
     std::vector<std::string> audio_files;
@@ -218,9 +279,19 @@ size_t LibraryScanner::scan_directories_sync(DatabaseManager& db, const std::vec
             std::error_code file_ec;
             if (!entry.is_regular_file(file_ec)) continue;
             std::string fpath = entry.path().string();
+            std::string ext = to_lower_ascii(entry.path().extension().string());
+            if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".gif" ||
+                ext == ".bmp" || ext == ".webp" || ext == ".txt" || ext == ".md"  ||
+                ext == ".cue" || ext == ".log"  || ext == ".m3u" || ext == ".m3u8"||
+                ext == ".db"  || ext == ".sqlite" || ext == ".json" || ext == ".xml" ||
+                ext == ".html"|| ext == ".pdf"  || ext == ".zip" || ext == ".tar") {
+                continue;
+            }
             if (is_supported_audio_file(fpath)) {
                 audio_files.push_back(std::move(fpath));
                 discovered_count_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                rejected_count_.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
@@ -253,6 +324,8 @@ size_t LibraryScanner::scan_directories_sync(DatabaseManager& db, const std::vec
             DbTrackRecord rec;
             if (scan_single_file(audio_files[idx], rec)) {
                 local_batch.push_back(std::move(rec));
+            } else {
+                rejected_count_.fetch_add(1, std::memory_order_relaxed);
             }
             processed_count_.fetch_add(1, std::memory_order_relaxed);
 
@@ -317,10 +390,12 @@ void LibraryScanner::start_async_scan(DatabaseManager& db, const std::vector<std
 bool LibraryScanner::extract_cover_art_rgba(const std::string& filepath,
                                             int& out_width,
                                             int& out_height,
-                                            std::vector<uint8_t>& out_rgba) {
+                                            std::vector<uint8_t>& out_rgba,
+                                            std::string* out_art_uri) {
     out_width = 0;
     out_height = 0;
     out_rgba.clear();
+    if (out_art_uri) out_art_uri->clear();
 
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -345,7 +420,12 @@ bool LibraryScanner::extract_cover_art_rgba(const std::string& filepath,
                     if (pixels) {
                         bool ok = decode_rgba_and_downsample(pixels, w, h, out_width, out_height, out_rgba);
                         stbi_image_free(pixels);
-                        if (ok) return true;
+                        if (ok) {
+                            if (out_art_uri) {
+                                *out_art_uri = cache_embedded_cover_bytes(bv.data(), bv.size());
+                            }
+                            return true;
+                        }
                     }
                 }
             }
@@ -368,7 +448,13 @@ bool LibraryScanner::extract_cover_art_rgba(const std::string& filepath,
             if (pixels) {
                 bool ok = decode_rgba_and_downsample(pixels, w, h, out_width, out_height, out_rgba);
                 stbi_image_free(pixels);
-                if (ok) return true;
+                if (ok) {
+                    if (out_art_uri) {
+                        fs::path canon_cov = fs::weakly_canonical(candidate, ec);
+                        *out_art_uri = std::string("file://") + (ec ? candidate.string() : canon_cov.string());
+                    }
+                    return true;
+                }
             }
         }
     }

@@ -21,6 +21,7 @@ struct DbTrackRecord {
     std::string genre;
     int         year           = 0;
     int         track_num      = 0;
+    int         disc_num       = 1;
     double      duration_sec   = 0.0;
     int         bitrate_kbps   = 0;
     int         sample_rate    = 44100;
@@ -93,6 +94,8 @@ struct DbSessionState {
     bool                  gapless_playback     = true;
     bool                  replaygain_enabled   = true;
     bool                  close_to_tray        = false;
+    int                   ui_scale_mode        = 0; // 0=Auto, 1=100%, 2=125%, 3=150%, 4=175%, 5=200%
+    uint32_t              table_column_mask    = 0; // Bitmask of visible Track Table columns
     std::vector<uint64_t> queue_track_ids;
 };
 

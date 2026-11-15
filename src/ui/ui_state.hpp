@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace xcm {
@@ -59,6 +60,35 @@ enum class LibraryNavNode : int {
     History    = 3
 };
 
+// Media Library Track Table Column IDs (used for sorting & column visibility bitmask)
+enum TrackTableColId : int {
+    COL_ROW_INDEX  = 0,
+    COL_TRACK_NUM  = 1,
+    COL_DISC_NUM   = 2,
+    COL_TITLE      = 3,
+    COL_ARTIST     = 4,
+    COL_ALBUM      = 5,
+    COL_GENRE      = 6,
+    COL_YEAR       = 7,
+    COL_RATING     = 8,
+    COL_BPM_KEY    = 9,
+    COL_BITRATE    = 10,
+    COL_PLAY_COUNT = 11,
+    COL_LENGTH     = 12,
+    COL_COUNT      = 13
+};
+
+// Default visible columns bitmask: #, Track#, Disc#, Title, Artist, Album, BPM/Key, Length
+constexpr uint32_t kDefaultTrackTableColMask =
+    (1U << COL_ROW_INDEX) |
+    (1U << COL_TRACK_NUM) |
+    (1U << COL_DISC_NUM)  |
+    (1U << COL_TITLE)     |
+    (1U << COL_ARTIST)    |
+    (1U << COL_ALBUM)     |
+    (1U << COL_BPM_KEY)   |
+    (1U << COL_LENGTH);
+
 struct UiTrack {
     uint64_t    track_id = 0;
     std::string filepath;
@@ -68,6 +98,7 @@ struct UiTrack {
     std::string genre;
     int         year = 0;
     int         track_num = 0;
+    int         disc_num = 1;
     double      duration_sec = 0.0;
     int         bitrate_kbps = 0;
     int         sample_rate_hz = 44100;
@@ -83,7 +114,7 @@ struct UiTrack {
 };
 
 struct UiState {
-    // Window & layout state
+    // Window, scaling & modal state
     ThemeId         theme_id = ThemeId::ClassicDark;
     WorkspaceTab    workspace_tab = WorkspaceTab::MediaLibrary;
     TopDeckRightTab top_deck_tab = TopDeckRightTab::Equalizer;
@@ -92,14 +123,23 @@ struct UiState {
     bool            use_custom_titlebar = true;
     bool            show_manage_library_modal = false;
     bool            show_about_modal = false;
+    bool            show_shortcuts_modal = false;
+    bool            show_playback_error_modal = false;
+    std::string     playback_error_msg;
 
-    // Playback transport state
+    // UI Scaling: 0=Auto (Wayland/Monitor DPI), 1=100%, 2=125%, 3=150%, 4=175%, 5=200%
+    int             ui_scale_mode = 0;
+    float           ui_scale = 1.0f;
+
+    // Playback transport & deferred seek scrubbing state
     PlaybackStatus  playback_status = PlaybackStatus::Stopped;
     RepeatMode      repeat_mode = RepeatMode::All;
     bool            shuffle_enabled = false;
     float           volume_pct = 82.0f;   // 0..100
     float           pan_balance = 0.0f;   // -1.0 (L) .. +1.0 (R)
     double          elapsed_sec = 0.0;
+    bool            seek_bar_dragging = false;
+    float           seek_preview_sec = 0.0f;
     bool            clock_show_remaining = false;
     MiniVisMode     mini_vis_mode = MiniVisMode::Spectrum;
     double          anim_time_sec = 0.0;
@@ -113,11 +153,12 @@ struct UiState {
     xcm_mpris_service_t* mpris_service = nullptr;
     LibraryScanner       scanner{};
 
-    // Decoded Cover Art for Active Track (uploaded to OpenGL texture by AppWindow)
+    // Decoded Cover Art & MPRIS2 artUrl for Active Track
     std::vector<uint8_t> cover_art_rgba;
     int                  cover_art_width = 0;
     int                  cover_art_height = 0;
     bool                 cover_art_dirty = false;
+    std::string          cover_art_uri;
 
     // Options tab state
     int             audio_backend_idx = 0; // 0=PipeWire, 1=PulseAudio, 2=ALSA
@@ -139,9 +180,13 @@ struct UiState {
     int                  selected_artist_idx = 0; // 0 = All Artists (primary selection)
     int                  selected_album_idx = 0;  // 0 = All Albums (primary selection)
     int                  selected_library_row = 0;
-    int                  sort_column_idx = 0;     // 0=Default, 1=Title, 2=Artist, 3=Album, 4=BPM, 5=Length
-    bool                 sort_ascending = true;
-    double               session_autosave_timer = 0.0;
+
+    // Cumulative multi-level sorting & toggleable column mask
+    int                                  sort_column_idx = 0;
+    bool                                 sort_ascending = true;
+    std::vector<std::pair<int, bool>>    sort_history; // (TrackTableColId, ascending) oldest -> newest
+    uint32_t                             table_column_mask = kDefaultTrackTableColMask;
+    double                               session_autosave_timer = 0.0;
 
     // Watched Library Folders & Scanner UI state
     std::vector<std::string> watched_folders;
@@ -160,10 +205,13 @@ struct UiState {
     std::vector<std::string>      portable_mounts;
     int                           selected_device_idx = 0;
 
-    // Active Queue (Playlist Editor) state
+    // Active Queue (Playlist Editor) & Shuffle History state
     std::vector<int> queue_track_indices; // Indices into all_tracks
     int              active_queue_pos = 0;
     int              selected_queue_pos = 0;
+    std::vector<int> shuffle_history;     // Visited queue positions for replayable Shuffle Prev/Next
+    int              shuffle_history_cursor = -1;
+    uint32_t         shuffle_prng_state = 0x9E3779B9U;
 
     // AutoDJ state
     bool                 autodj_enabled = false;
@@ -212,6 +260,11 @@ struct UiState {
 
     void rebuild_library_filters();
     void sort_filtered_tracks();
+    void apply_column_sort(int col_id, bool ascending);
+    void reset_track_sort();
+    bool is_column_visible(int col_id) const noexcept;
+    void set_column_visible(int col_id, bool visible) noexcept;
+
     bool is_artist_selected(int idx) const;
     bool is_album_selected(int idx) const;
     void select_artist_item(int idx, bool ctrl_held, bool shift_held);
@@ -219,6 +272,9 @@ struct UiState {
     void reset_library_filter_selections();
     std::vector<int> get_tracks_for_artist_selection() const;
     std::vector<int> get_tracks_for_album_selection() const;
+
+    void reset_shuffle_history();
+    void record_shuffle_visit(int queue_pos);
 
     void save_session_to_db();
     void load_session_from_db();
