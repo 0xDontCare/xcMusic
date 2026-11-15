@@ -2203,11 +2203,15 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
 
     // Top Control Strip (38px)
     ImGui::SetCursorPos(ImVec2(10.0f, 7.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 4.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 4.0f));
     const bool adj_online = state_.autodj_enabled;
     if (adj_online) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
-    if (ImGui::Button(adj_online ? "[AutoDJ Engine: ONLINE]" : "[Enable AutoDJ Engine]", ImVec2(180.0f, 24.0f))) {
+    if (ImGui::Button(adj_online ? "[AutoDJ Engine: ONLINE]" : "[Enable AutoDJ Engine]", ImVec2(174.0f, 24.0f))) {
         state_.autodj_enabled = !state_.autodj_enabled;
+        if (state_.autodj_enabled) {
+            state_.rebuild_autodj_planner_pool();
+            state_.compute_autodj_next_plan(false);
+        }
     }
     if (adj_online) ImGui::PopStyleColor();
 
@@ -2216,19 +2220,48 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     ImGui::Text("Mix Pool:");
     ImGui::SameLine();
     static const char* kSources[] = {"Current Queue", "Entire Library", "Active Filter View"};
-    ImGui::SetNextItemWidth(160.0f);
-    ImGui::Combo("##AutoDJPool", &state_.autodj_source_idx, kSources, 3);
-
-    ImGui::SameLine();
-    if (ImGui::Button("[Trigger Transition Now]", ImVec2(170.0f, 24.0f)) && !state_.all_tracks.empty()) {
-        state_.autodj_enabled = true;
-        state_.autodj_transition_active = true;
-        state_.autodj_transition_progress = 0.0f;
+    ImGui::SetNextItemWidth(148.0f);
+    if (ImGui::Combo("##AutoDJPool", &state_.autodj_source_idx, kSources, 3)) {
+        state_.rebuild_autodj_planner_pool();
+        state_.compute_autodj_next_plan(false);
     }
 
     ImGui::SameLine();
-    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
-                       "MIR Pool: %zu Tracks (Zero-ML STFT)", state_.all_tracks.size());
+    if (ImGui::Button("[Trigger Transition Now]", ImVec2(162.0f, 24.0f)) && !state_.all_tracks.empty()) {
+        state_.autodj_enabled = true;
+        state_.autodj_transition_active = true;
+        state_.autodj_transition_progress = 0.0f;
+        if (!state_.autodj_planner.last_plan().valid) {
+            state_.compute_autodj_next_plan(false);
+        }
+    }
+
+    ImGui::SameLine();
+    if (ImGui::Button(state_.mir_indexer.is_indexing() ? "[Analyzing MIR...]" : "[Analyze MIR]", ImVec2(114.0f, 24.0f))) {
+        state_.trigger_mir_indexing(true);
+    }
+
+    size_t mir_done_cnt = 0;
+    for (const auto& t : state_.all_tracks) {
+        if (t.mir_status == 1) mir_done_cnt++;
+    }
+
+    ImGui::SameLine();
+    if (state_.mir_indexer.is_indexing()) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
+                           "MIR STFT: %zu / %zu",
+                           state_.mir_indexer.tracks_completed(),
+                           state_.mir_indexer.tracks_total());
+    } else if (state_.mir_indexer.realtime_speed_factor() > 0.1) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                           "MIR: %zu/%zu (%.0fx RT)",
+                           mir_done_cnt, state_.all_tracks.size(),
+                           state_.mir_indexer.realtime_speed_factor());
+    } else {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                           "MIR Pool: %zu/%zu Tracks",
+                           mir_done_cnt, state_.all_tracks.size());
+    }
     ImGui::PopStyleVar();
 
     dl->AddLine(ImVec2(p0.x, p0.y + 38.0f), ImVec2(p0.x + width, p0.y + 38.0f), pal.border_strong, 1.0f);
@@ -2249,15 +2282,17 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
                                  ? empty_trk
                                  : state_.all_tracks[state_.autodj_deck_b_track % state_.all_tracks.size()];
 
+    const auto& last_plan = state_.autodj_planner.last_plan();
+
     auto draw_deck_card = [&](const char* deck_title, const UiTrack& trk, ImVec2 d_min, ImVec2 d_max, bool is_outgoing) {
         dl->AddRectFilled(d_min, d_max, pal.bg_recessed);
         draw_dashed_rect(dl, d_min, d_max, pal.border_dashed);
 
         dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 8.0f), pal.accent_primary, deck_title);
         char meta[256];
-        std::snprintf(meta, sizeof(meta), "%s — %s\nAlbum: %s  |  Duration: %s",
+        std::snprintf(meta, sizeof(meta), "%s — %s\nAlbum: %s  |  Duration: %s  |  Beats: %u",
                       trk.artist.c_str(), trk.title.c_str(), trk.album.c_str(),
-                      UiState::format_time(trk.duration_sec).c_str());
+                      UiState::format_time(trk.duration_sec).c_str(), trk.num_beats);
         dl->AddText(ImVec2(d_min.x + 10.0f, d_min.y + 28.0f), pal.text_primary, meta);
 
         char dsp_stats[256];
@@ -2287,12 +2322,42 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
                             is_outgoing ? pal.vis_bar_low : pal.vis_bar_high, 2.0f);
             }
 
-            float c_in_x  = wf_min.x + wf_w * 0.18f;
-            float c_out_x = wf_min.x + wf_w * 0.78f;
-            dl->AddLine(ImVec2(c_in_x, wf_min.y), ImVec2(c_in_x, wf_max.y), pal.accent_secondary, 2.0f);
-            dl->AddText(ImVec2(c_in_x + 4.0f, wf_min.y + 3.0f), pal.accent_secondary, "IN-CUE (8B)");
-            dl->AddLine(ImVec2(c_out_x, wf_min.y), ImVec2(c_out_x, wf_max.y), pal.vis_peak, 2.0f);
-            dl->AddText(ImVec2(c_out_x - 74.0f, wf_min.y + 3.0f), pal.vis_peak, "OUT-CUE (16B)");
+            const PlannerTrackNode* pnode = state_.autodj_planner.find_node(trk.track_id);
+            const double dur = std::max(1.0, trk.duration_sec);
+            if (pnode && !pnode->cues.empty()) {
+                for (const auto& cue : pnode->cues) {
+                    float rel = static_cast<float>(std::clamp(cue.timestamp_sec / dur, 0.02, 0.98));
+                    float cx  = wf_min.x + wf_w * rel;
+                    ImU32 col = (cue.type == SEC_INTRO || cue.type == SEC_BODY)
+                                    ? pal.accent_secondary
+                                    : pal.vis_peak;
+                    dl->AddLine(ImVec2(cx, wf_min.y), ImVec2(cx, wf_max.y), col, 1.5f);
+                }
+            }
+
+            // Highlight scheduled active transition CuePoint (OUT-CUE on Deck A, IN-CUE on Deck B)
+            if (last_plan.valid) {
+                const CuePoint& active_cue = is_outgoing ? last_plan.command.out_cue : last_plan.command.in_cue;
+                float rel = static_cast<float>(std::clamp(active_cue.timestamp_sec / dur, 0.05, 0.92));
+                float cx  = wf_min.x + wf_w * rel;
+                ImU32 col = is_outgoing ? pal.vis_peak : pal.accent_secondary;
+                dl->AddLine(ImVec2(cx, wf_min.y), ImVec2(cx, wf_max.y), col, 2.5f);
+                char cue_lbl[64];
+                std::snprintf(cue_lbl, sizeof(cue_lbl), "%s (%s %uB @ %s)",
+                              is_outgoing ? "OUT-CUE" : "IN-CUE",
+                              AutoDjPlanner::section_type_name(active_cue.type),
+                              static_cast<unsigned>(active_cue.phrase_length_bars),
+                              UiState::format_time(active_cue.timestamp_sec).c_str());
+                float lbl_x = (rel > 0.65f) ? std::max(wf_min.x + 4.0f, cx - 135.0f) : (cx + 4.0f);
+                dl->AddText(ImVec2(lbl_x, wf_min.y + 3.0f), col, cue_lbl);
+            } else {
+                float c_in_x  = wf_min.x + wf_w * 0.18f;
+                float c_out_x = wf_min.x + wf_w * 0.78f;
+                dl->AddLine(ImVec2(c_in_x, wf_min.y), ImVec2(c_in_x, wf_max.y), pal.accent_secondary, 2.0f);
+                dl->AddText(ImVec2(c_in_x + 4.0f, wf_min.y + 3.0f), pal.accent_secondary, "IN-CUE (8B)");
+                dl->AddLine(ImVec2(c_out_x, wf_min.y), ImVec2(c_out_x, wf_max.y), pal.vis_peak, 2.0f);
+                dl->AddText(ImVec2(c_out_x - 74.0f, wf_min.y + 3.0f), pal.vis_peak, "OUT-CUE (16B)");
+            }
         }
     };
 
@@ -2344,12 +2409,40 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     dl->AddRectFilled(bm_min, bm_max, pal.bg_recessed);
     draw_dashed_rect(dl, bm_min, bm_max, pal.border_dashed);
 
-    dl->AddText(ImVec2(bm_min.x + 10.0f, bm_min.y + 8.0f), pal.text_primary,
-                "Lookahead Beam Search (D=3, W=8) & Energy Arc (P=10)");
+    char bm_hdr[160];
+    std::snprintf(bm_hdr, sizeof(bm_hdr),
+                  "Beam Search (D=3, W=8, tau=0.12) | Tabu: %zu | Arc t=%d (E_tgt=%.2f)",
+                  state_.autodj_planner.tabu_size(),
+                  last_plan.arc_step,
+                  last_plan.target_energy);
+    dl->AddText(ImVec2(bm_min.x + 10.0f, bm_min.y + 8.0f), pal.text_primary, bm_hdr);
 
     if (state_.all_tracks.empty()) {
         dl->AddText(ImVec2(bm_min.x + 10.0f, bm_min.y + 28.0f), pal.text_secondary,
                     "Add tracks to Media Library to compute Beam Search trajectory.");
+    } else if (last_plan.valid && !last_plan.selected_beam_path.empty()) {
+        char cmd_summary[256];
+        std::snprintf(cmd_summary, sizeof(cmd_summary),
+                      "Selected: %s | Overlap: %uB | Shift: %+d st | J_edge = %.3f\n",
+                      AutoDjPlanner::template_short_name(last_plan.command.template_id),
+                      static_cast<unsigned>(last_plan.command.overlap_bars),
+                      static_cast<int>(last_plan.command.semitone_shift),
+                      last_plan.command.edge_cost);
+        std::string beam_text = cmd_summary;
+
+        for (size_t step = 0; step < last_plan.selected_beam_path.size(); ++step) {
+            uint64_t tid = last_plan.selected_beam_path[step];
+            const PlannerTrackNode* pn = state_.autodj_planner.find_node(tid);
+            if (pn) {
+                char line[256];
+                std::snprintf(line, sizeof(line), "  v%zu: %s - %s (%.1f BPM, %s, E=%.2f)\n",
+                              step, pn->artist.c_str(), pn->title.c_str(),
+                              pn->nominal_bpm, UiState::camelot_key_name(pn->global_camelot_key),
+                              pn->global_energy);
+                beam_text += line;
+            }
+        }
+        dl->AddText(ImVec2(bm_min.x + 10.0f, bm_min.y + 28.0f), pal.text_secondary, beam_text.c_str());
     } else {
         std::string beam_text = "Optimal Path:\n";
         for (int step = 0; step < 4 && step < static_cast<int>(state_.all_tracks.size()); ++step) {
@@ -2469,9 +2562,47 @@ void AppWindow::render_browser_tab(float width, float height, const ThemePalette
             ImGui::SetCursorPosX(10.0f);
             ImGui::Text("Play Count:     %d plays | Rating: %d / 5 Stars", cur->play_count, cur->rating);
             ImGui::SetCursorPosX(10.0f);
-            ImGui::Text("AutoDJ MIR:     %.1f BPM | Key: %s | Energy: %.2f | Vocal Activity: %.2f",
+            ImGui::Text("AutoDJ MIR:     %.1f BPM | Key: %s | Energy: %.2f | Vocal: %.2f | Beats: %u (%s)",
                         cur->bpm, UiState::camelot_key_name(cur->camelot_key),
-                        cur->global_energy, cur->vocal_activity);
+                        cur->global_energy, cur->vocal_activity, cur->num_beats,
+                        cur->mir_status == 1 ? "STFT DONE" : (cur->mir_status == 2 ? "FAILED" : "PENDING"));
+
+            if (const PlannerTrackNode* pnode = state_.autodj_planner.find_node(cur->track_id)) {
+                ImGui::Dummy(ImVec2(1.0f, 4.0f));
+                ImGui::SetCursorPosX(10.0f);
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
+                                   "Extracted Structural Keypoints (%zu Cues):", pnode->cues.size());
+                ImGui::SetCursorPosX(10.0f);
+                if (ImGui::BeginTable("##InspectorCueTable", 6,
+                                      ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY,
+                                      ImVec2(width - half_w - 32.0f, std::max(60.0f, height - 210.0f)))) {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("Role",   ImGuiTableColumnFlags_WidthFixed, 54.0f);
+                    ImGui::TableSetupColumn("Time",   ImGuiTableColumnFlags_WidthFixed, 52.0f);
+                    ImGui::TableSetupColumn("Beat #", ImGuiTableColumnFlags_WidthFixed, 50.0f);
+                    ImGui::TableSetupColumn("Bars",   ImGuiTableColumnFlags_WidthFixed, 38.0f);
+                    ImGui::TableSetupColumn("Key",    ImGuiTableColumnFlags_WidthFixed, 38.0f);
+                    ImGui::TableSetupColumn("Vocal / RMS", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableHeadersRow();
+
+                    for (const auto& c : pnode->cues) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(AutoDjPlanner::section_type_name(c.type));
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::TextUnformatted(UiState::format_time(c.timestamp_sec).c_str());
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("%u", c.beat_index);
+                        ImGui::TableSetColumnIndex(3);
+                        ImGui::Text("%uB", static_cast<unsigned>(c.phrase_length_bars));
+                        ImGui::TableSetColumnIndex(4);
+                        ImGui::TextUnformatted(UiState::camelot_key_name(c.camelot_key));
+                        ImGui::TableSetColumnIndex(5);
+                        ImGui::Text("Voc:%.2f L:%.2f M:%.2f", c.vocal_activity, c.rms_low, c.rms_mid);
+                    }
+                    ImGui::EndTable();
+                }
+            }
         } else {
             ImGui::SetCursorPosX(10.0f);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),

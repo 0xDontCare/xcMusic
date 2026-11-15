@@ -1,6 +1,8 @@
 #pragma once
 
 #include "autodj/autodj_types.h"
+#include "autodj/indexer.hpp"
+#include "autodj/planner.hpp"
 #include "db/database.hpp"
 #include "db/library_scanner.hpp"
 #include "dsp/dsp_primitives.h"
@@ -111,6 +113,8 @@ struct UiTrack {
     uint8_t     camelot_key = 7; // 0..23
     float       global_energy = 0.72f;
     float       vocal_activity = 0.25f;
+    int         mir_status = 0;  // 0=PENDING, 1=DONE, 2=FAILED
+    uint32_t    num_beats = 0;
 };
 
 struct UiState {
@@ -152,6 +156,8 @@ struct UiState {
     DatabaseManager*     db_manager = nullptr;
     xcm_mpris_service_t* mpris_service = nullptr;
     LibraryScanner       scanner{};
+    MirIndexer           mir_indexer{};
+    AutoDjPlanner        autodj_planner{};
 
     // Decoded Cover Art & MPRIS2 artUrl for Active Track
     std::vector<uint8_t> cover_art_rgba;
@@ -244,6 +250,9 @@ struct UiState {
     void add_watched_folder(const std::string& folder_path, bool trigger_scan = true);
     void remove_watched_folder(const std::string& folder_path);
     void trigger_library_rescan();
+    void trigger_mir_indexing(bool reanalyze_all = false);
+    void rebuild_autodj_planner_pool();
+    void compute_autodj_next_plan(bool commit_step = false);
     void prune_library_missing_files();
     void clear_library_database();
     void set_track_rating(int track_idx, int rating);

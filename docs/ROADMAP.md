@@ -87,17 +87,17 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 5: AutoDJ Offline MIR Indexer & Graph Pathfinder
-- [ ] **Milestone 5.1 — Offline MIR Indexer (`src/autodj/indexer`)**:
-  - [ ] $44.1\text{ kHz}$ float PCM resampler + Hann-windowed STFT ($N=2048, H=512$) via `fftw3f`.
-  - [ ] Sub-band log-spectral flux ODF, autocorrelation tempo estimator ($65\text{–}185\text{ BPM}$), Ellis DP beat tracker, and 4-phase downbeat alignment.
-  - [ ] Beat-synchronous Chroma + MFCC feature extraction, Self-Similarity Matrix (SSM), and Foote's $64\times 64$ checkerboard novelty cue detector (`SEC_INTRO`, `SEC_BODY`, `SEC_DROP`, `SEC_OUTRO`).
-  - [ ] Classical Mid/Side + Wiener entropy Vocal Activity Detector (`vocal_activity` $\in [0,1]$).
-  - [ ] Krumhansl-Kessler 24-key harmonic profiler mapped to Camelot wheel (`0..23`).
-  - [ ] Persist results to `autodj_analysis` and `autodj_cues` at $\ge 20\times$ real-time per core.
-- [ ] **Milestone 5.2 — Graph Pathfinder (`src/autodj/planner`)**:
-  - [ ] Pairwise cue transition cost function ($d_{\text{bpm}}, d_{\text{key}}, d_{\text{voc}}, d_{\text{timbre}}, d_{\text{energy}}$ with 10-track sinusoidal energy arc).
-  - [ ] Session Tabu set ($90\%$ saturation FIFO eviction) and Artist ($K_a=4$) / Album ($K_b=3$) cooldown ring buffers.
-  - [ ] Depth-3, Width-8 Lookahead Beam Search with dead-end penalty and Boltzmann soft-min selection ($\tau = 0.12$).
+- [x] **Milestone 5.1 — Offline MIR Indexer (`src/autodj/indexer`)**:
+  - [x] $44.1\text{ kHz}$ float PCM resampler + Hann-windowed STFT ($N=2048, H=512$) via `fftw3f`.
+  - [x] Sub-band log-spectral flux ODF, autocorrelation tempo estimator ($65\text{–}185\text{ BPM}$), Ellis DP beat tracker, and 4-phase downbeat alignment.
+  - [x] Beat-synchronous Chroma + MFCC feature extraction, Self-Similarity Matrix (SSM), and Foote's $64\times 64$ checkerboard novelty cue detector (`SEC_INTRO`, `SEC_BODY`, `SEC_DROP`, `SEC_OUTRO`).
+  - [x] Classical Mid/Side + Wiener entropy Vocal Activity Detector (`vocal_activity` $\in [0,1]$).
+  - [x] Krumhansl-Kessler 24-key harmonic profiler mapped to Camelot wheel (`0..23`).
+  - [x] Persist results to `autodj_analysis` and `autodj_cues` at $\ge 20\times$ real-time per core.
+- [x] **Milestone 5.2 — Graph Pathfinder (`src/autodj/planner`)**:
+  - [x] Pairwise cue transition cost function ($d_{\text{bpm}}, d_{\text{key}}, d_{\text{voc}}, d_{\text{timbre}}, d_{\text{energy}}$ with 10-track sinusoidal energy arc).
+  - [x] Session Tabu set ($90\%$ saturation FIFO eviction) and Artist ($K_a=4$) / Album ($K_b=3$) cooldown ring buffers.
+  - [x] Depth-3, Width-8 Lookahead Beam Search with dead-end penalty and Boltzmann soft-min selection ($\tau = 0.12$).
 
 ---
 

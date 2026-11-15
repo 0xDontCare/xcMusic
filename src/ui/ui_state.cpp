@@ -98,6 +98,8 @@ UiTrack db_record_to_ui_track(const DbTrackRecord& r) {
     t.camelot_key     = r.camelot_key;
     t.global_energy   = r.global_energy;
     t.vocal_activity  = r.vocal_activity;
+    t.mir_status      = r.mir_status;
+    t.num_beats       = r.num_beats;
     return t;
 }
 
@@ -123,10 +125,12 @@ DbTrackRecord ui_track_to_db_record(const UiTrack& t, int64_t mtime = 0) {
     r.rating         = t.rating;
     r.play_count     = t.play_count;
     r.last_played_at = t.last_played_at;
+    r.mir_status     = t.mir_status;
     r.nominal_bpm    = t.bpm;
     r.camelot_key    = t.camelot_key;
     r.global_energy  = t.global_energy;
     r.vocal_activity = t.vocal_activity;
+    r.num_beats      = t.num_beats;
     return r;
 }
 
@@ -134,6 +138,8 @@ DbTrackRecord ui_track_to_db_record(const UiTrack& t, int64_t mtime = 0) {
 
 void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
     scanner.stop();
+    mir_indexer.stop();
+    autodj_planner.reset_session();
 
     master_eq    = eq_ptr;
     audio_engine = engine_ptr;
@@ -255,14 +261,21 @@ void UiState::reload_from_database() {
     history_records = db_manager->load_play_history(200);
 
     rebuild_library_filters();
+    rebuild_autodj_planner_pool();
+    compute_autodj_next_plan(false);
 
-    char msg[160];
+    size_t mir_done = 0;
+    for (const auto& t : all_tracks) {
+        if (t.mir_status == 1) mir_done++;
+    }
+
+    char msg[192];
     if (scanner.files_rejected() > 0) {
-        std::snprintf(msg, sizeof(msg), "SQLite WAL Library: %zu tracks (%zu incompatible skipped), %zu playlists",
-                      all_tracks.size(), scanner.files_rejected(), playlists.size());
+        std::snprintf(msg, sizeof(msg), "SQLite WAL Library: %zu tracks (%zu MIR analyzed, %zu skipped), %zu playlists",
+                      all_tracks.size(), mir_done, scanner.files_rejected(), playlists.size());
     } else {
-        std::snprintf(msg, sizeof(msg), "SQLite WAL Library: %zu tracks, %zu playlists",
-                      all_tracks.size(), playlists.size());
+        std::snprintf(msg, sizeof(msg), "SQLite WAL Library: %zu tracks (%zu MIR analyzed), %zu playlists",
+                      all_tracks.size(), mir_done, playlists.size());
     }
     library_status_msg = msg;
 }
@@ -305,6 +318,75 @@ void UiState::trigger_library_rescan() {
     }
     library_status_msg = "Scanning watched folders...";
     scanner.start_async_scan(*db_manager, watched_folders);
+}
+
+void UiState::trigger_mir_indexing(bool reanalyze_all) {
+    if (!db_manager || mir_indexer.is_indexing()) {
+        return;
+    }
+    library_status_msg = "Running Pass 2 AutoDJ MIR STFT analysis...";
+    mir_indexer.start_async_indexing(*db_manager, reanalyze_all);
+}
+
+void UiState::rebuild_autodj_planner_pool() {
+    if (!db_manager) return;
+
+    std::vector<uint64_t> filter_ids;
+    const std::vector<uint64_t>* filter_ptr = nullptr;
+
+    if (autodj_source_idx == 0 && !queue_track_indices.empty()) {
+        filter_ids.reserve(queue_track_indices.size());
+        for (int idx : queue_track_indices) {
+            if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
+                filter_ids.push_back(all_tracks[idx].track_id);
+            }
+        }
+        if (filter_ids.size() >= 2) {
+            filter_ptr = &filter_ids;
+        }
+    } else if (autodj_source_idx == 2 && !filtered_track_indices.empty()) {
+        filter_ids.reserve(filtered_track_indices.size());
+        for (int idx : filtered_track_indices) {
+            if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
+                filter_ids.push_back(all_tracks[idx].track_id);
+            }
+        }
+        if (filter_ids.size() >= 2) {
+            filter_ptr = &filter_ids;
+        }
+    }
+
+    autodj_planner.rebuild_graph_from_db(*db_manager, filter_ptr);
+}
+
+void UiState::compute_autodj_next_plan(bool commit_step) {
+    if (all_tracks.empty()) return;
+
+    if (autodj_planner.nodes().empty() && db_manager) {
+        rebuild_autodj_planner_pool();
+    }
+    if (autodj_planner.nodes().empty()) return;
+
+    autodj_deck_a_track = std::clamp(autodj_deck_a_track, 0, static_cast<int>(all_tracks.size()) - 1);
+    uint64_t deck_a_tid = all_tracks[autodj_deck_a_track].track_id;
+
+    TransitionPlanResult plan = autodj_planner.plan_next_transition(deck_a_tid, commit_step, false);
+    if (!plan.valid) return;
+
+    autodj_active_template      = plan.command.template_id;
+    autodj_tracks_played_in_arc = plan.arc_step;
+
+    for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+        if (all_tracks[i].track_id == plan.command.incoming_track_id) {
+            autodj_deck_b_track = i;
+            break;
+        }
+    }
+
+    if (audio_engine && autodj_deck_b_track >= 0 && autodj_deck_b_track < static_cast<int>(all_tracks.size())) {
+        const UiTrack& next_b = all_tracks[autodj_deck_b_track];
+        audio_engine->load_deck_b(next_b.filepath, next_b.bpm, next_b.camelot_key, next_b.duration_sec);
+    }
 }
 
 void UiState::prune_library_missing_files() {
@@ -1355,6 +1437,12 @@ void UiState::tick(double dt_sec) {
     // Check if background TagLib scanner finished
     if (scanner.consume_scan_completed()) {
         reload_from_database();
+        trigger_mir_indexing(false);
+    }
+
+    // Check if background AutoDJ MIR STFT indexer finished
+    if (mir_indexer.consume_indexing_completed()) {
+        reload_from_database();
     }
 
     if (audio_engine) {
@@ -1394,12 +1482,7 @@ void UiState::tick(double dt_sec) {
             autodj_transition_progress = 0.0f;
             autodj_transition_active = false;
             autodj_deck_a_track = autodj_deck_b_track % static_cast<int>(all_tracks.size());
-            autodj_deck_b_track = (autodj_deck_b_track + 1) % static_cast<int>(all_tracks.size());
-            autodj_tracks_played_in_arc = (autodj_tracks_played_in_arc + 1) % 10;
-            if (audio_engine) {
-                const UiTrack& next_b = all_tracks[autodj_deck_b_track];
-                audio_engine->load_deck_b(next_b.filepath, next_b.bpm, next_b.camelot_key, next_b.duration_sec);
-            }
+            compute_autodj_next_plan(true);
         }
     }
 
