@@ -258,10 +258,11 @@ private:
     bool                                                 has_scheduled_cmd_    = false;
     bool                                                 transition_active_    = false;
     bool                                                 manual_override_      = false;
-    bool                                                 loop_released_        = false;
-    double                                               transition_start_sec_ = 0.0;
-    double                                               transition_dur_sec_   = 15.0;
-    uint32_t                                             overlap_beats_        = 32;
+    bool                                                 loop_released_          = false;
+    double                                               transition_start_sec_   = 0.0;
+    double                                               transition_elapsed_sec_ = 0.0;
+    double                                               transition_dur_sec_     = 15.0;
+    uint32_t                                             overlap_beats_          = 32;
 
     // Post-transition 4-bar (16-beat) recovery glide on Deck A after promotion
     bool                                                 post_glide_active_    = false;

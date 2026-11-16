@@ -347,14 +347,15 @@ void AutoDjMixer::reset() {
     if (stretcher_a_glide_) stretcher_a_glide_->reset();
     looper_.reset();
 
-    has_scheduled_cmd_     = false;
-    transition_active_     = false;
-    manual_override_       = false;
-    loop_released_         = false;
-    post_glide_active_     = false;
-    post_glide_elapsed_    = 0.0;
-    post_glide_init_cents_ = 0.0f;
-    post_glide_init_ratio_ = 1.0f;
+    has_scheduled_cmd_      = false;
+    transition_active_      = false;
+    manual_override_        = false;
+    loop_released_          = false;
+    transition_elapsed_sec_ = 0.0;
+    post_glide_active_      = false;
+    post_glide_elapsed_     = 0.0;
+    post_glide_init_cents_  = 0.0f;
+    post_glide_init_ratio_  = 1.0f;
 
     telemetry_ = AutoDjTelemetry{};
 }
@@ -377,6 +378,11 @@ void AutoDjMixer::set_deck_b_grid(float nominal_bpm,
 void AutoDjMixer::schedule_transition(const TransitionCommand& cmd,
                                       TrackDecoder& deck_b_decoder,
                                       bool engage_immediately) {
+    // Never interrupt or re-seek an already active automated transition unless explicitly forced
+    if (transition_active_ && !engage_immediately) {
+        return;
+    }
+
     scheduled_cmd_     = cmd;
     has_scheduled_cmd_ = true;
     manual_override_   = false;
@@ -421,8 +427,9 @@ void AutoDjMixer::schedule_transition(const TransitionCommand& cmd,
     telemetry_.loop_end_sec         = looper_.end_sec();
 
     if (engage_immediately) {
-        transition_active_    = true;
-        transition_start_sec_ = telemetry_.deck_a_pos_sec;
+        transition_active_             = true;
+        transition_start_sec_          = telemetry_.deck_a_pos_sec;
+        transition_elapsed_sec_        = 0.0;
         telemetry_.transition_active   = true;
         telemetry_.transition_progress = 0.0f;
     }
@@ -435,7 +442,7 @@ void AutoDjMixer::trigger_transition_now(TrackDecoder& deck_a_decoder,
     if (!has_scheduled_cmd_) {
         TransitionCommand cmd{};
         cmd.template_id        = fallback_template;
-        cmd.overlap_bars       = (fallback_template == TRANS_T4_DUB_ECHO_FREEZE_OUT) ? 2 : 8;
+        cmd.overlap_bars       = (fallback_template == TRANS_T4_DUB_ECHO_FREEZE_OUT) ? 4 : 8;
         cmd.semitone_shift     = (fallback_template == TRANS_T3_HARMONIC_PITCH_BRIDGE) ? 1 : 0;
         cmd.out_cue.timestamp_sec = cur_a;
         cmd.in_cue.timestamp_sec  = 0.0;
@@ -445,9 +452,10 @@ void AutoDjMixer::trigger_transition_now(TrackDecoder& deck_a_decoder,
         scheduled_cmd_.out_cue.timestamp_sec = cur_a;
         schedule_transition(scheduled_cmd_, deck_b_decoder, true);
     }
-    transition_start_sec_ = cur_a;
-    transition_active_    = true;
-    manual_override_      = false;
+    transition_start_sec_          = cur_a;
+    transition_elapsed_sec_        = 0.0;
+    transition_active_             = true;
+    manual_override_               = false;
     telemetry_.transition_active   = true;
     telemetry_.transition_progress = 0.0f;
 }
@@ -722,7 +730,22 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
     }
 
     if (got_a == 0) {
-        return 0;
+        // If Deck A reaches EOF while AutoDJ has Deck B ready (or mid-transition),
+        // do NOT abort and trigger track_finished_ (which would snap back to Deck A);
+        // instead keep rendering silence on Deck A for the remainder of the transition
+        // (or immediately promote Deck B if already near completion)!
+        if ((transition_active_ || autodj_enabled) && deck_b.is_open()) {
+            if (!transition_active_) {
+                transition_active_             = true;
+                transition_elapsed_sec_        = transition_dur_sec_;
+                telemetry_.transition_active   = true;
+                telemetry_.transition_progress = 1.0f;
+            }
+            std::memset(buf_a, 0, n * 2 * sizeof(float));
+            got_a = n;
+        } else {
+            return 0;
+        }
     }
 
     const double pos_a_after = deck_a.current_time_sec();
@@ -738,6 +761,7 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
         if (pos_a_after >= effective_trigger && deck_b.is_open()) {
             transition_active_             = true;
             transition_start_sec_          = pos_a_after;
+            transition_elapsed_sec_        = 0.0;
             telemetry_.transition_active   = true;
             telemetry_.transition_progress = 0.0f;
         }
@@ -758,11 +782,11 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
         return got_a;
     }
 
-    // 5. Evaluate transition progress p in [0.0, 1.0]
+    // 5. Evaluate sample-accurate transition progress p in [0.0, 1.0]
     float p = telemetry_.transition_progress;
     if (!manual_override_) {
-        double elapsed_trans = std::max(0.0, pos_a_after - transition_start_sec_);
-        p = static_cast<float>(std::clamp(elapsed_trans / std::max(0.4, transition_dur_sec_), 0.0, 1.0));
+        transition_elapsed_sec_ += static_cast<double>(got_a) / static_cast<double>(sample_rate_);
+        p = static_cast<float>(std::clamp(transition_elapsed_sec_ / std::max(0.4, transition_dur_sec_), 0.0, 1.0));
         telemetry_.transition_progress = p;
     }
 
@@ -883,6 +907,8 @@ void AutoDjMixer::on_deck_b_promoted_to_a() {
 
     // If Deck B was pitch-shifted (T3: +/- 100 cents) or time-stretched (> 0.5% delta),
     // engage the 4-bar (16-beat) post-transition recovery glide back to 0 cents / 1.0x!
+    // Swap stretcher_b_ directly into stretcher_a_glide_ so its internal phase-vocoder
+    // lookahead buffer and phase state continue seamlessly without any position jump!
     const float last_cents = telemetry_.pitch_shift_cents;
     const float last_ratio = telemetry_.time_stretch_ratio;
     if (std::fabs(last_cents) > 1.0f || std::fabs(last_ratio - 1.0f) > 0.005f) {
@@ -892,17 +918,22 @@ void AutoDjMixer::on_deck_b_promoted_to_a() {
         post_glide_dur_sec_    = std::max(2.0, 16.0 * beat_sec); // 4 bars = 16 beats
         post_glide_init_cents_ = last_cents;
         post_glide_init_ratio_ = last_ratio;
-        if (stretcher_a_glide_) {
-            stretcher_a_glide_->reset();
+        std::swap(stretcher_a_glide_, stretcher_b_);
+        if (stretcher_b_) {
+            stretcher_b_->reset();
         }
     } else {
         post_glide_active_ = false;
+        if (stretcher_b_) {
+            stretcher_b_->reset();
+        }
     }
 
     has_scheduled_cmd_              = false;
     transition_active_              = false;
     manual_override_                = false;
     loop_released_                  = false;
+    transition_elapsed_sec_         = 0.0;
     telemetry_.post_glide_active    = post_glide_active_;
     telemetry_.post_glide_progress  = 0.0f;
     telemetry_.transition_scheduled = false;

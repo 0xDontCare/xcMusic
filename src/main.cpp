@@ -214,7 +214,7 @@ int run_headless_verification() {
         if (mrec.status != 1 || mrec.beat_timestamps.size() < 8 ||
             mrec.beat_timestamps.size() != mrec.is_downbeat.size() ||
             mrec.cues.size() < 2 || mrec.camelot_key >= 24 ||
-            mrec.nominal_bpm < 85.0f || mrec.nominal_bpm > 170.0f) {
+            mrec.nominal_bpm < 85.0f || mrec.nominal_bpm > 176.0f) {
             std::fprintf(stderr, "[FAIL] Phase 5 Milestone 5.1 invalid MIR descriptor for track 0x%llx (bpm=%.1f, beats=%zu, cues=%zu).\n",
                          static_cast<unsigned long long>(mrec.track_id),
                          mrec.nominal_bpm, mrec.beat_timestamps.size(), mrec.cues.size());
@@ -477,6 +477,60 @@ int run_headless_verification() {
         }
         audio.set_autodj_enabled(false);
         audio.load_track(wav1, 124.0f, 8, 1.2, true);
+
+        // (d) Verify real lossless FLAC tracks from /home/extreme/Music (or scratch sample) if available
+        std::vector<std::string> real_flac_files;
+        const std::vector<std::string> real_music_dirs = {
+            "/home/extreme/Music",
+            "/home/extreme/.gemini/antigravity/brain/cdcd064d-1ddd-4ace-b45e-93cd58721234/scratch/music_sample"
+        };
+        for (const auto& mdir : real_music_dirs) {
+            if (!fs::exists(mdir, ec) || !fs::is_directory(mdir, ec)) continue;
+            for (const auto& entry : fs::recursive_directory_iterator(mdir, fs::directory_options::skip_permission_denied, ec)) {
+                if (entry.is_regular_file(ec) && entry.path().extension() == ".flac") {
+                    real_flac_files.push_back(entry.path().string());
+                    if (real_flac_files.size() >= 4) break;
+                }
+            }
+            if (real_flac_files.size() >= 4) break;
+        }
+
+        if (real_flac_files.size() >= 2) {
+            xcm::DatabaseManager real_db;
+            real_db.open(":memory:");
+            for (const auto& fp : real_flac_files) {
+                xcm::DbTrackRecord rec;
+                if (xcm::LibraryScanner::scan_single_file(fp, rec)) {
+                    real_db.upsert_track(rec);
+                }
+            }
+            xcm::MirIndexer real_mir;
+            size_t n_real = real_mir.analyze_pending_sync(real_db, true);
+            xcm::AutoDjPlanner real_planner;
+            real_planner.rebuild_graph_from_db(real_db);
+            auto real_tracks = real_db.load_all_tracks();
+            if (n_real < 2 || real_planner.nodes().size() < 2) {
+                std::fprintf(stderr, "[FAIL] Real FLAC library MIR indexing or graph building failed.\n");
+                return 1;
+            }
+            auto real_plan = real_planner.plan_next_transition(real_tracks[0].track_id, true, true);
+            const auto* na = real_planner.find_node(real_plan.command.outgoing_track_id);
+            const auto* nb = real_planner.find_node(real_plan.command.incoming_track_id);
+            if (!real_plan.valid || !na || !nb ||
+                (na->duration_sec - real_plan.command.out_cue.timestamp_sec) < 18.0 ||
+                real_plan.command.in_cue.timestamp_sec > 45.0) {
+                std::fprintf(stderr, "[FAIL] Real FLAC transition cue validation failed (rem_a=%.1fs, in_b=%.1fs).\n",
+                             na ? (na->duration_sec - real_plan.command.out_cue.timestamp_sec) : 0.0,
+                             real_plan.command.in_cue.timestamp_sec);
+                return 1;
+            }
+            std::printf("  [OK] Real Lossless FLAC Verification (%zu tracks: %s [%.1f BPM, %s] -> %s [%.1f BPM, %s], %s %uB)\n",
+                        n_real,
+                        na->title.c_str(), na->nominal_bpm, xcm::UiState::camelot_key_name(na->global_camelot_key),
+                        nb->title.c_str(), nb->nominal_bpm, xcm::UiState::camelot_key_name(nb->global_camelot_key),
+                        xcm::AutoDjPlanner::template_short_name(real_plan.command.template_id),
+                        real_plan.command.overlap_bars);
+        }
     }
     std::printf("  [OK] Phase 6 AutoDJ Mixing Engine (LR4 Crossover, RubberBand Sync, 5ms BeatLooper, Dub Echo, T1-T4)\n");
 
@@ -694,12 +748,77 @@ int run_headless_verification() {
     return 0;
 }
 
+int run_library_diagnostics(const std::string& folder_path) {
+    xcm::DatabaseManager db;
+    if (!db.open(":memory:")) return 1;
+    xcm::LibraryScanner scanner;
+    scanner.scan_directories_sync(db, {folder_path});
+    xcm::MirIndexer indexer;
+    indexer.analyze_pending_sync(db, true);
+
+    auto tracks = db.load_all_tracks();
+    auto analyses = db.load_all_mir_analyses();
+    std::printf("=== MIR Diagnostics for %zu tracks ===\n", tracks.size());
+    for (const auto& t : tracks) {
+        const xcm::MirTrackAnalysis* ma = nullptr;
+        for (const auto& a : analyses) {
+            if (a.track_id == t.track_id) { ma = &a; break; }
+        }
+        std::printf("Track: [%s] %s - %s (%.1fs)\n",
+                    t.album.c_str(), t.artist.c_str(), t.title.c_str(), t.duration_sec);
+        std::printf("  BPM: %.1f | Key: %s (%u) | Energy: %.3f | Vocal: %.3f | Beats: %u | Cues: %zu\n",
+                    t.nominal_bpm, xcm::UiState::camelot_key_name(t.camelot_key), t.camelot_key,
+                    t.global_energy, t.vocal_activity, t.num_beats, ma ? ma->cues.size() : 0);
+        if (ma) {
+            for (size_t c = 0; c < ma->cues.size(); ++c) {
+                const auto& cue = ma->cues[c];
+                std::printf("    Cue %2zu: %-5s @ %6.2fs (rel=%.2f, rem=%.1fs) | %2uB | Key=%s | Voc=%.2f | RMS(L/M/H)=%.3f/%.3f/%.3f\n",
+                            c, xcm::AutoDjPlanner::section_type_name(cue.type),
+                            cue.timestamp_sec,
+                            cue.timestamp_sec / std::max(1.0, t.duration_sec),
+                            t.duration_sec - cue.timestamp_sec,
+                            cue.phrase_length_bars,
+                            xcm::UiState::camelot_key_name(cue.camelot_key),
+                            cue.vocal_activity,
+                            cue.rms_low, cue.rms_mid, cue.rms_high);
+            }
+        }
+    }
+
+    xcm::AutoDjPlanner planner;
+    planner.rebuild_graph_from_db(db);
+    if (!tracks.empty()) {
+        std::printf("\n=== Sample Transition Sequence ===\n");
+        uint64_t cur_id = tracks[0].track_id;
+        for (size_t step = 0; step < std::min<size_t>(10, tracks.size()); ++step) {
+            auto plan = planner.plan_next_transition(cur_id, true, true);
+            if (!plan.valid) break;
+            const auto* na = planner.find_node(plan.command.outgoing_track_id);
+            const auto* nb = planner.find_node(plan.command.incoming_track_id);
+            std::printf("Step %zu: %s (%.1f BPM, out=%.1fs / %.1fs, rem=%.1fs) -> %s (%.1f BPM, in=%.1fs) | %s (%uB, shift=%+d, J=%.3f)\n",
+                        step + 1,
+                        na ? na->title.c_str() : "?", na ? na->nominal_bpm : 0.0f,
+                        plan.command.out_cue.timestamp_sec, na ? na->duration_sec : 0.0,
+                        (na ? na->duration_sec : 0.0) - plan.command.out_cue.timestamp_sec,
+                        nb ? nb->title.c_str() : "?", nb ? nb->nominal_bpm : 0.0f,
+                        plan.command.in_cue.timestamp_sec,
+                        xcm::AutoDjPlanner::template_short_name(plan.command.template_id),
+                        plan.command.overlap_bars, plan.command.semitone_shift, plan.command.edge_cost);
+            cur_id = plan.command.incoming_track_id;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--verify-init") == 0) {
             return run_headless_verification();
+        }
+        if (std::strcmp(argv[i], "--diagnose-library") == 0 && i + 1 < argc) {
+            return run_library_diagnostics(argv[i + 1]);
         }
     }
 

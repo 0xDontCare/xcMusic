@@ -182,9 +182,21 @@ void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr, Databas
 
         reload_from_database();
 
-        // If library is empty on initial launch and we have watched folders, start background scan
+        // If library is empty on initial launch and we have watched folders, start background scan;
+        // otherwise if any existing tracks still have pending MIR status (0), start background MIR indexing!
         if (all_tracks.empty() && !watched_folders.empty()) {
             trigger_library_rescan();
+        } else {
+            bool has_pending_mir = false;
+            for (const auto& t : all_tracks) {
+                if (t.mir_status == 0) {
+                    has_pending_mir = true;
+                    break;
+                }
+            }
+            if (has_pending_mir) {
+                trigger_mir_indexing(false);
+            }
         }
     } else {
         rebuild_library_filters();
@@ -403,17 +415,24 @@ void UiState::compute_autodj_next_plan(bool commit_step) {
         }
 
         audio_engine->schedule_autodj_transition(plan.command, false);
+        autodj_prefetch_triggered = true;
     }
 }
 
 void UiState::trigger_autodj_transition_now() {
     if (all_tracks.empty()) return;
     autodj_enabled = true;
-    if (!autodj_planner.last_plan().valid) {
+    if (!queue_track_indices.empty()) {
+        int qpos = std::clamp(active_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
+        autodj_deck_a_track = std::clamp(queue_track_indices[qpos], 0, static_cast<int>(all_tracks.size()) - 1);
+    }
+    if (!autodj_planner.last_plan().valid ||
+        autodj_planner.last_plan().command.outgoing_track_id != all_tracks[autodj_deck_a_track].track_id) {
         compute_autodj_next_plan(false);
     }
     autodj_transition_active   = true;
     autodj_transition_progress = 0.0f;
+    autodj_prefetch_triggered  = true;
     if (audio_engine) {
         audio_engine->set_autodj_enabled(true);
         audio_engine->trigger_autodj_transition_now(autodj_active_template);
@@ -1506,8 +1525,9 @@ void UiState::tick(double dt_sec) {
             if (autodj_planner.last_plan().valid && autodj_planner.last_plan().command.out_cue.timestamp_sec > 1.0) {
                 window_end = autodj_planner.last_plan().command.out_cue.timestamp_sec;
             }
-            if (autodj_enabled && !autodj_prefetch_triggered && window_end > 1.0 &&
-                elapsed_sec >= 0.5 * window_end) {
+            if (autodj_enabled && !autodj_prefetch_triggered &&
+                !autodj_transition_active && !autodj_telemetry.transition_active &&
+                window_end > 1.0 && elapsed_sec >= 0.5 * window_end) {
                 autodj_prefetch_triggered = true;
                 compute_autodj_next_plan(false);
             }
@@ -1555,10 +1575,32 @@ void UiState::tick(double dt_sec) {
             autodj_transition_active   = true;
             autodj_transition_progress = autodj_telemetry.transition_progress;
             autodj_active_template     = autodj_telemetry.active_template;
+        } else {
+            autodj_transition_active   = false;
+            autodj_transition_progress = 0.0f;
         }
 
         if (audio_engine->consume_track_finished()) {
-            if (repeat_mode == RepeatMode::One) {
+            if (autodj_enabled && !all_tracks.empty()) {
+                // If Deck A finished while AutoDJ is enabled, advance to planned Deck B track
+                autodj_deck_a_track = std::clamp(autodj_deck_b_track, 0, static_cast<int>(all_tracks.size()) - 1);
+                int found_qpos = -1;
+                for (int q = 0; q < static_cast<int>(queue_track_indices.size()); ++q) {
+                    if (queue_track_indices[q] == autodj_deck_a_track) {
+                        found_qpos = q;
+                        break;
+                    }
+                }
+                if (found_qpos >= 0) {
+                    active_queue_pos = found_qpos;
+                } else {
+                    queue_track_indices.push_back(autodj_deck_a_track);
+                    active_queue_pos = static_cast<int>(queue_track_indices.size()) - 1;
+                }
+                selected_queue_pos = active_queue_pos;
+                load_active_queue_track(true);
+                compute_autodj_next_plan(true);
+            } else if (repeat_mode == RepeatMode::One) {
                 transport_seek(0.0);
                 transport_play();
             } else {

@@ -2210,6 +2210,10 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     if (ImGui::Button(adj_online ? "[AutoDJ Engine: ONLINE]" : "[Enable AutoDJ Engine]", ImVec2(174.0f, 24.0f))) {
         state_.autodj_enabled = !state_.autodj_enabled;
         if (state_.autodj_enabled) {
+            if (!state_.queue_track_indices.empty() && !state_.all_tracks.empty()) {
+                int qpos = std::clamp(state_.active_queue_pos, 0, static_cast<int>(state_.queue_track_indices.size()) - 1);
+                state_.autodj_deck_a_track = std::clamp(state_.queue_track_indices[qpos], 0, static_cast<int>(state_.all_tracks.size()) - 1);
+            }
             state_.rebuild_autodj_planner_pool();
             state_.compute_autodj_next_plan(false);
         }

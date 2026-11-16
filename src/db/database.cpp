@@ -122,7 +122,8 @@ bool DatabaseManager::initialize_schema() {
             camelot_key     INTEGER NOT NULL DEFAULT 0,
             global_energy   REAL NOT NULL DEFAULT 0.0,
             num_beats       INTEGER NOT NULL DEFAULT 0,
-            beats_blob      BLOB
+            beats_blob      BLOB,
+            mir_version     INTEGER NOT NULL DEFAULT 2
         );
 
         CREATE TABLE IF NOT EXISTS autodj_cues (
@@ -219,6 +220,10 @@ bool DatabaseManager::initialize_schema() {
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN ui_scale_mode INTEGER NOT NULL DEFAULT 0;",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN table_column_mask INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE autodj_analysis ADD COLUMN mir_version INTEGER NOT NULL DEFAULT 1;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "UPDATE autodj_analysis SET status = 0, mir_version = 2 WHERE mir_version < 2;",
                  nullptr, nullptr, nullptr);
     return true;
 }
@@ -609,15 +614,16 @@ bool DatabaseManager::save_mir_analysis_batch(const std::vector<MirTrackAnalysis
 
     static constexpr const char* kUpsertAnalysisSql = R"SQL(
         INSERT INTO autodj_analysis (
-            track_id, status, nominal_bpm, camelot_key, global_energy, num_beats, beats_blob
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            track_id, status, nominal_bpm, camelot_key, global_energy, num_beats, beats_blob, mir_version
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 2)
         ON CONFLICT(track_id) DO UPDATE SET
             status        = excluded.status,
             nominal_bpm   = excluded.nominal_bpm,
             camelot_key   = excluded.camelot_key,
             global_energy = excluded.global_energy,
             num_beats     = excluded.num_beats,
-            beats_blob    = excluded.beats_blob;
+            beats_blob    = excluded.beats_blob,
+            mir_version   = 2;
     )SQL";
 
     static constexpr const char* kDeleteCuesSql =

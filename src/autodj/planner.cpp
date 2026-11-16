@@ -324,20 +324,22 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
         weights_.w_energy * ev.d_energy;
 
     // Section 6.1 Transition Strategy Selector (Decision Matrix T1 - T4)
+    // Scale overlap_bars at high BPMs (>= 138 BPM) so transitions are musical (12-25s) and never abrupt
+    const bool fast_tempo = (track_a.nominal_bpm >= 138.0f);
     if (ev.delta_bpm_rel > 0.06f || ev.d_key >= 1.5f) {
         ev.template_id    = TRANS_T4_DUB_ECHO_FREEZE_OUT;
-        ev.overlap_bars   = 2;
+        ev.overlap_bars   = fast_tempo ? 8 : 4;
         ev.semitone_shift = 0;
     } else if (ev.delta_bpm_rel <= 0.05f && ev.semitone_shift != 0) {
         ev.template_id    = TRANS_T3_HARMONIC_PITCH_BRIDGE;
-        ev.overlap_bars   = 8;
+        ev.overlap_bars   = fast_tempo ? 16 : 8;
     } else if (ev.delta_bpm_rel <= 0.04f && c_in.phrase_length_bars < 8) {
         ev.template_id    = TRANS_T2_INTRO_BEAT_LOOP_ROLL;
-        ev.overlap_bars   = 8;
+        ev.overlap_bars   = fast_tempo ? 16 : 8;
         ev.semitone_shift = 0;
     } else {
         ev.template_id    = TRANS_T1_PHRASE_BLEND_BASS_SWAP;
-        ev.overlap_bars   = (c_out.phrase_length_bars >= 16 && c_in.phrase_length_bars >= 16) ? 16 : 8;
+        ev.overlap_bars   = (fast_tempo || (c_out.phrase_length_bars >= 16 && c_in.phrase_length_bars >= 16)) ? 16 : 8;
         ev.semitone_shift = 0;
     }
 
@@ -351,15 +353,35 @@ CuePairEvaluation AutoDjPlanner::select_best_cue_pair(const PlannerTrackNode& tr
     std::vector<const CuePoint*> out_candidates;
     std::vector<const CuePoint*> in_candidates;
 
+    const double dur_a = std::max(1.0, track_a.duration_sec);
+    const double dur_b = std::max(1.0, track_b.duration_sec);
+    const double min_rem_a = (dur_a >= 60.0) ? 18.0 : (dur_a * 0.12);
+
     for (const auto& c : track_a.cues) {
-        if (is_out_cue_role(c.type)) out_candidates.push_back(&c);
+        double rel_a = c.timestamp_sec / dur_a;
+        double rem_a = dur_a - c.timestamp_sec;
+        float  cue_e = c.rms_low + c.rms_mid;
+        if (is_out_cue_role(c.type) && rel_a >= 0.65 && rem_a >= min_rem_a &&
+            (dur_a < 60.0 || cue_e > 1e-4f)) {
+            out_candidates.push_back(&c);
+        }
+    }
+    if (out_candidates.empty()) {
+        for (const auto& c : track_a.cues) {
+            if (is_out_cue_role(c.type) && (dur_a - c.timestamp_sec) >= min_rem_a * 0.5) {
+                out_candidates.push_back(&c);
+            }
+        }
     }
     if (out_candidates.empty() && !track_a.cues.empty()) {
         out_candidates.push_back(&track_a.cues.back());
     }
 
     for (const auto& c : track_b.cues) {
-        if (is_in_cue_role(c.type)) in_candidates.push_back(&c);
+        double rel_b = c.timestamp_sec / dur_b;
+        if (is_in_cue_role(c.type) && (dur_b < 60.0 || (rel_b <= 0.22 && c.timestamp_sec <= 42.0))) {
+            in_candidates.push_back(&c);
+        }
     }
     if (in_candidates.empty() && !track_b.cues.empty()) {
         in_candidates.push_back(&track_b.cues.front());
@@ -367,11 +389,22 @@ CuePairEvaluation AutoDjPlanner::select_best_cue_pair(const PlannerTrackNode& tr
 
     CuePairEvaluation best{};
     best.base_edge_cost = std::numeric_limits<float>::infinity();
+    float best_selection_score = std::numeric_limits<float>::infinity();
 
     for (const CuePoint* co : out_candidates) {
+        const float rel_out = static_cast<float>(co->timestamp_sec / dur_a);
+        // Prefer Out-Cues in the [0.76, 0.88] sweet spot so tracks play ~80% before mixing out
+        const float out_pos_pen = (dur_a >= 60.0) ? (0.35f * std::fabs(rel_out - 0.82f)) : 0.0f;
+
         for (const CuePoint* ci : in_candidates) {
+            const float rel_in = static_cast<float>(ci->timestamp_sec / dur_b);
+            // Prefer In-Cues near the beginning of Track B's intro/first phrase
+            const float in_pos_pen = (dur_b >= 60.0) ? (0.45f * rel_in) : 0.0f;
+
             CuePairEvaluation cand = evaluate_cue_pair(track_a, *co, track_b, *ci, arc_step);
-            if (cand.base_edge_cost < best.base_edge_cost) {
+            float sel_score = cand.base_edge_cost + out_pos_pen + in_pos_pen;
+            if (sel_score < best_selection_score) {
+                best_selection_score = sel_score;
                 best = cand;
             }
         }

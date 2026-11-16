@@ -415,14 +415,16 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
         }
 
         // 4.1.1 Sub-Band Onset Detection Function (ODF):
-        // Kick (30-200 Hz) + Snare (1.5-4 kHz) positive log-spectral flux
-        float flux_perc = 0.0f;
-        float flux_low  = 0.0f;
+        // Normalize Kick (30-200 Hz, 9 bins) and Snare (1.5-4 kHz, 117 bins) by bin count
+        // and combine with w_low = 0.65, w_high = 0.35 per AutoDJ Spec Section 4.1.1
+        float flux_kick  = 0.0f;
+        float flux_low   = 0.0f;
+        float flux_snare = 0.0f;
         for (int k = kKickBinLo; k <= kKickBinHi; ++k) {
             float cur_log = std::log1p(kGamma * mag[k]);
             float diff    = cur_log - prev_log_mag[k];
             if (diff > 0.0f) {
-                flux_perc += diff;
+                flux_kick += diff;
                 if (k <= kLowDbBinHi) {
                     flux_low += diff;
                 }
@@ -433,25 +435,16 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
             float cur_log = std::log1p(kGamma * mag[k]);
             float diff    = cur_log - prev_log_mag[k];
             if (diff > 0.0f) {
-                flux_perc += diff;
+                flux_snare += diff;
             }
             prev_log_mag[k] = cur_log;
         }
+        const float norm_kick  = flux_kick  / static_cast<float>(kKickBinHi - kKickBinLo + 1);
+        const float norm_snare = flux_snare / static_cast<float>(kSnareBinHi - kSnareBinLo + 1);
+        const float flux_perc  = 0.65f * norm_kick + 0.35f * norm_snare;
         if (f > 0) {
             odf[f]     = flux_perc;
-            odf_low[f] = flux_low;
-        }
-
-        // 12-bin Chroma
-        auto& chr = frame_chroma[f];
-        chr.fill(0.0f);
-        for (int k = 3; k <= 120; ++k) {
-            int pc = tables.bin_to_chroma[k];
-            if (pc >= 0) {
-                float w_mag = mag[k] * tables.bin_chroma_weight[k];
-                chr[pc] += w_mag;
-                global_chroma_accum[pc] += w_mag;
-            }
+            odf_low[f] = flux_low / static_cast<float>(kLowDbBinHi - kLowDbBinLo + 1);
         }
 
         // 26-band log-Mel energies (for 13-dim MFCCs)
@@ -484,8 +477,53 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
         }
         float arith_mean = v_power_sum / static_cast<float>(kVocalBinCount);
         float geom_mean  = std::exp(v_log_sum / static_cast<float>(kVocalBinCount));
+        float sfm_m      = (arith_mean > kEps) ? std::clamp(geom_mean / arith_mean, 0.0f, 1.0f) : 1.0f;
         frame_vocal_mid_power[f] = v_power_sum;
-        frame_vocal_mid_sfm[f]   = (arith_mean > kEps) ? std::clamp(geom_mean / arith_mean, 0.0f, 1.0f) : 1.0f;
+        frame_vocal_mid_sfm[f]   = sfm_m;
+
+        // 12-bin Harmonic Pitch Class Profile (HPCP) via Parabolic Spectral Peak Interpolation:
+        // Avoids linear FFT bin-spacing bias (where k * 21.53 Hz = F0 harmonics biased every song to 7B/8A!)
+        auto& chr = frame_chroma[f];
+        chr.fill(0.0f);
+        const float tonal_weight = (1.0f - sfm_m) * (1.0f - sfm_m);
+        for (int k = 6; k <= 145; ++k) {
+            float m0 = mag[k - 1];
+            float m1 = mag[k];
+            float m2 = mag[k + 1];
+            if (m1 <= m0 || m1 < m2 || m1 < 1e-4f) {
+                continue;
+            }
+            // Local background floor over +/- 4 bins to reject broadband percussion noise
+            float local_bg = 0.25f * (mag[k - 3] + mag[k - 2] + mag[k + 2] + mag[k + 3]);
+            float prom = m1 - local_bg;
+            if (prom <= 0.0f) {
+                continue;
+            }
+
+            float denom = m0 - 2.0f * m1 + m2;
+            float delta = (std::fabs(denom) > 1e-7f)
+                              ? std::clamp(0.5f * (m0 - m2) / denom, -0.5f, 0.5f)
+                              : 0.0f;
+            float exact_hz = (static_cast<float>(k) + delta) * kBinHz;
+            if (exact_hz < 120.0f || exact_hz > 3100.0f) {
+                continue;
+            }
+
+            float midi = 69.0f + 12.0f * std::log2(exact_hz / 440.0f);
+            int nearest_midi = static_cast<int>(std::round(midi));
+            float cent_dev   = midi - static_cast<float>(nearest_midi); // in [-0.5, +0.5]
+            if (std::fabs(cent_dev) > 0.45f) {
+                continue;
+            }
+
+            int pc = ((nearest_midi % 12) + 12) % 12;
+            float cos_win  = std::cos(cent_dev * 3.14159265f);
+            //Equalize 1/f spectral roll-off so mid-octave chords & melodies balance bass roots
+            float freq_eq  = std::sqrt(exact_hz / 440.0f);
+            float peak_val = std::log1p(25.0f * prom * freq_eq) * (cos_win * cos_win);
+            chr[pc] += peak_val;
+            global_chroma_accum[pc] += peak_val * tonal_weight;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -494,12 +532,14 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
     out_analysis.camelot_key = classify_krumhansl_camelot_key(global_chroma_accum.data());
 
     // -------------------------------------------------------------------------
-    // 4.1.2 ODF Local Mean Normalization & Autocorrelation Tempo (65 - 185 BPM)
+    // 4.1.2 ODF Local Mean Normalization & 4/4 Metrical Comb Tempo Estimator
     // -------------------------------------------------------------------------
     std::vector<float> odf_norm(num_stft_frames, 0.0f);
+    std::vector<float> odf_zero_mean(num_stft_frames, 0.0f);
     {
         constexpr int kLocalHalfWin = 18; // ~0.42s local adaptive threshold window
         float max_val = 0.0f;
+        double mean_accum = 0.0;
         for (size_t i = 0; i < num_stft_frames; ++i) {
             size_t lo = (i > kLocalHalfWin) ? (i - kLocalHalfWin) : 0;
             size_t hi = std::min(num_stft_frames - 1, i + kLocalHalfWin);
@@ -512,42 +552,102 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
         }
         if (max_val > 1e-6f) {
             float inv_max = 1.0f / max_val;
-            for (float& v : odf_norm) v *= inv_max;
+            for (float& v : odf_norm) {
+                v *= inv_max;
+                mean_accum += static_cast<double>(v);
+            }
+        }
+        const float global_mean = static_cast<float>(mean_accum / static_cast<double>(std::max<size_t>(1, num_stft_frames)));
+        // Apply 3-tap Hann smoothing [0.25, 0.50, 0.25] before autocorrelation so half-integer beat lags
+        // (e.g. tau = 32.5 frames @ 159 BPM or 33.5 frames @ 154.3 BPM) do not split their correlation
+        // energy 50/50 across adjacent integer bins!
+        for (size_t i = 0; i < num_stft_frames; ++i) {
+            float v0 = (i > 0) ? odf_norm[i - 1] : odf_norm[i];
+            float v1 = odf_norm[i];
+            float v2 = (i + 1 < num_stft_frames) ? odf_norm[i + 1] : odf_norm[i];
+            odf_zero_mean[i] = (0.25f * v0 + 0.50f * v1 + 0.25f * v2) - global_mean;
         }
     }
 
-    // Lag window corresponding to 65 - 185 BPM:
-    // tau = (60 * 86.1328) / BPM -> tau in [28 .. 80] frames
-    const int tau_min = static_cast<int>(std::floor((60.0 * kFrameRateHz) / 185.0)); // 27
+    // Lag window corresponding to 65 - 190 BPM, with harmonics up to 4x bar lag:
+    const int tau_min = static_cast<int>(std::floor((60.0 * kFrameRateHz) / 190.0)); // 27
     const int tau_max = static_cast<int>(std::ceil((60.0 * kFrameRateHz) / 65.0));   // 80
-    std::vector<float> acf(static_cast<size_t>(tau_max * 2 + 2), 0.0f);
+    const int max_comb_lag = tau_max * 4 + 4;
+    std::vector<float> acf(static_cast<size_t>(max_comb_lag + 1), 0.0f);
 
-    for (int tau = tau_min; tau <= tau_max * 2; ++tau) {
+    const int min_acf_lag = std::max(4, tau_min / 2);
+    for (int tau = min_acf_lag; tau <= max_comb_lag; ++tau) {
         if (static_cast<size_t>(tau) >= num_stft_frames) break;
         double sum = 0.0;
         const size_t count = num_stft_frames - static_cast<size_t>(tau);
         for (size_t n = static_cast<size_t>(tau); n < num_stft_frames; ++n) {
-            sum += static_cast<double>(odf_norm[n]) * static_cast<double>(odf_norm[n - tau]);
+            sum += static_cast<double>(odf_zero_mean[n]) * static_cast<double>(odf_zero_mean[n - tau]);
         }
-        acf[tau] = static_cast<float>(sum / static_cast<double>(std::max<size_t>(1, count)));
+        acf[tau] = std::max(0.0f, static_cast<float>(sum / static_cast<double>(std::max<size_t>(1, count))));
     }
+
+    // Evaluate 4/4 metrical comb score at lag tau (1 beat, 2 beats, 3 beats, 4 beats = 1 bar, and 1/2 beat eighth-note subdivision)
+    auto eval_comb_score = [&](int tau) noexcept -> float {
+        if (tau < min_acf_lag || tau > tau_max) return 0.0f;
+        auto peak_near = [&](int target_lag, int radius) noexcept -> float {
+            int lo = std::max(min_acf_lag, target_lag - radius);
+            int hi = std::min(max_comb_lag, target_lag + radius);
+            float best = 0.0f;
+            for (int l = lo; l <= hi; ++l) {
+                if (acf[l] > best) best = acf[l];
+            }
+            return best;
+        };
+        float c1    = peak_near(tau, 0);
+        float c2    = peak_near(tau * 2, 1);
+        float c3    = peak_near(tau * 3, 1);
+        float c4    = peak_near(tau * 4, 2);
+        float chalf = peak_near(tau / 2, 1);
+        return c1 + 0.50f * c2 + 0.15f * c3 + 0.35f * c4 + 0.25f * chalf;
+    };
 
     int   best_tau   = 43; // ~120 BPM fallback
     float best_score = -1.0f;
     for (int tau = tau_min; tau <= tau_max; ++tau) {
-        float s = acf[tau];
-        if (tau * 2 <= tau_max * 2) {
-            s += 0.45f * acf[tau * 2];
-        }
-        // Subtle log-tempo perceptual prior centered at 120 BPM (tau ~ 43.07)
+        float s = eval_comb_score(tau);
+        // Broad log-tempo perceptual prior centered at 136 BPM so both 120-135 house/rock
+        // and 150-168 eurobeat/metal compete fairly without biasing to 100-112 BPM subharmonics
         float bpm_cand = static_cast<float>((60.0 * kFrameRateHz) / static_cast<double>(tau));
-        float log_diff = std::log2(bpm_cand / 120.0f);
-        float prior    = std::exp(-0.5f * (log_diff / 0.55f) * (log_diff / 0.55f));
-        float weighted = s * (0.75f + 0.25f * prior);
+        float log_diff = std::log2(bpm_cand / 136.0f);
+        float prior    = std::exp(-0.5f * (log_diff / 0.70f) * (log_diff / 0.70f));
+        float weighted = s * (0.85f + 0.15f * prior);
         if (weighted > best_score) {
             best_score = weighted;
             best_tau   = tau;
         }
+    }
+
+    // Disambiguate 3/2 (dotted-quarter, e.g. 102-112 BPM for 153-168 BPM),
+    // 4/3 (e.g. 112-124 BPM for 150-165 BPM), and 6/5 (e.g. 132 BPM for 158.5 BPM)
+    // subharmonic traps common in Eurobeat & fast Rock/Metal:
+    {
+        const int orig_tau = best_tau;
+        const float orig_comb = eval_comb_score(orig_tau);
+        const float orig_acf  = acf[orig_tau];
+        const double ratios[3] = {2.0 / 3.0, 3.0 / 4.0, 5.0 / 6.0};
+
+        int   best_fast_tau   = orig_tau;
+        float best_fast_score = 0.0f;
+        for (double r : ratios) {
+            int c_base = static_cast<int>(std::round(static_cast<double>(orig_tau) * r));
+            for (int d = -1; d <= 1; ++d) {
+                int ct = c_base + d;
+                if (ct >= tau_min && ct <= tau_max) {
+                    float c_score = eval_comb_score(ct);
+                    if (c_score >= 0.68f * orig_comb && acf[ct] >= 0.48f * orig_acf &&
+                        c_score > best_fast_score) {
+                        best_fast_score = c_score;
+                        best_fast_tau   = ct;
+                    }
+                }
+            }
+        }
+        best_tau = best_fast_tau;
     }
 
     // Parabolic sub-frame interpolation around best_tau
@@ -564,9 +664,9 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
     }
 
     float estimated_bpm = static_cast<float>((60.0 * kFrameRateHz) / refined_tau);
-    // Fold octave ambiguities into primary range [85, 170] BPM per Section 4.1.2
-    while (estimated_bpm < 85.0f)  estimated_bpm *= 2.0f;
-    while (estimated_bpm > 170.0f) estimated_bpm *= 0.5f;
+    // Fold octave ambiguities into primary range [88, 176] BPM
+    while (estimated_bpm < 88.0f)  estimated_bpm *= 2.0f;
+    while (estimated_bpm > 176.0f) estimated_bpm *= 0.5f;
     out_analysis.nominal_bpm = std::round(estimated_bpm * 10.0f) / 10.0f;
 
     const double tau_bpm = (60.0 * kFrameRateHz) / static_cast<double>(out_analysis.nominal_bpm);
@@ -779,11 +879,53 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
     }
 
     // -------------------------------------------------------------------------
-    // 4.2.4 Cue Selection (In-Cues in first 35%, Out-Cues in final 40%)
+    // 4.2.4 Cue Selection (Audible In-Cues in first 20%, Out-Cues in 70%..89% with >= 12-bar margin)
     // -------------------------------------------------------------------------
+    float avg_beat_energy = 0.0f;
+    for (size_t b = 0; b < num_beats; ++b) {
+        avg_beat_energy += beat_rms_low[b] + beat_rms_mid[b];
+    }
+    avg_beat_energy /= static_cast<float>(std::max<size_t>(1, num_beats));
+
+    // Find first and last audible beat (ignoring silent pre-gaps and final fade-out tails)
+    size_t first_audible_beat = 0;
+    size_t last_audible_beat  = (num_beats > 0) ? (num_beats - 1) : 0;
+    const float min_audible_e = avg_beat_energy * 0.16f;
+    for (size_t b = 0; b < num_beats; ++b) {
+        if (beat_rms_low[b] + beat_rms_mid[b] >= min_audible_e) {
+            first_audible_beat = b;
+            break;
+        }
+    }
+    for (size_t b = num_beats; b > first_audible_beat; --b) {
+        if (beat_rms_low[b - 1] + beat_rms_mid[b - 1] >= min_audible_e) {
+            last_audible_beat = b - 1;
+            break;
+        }
+    }
+
+    const double total_dur_sec   = static_cast<double>(num_frames) / static_cast<double>(kSampleRate);
+    const double audible_end_sec = (last_audible_beat < out_analysis.beat_timestamps.size())
+                                       ? out_analysis.beat_timestamps[last_audible_beat]
+                                       : total_dur_sec;
+    // Reserve at least 12 bars (48 beats) or 22s before audible_end_sec on full-length tracks
+    // so an 8- or 16-bar transition never hits silence or EOF mid-crossfade!
+    const double min_out_margin_sec = (total_dur_sec >= 60.0)
+                                          ? std::max(22.0, (48.0 * 60.0) / std::max(60.0f, out_analysis.nominal_bpm))
+                                          : std::max(0.25, total_dur_sec * 0.15);
+    const double max_allowed_cue_sec = std::max(0.5, audible_end_sec - min_out_margin_sec);
+
     std::vector<size_t> downbeat_indices;
     for (size_t b = phi_star; b < num_beats; b += 4) {
-        downbeat_indices.push_back(b);
+        double t_b = out_analysis.beat_timestamps[b];
+        if (b >= first_audible_beat && t_b <= max_allowed_cue_sec) {
+            downbeat_indices.push_back(b);
+        }
+    }
+    if (downbeat_indices.empty()) {
+        for (size_t b = phi_star; b < num_beats; b += 4) {
+            downbeat_indices.push_back(b);
+        }
     }
     if (downbeat_indices.empty()) {
         downbeat_indices.push_back(0);
@@ -798,6 +940,17 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
     candidates.reserve(downbeat_indices.size());
     for (size_t k = 0; k < downbeat_indices.size(); ++k) {
         size_t b = downbeat_indices[k];
+        // Penalize downbeats whose subsequent 16 beats have very low RMS (fade-out tail)
+        size_t span_end = std::min(num_beats, b + 16);
+        float phrase_e = 0.0f;
+        for (size_t j = b; j < span_end; ++j) {
+            phrase_e += beat_rms_low[j] + beat_rms_mid[j];
+        }
+        phrase_e /= static_cast<float>(std::max<size_t>(1, span_end - b));
+        if (total_dur_sec >= 60.0 && phrase_e < avg_beat_energy * 0.22f) {
+            continue;
+        }
+
         float cur_n  = novelty[b];
         float prev_n = (k > 0) ? novelty[downbeat_indices[k - 1]] : 0.0f;
         float next_n = (k + 1 < downbeat_indices.size()) ? novelty[downbeat_indices[k + 1]] : 0.0f;
@@ -809,8 +962,7 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
     std::sort(candidates.begin(), candidates.end(),
               [](const CandidateBeat& a, const CandidateBeat& b) { return a.score > b.score; });
 
-    const double total_dur_sec = static_cast<double>(num_frames) / static_cast<double>(kSampleRate);
-    const size_t min_beat_sep  = std::min<size_t>(16, std::max<size_t>(4, num_beats / 6)); // 4 bars (16 beats)
+    const size_t min_beat_sep = std::min<size_t>(16, std::max<size_t>(4, num_beats / 6)); // 4 bars (16 beats)
 
     std::vector<size_t> selected_beats;
     auto try_add_beat = [&](size_t b_idx) {
@@ -822,26 +974,29 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
         return true;
     };
 
-    // Always try to anchor first downbeat (Intro) and an Out-Cue in the final 40%
+    // Always anchor the first audible downbeat (Intro) and the best Out-Cue in [72%, 88%] of duration
     try_add_beat(downbeat_indices.front());
+    if (downbeat_indices.size() >= 3) {
+        try_add_beat(downbeat_indices.back());
+    }
     for (const auto& cand : candidates) {
         if (selected_beats.size() >= 16) break;
         try_add_beat(cand.beat_idx);
     }
 
-    // Ensure at least one In-Cue (<= 35% duration) and one Out-Cue (>= 60% duration) exist
+    // Ensure at least one In-Cue (<= 20% duration) and one Out-Cue (>= 68% of max_allowed_cue_sec) exist
     bool has_in_cue  = false;
     bool has_out_cue = false;
     for (size_t b : selected_beats) {
-        double rel = (total_dur_sec > 0.0) ? (out_analysis.beat_timestamps[b] / total_dur_sec) : 0.0;
-        if (rel <= 0.35) has_in_cue = true;
-        if (rel >= 0.60) has_out_cue = true;
+        double t_b = out_analysis.beat_timestamps[b];
+        if (t_b <= total_dur_sec * 0.20) has_in_cue = true;
+        if (t_b >= max_allowed_cue_sec * 0.72) has_out_cue = true;
     }
     if (!has_in_cue && !downbeat_indices.empty()) {
         selected_beats.push_back(downbeat_indices.front());
     }
     if (!has_out_cue && downbeat_indices.size() >= 2) {
-        size_t out_db = downbeat_indices[std::min(downbeat_indices.size() - 1, (downbeat_indices.size() * 3) / 4)];
+        size_t out_db = downbeat_indices.back();
         if (std::find(selected_beats.begin(), selected_beats.end(), out_db) == selected_beats.end()) {
             if (selected_beats.size() >= 16) selected_beats.pop_back();
             selected_beats.push_back(out_db);
@@ -853,13 +1008,6 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
     if (selected_beats.size() > 16) {
         selected_beats.resize(16);
     }
-
-    // Compute median mid+low RMS across beats to classify SEC_DROP vs SEC_BODY/SEC_OUTRO
-    float avg_beat_energy = 0.0f;
-    for (size_t b = 0; b < num_beats; ++b) {
-        avg_beat_energy += beat_rms_low[b] + beat_rms_mid[b];
-    }
-    avg_beat_energy /= static_cast<float>(std::max<size_t>(1, num_beats));
 
     // -------------------------------------------------------------------------
     // 4.3 & 4.4 Populate CuePoint Descriptors (Vocal Activity, Key, RMS, MFCC)
@@ -918,18 +1066,19 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
         cue.camelot_key = classify_krumhansl_camelot_key(phrase_chroma.data());
 
         // 4.2.4 Structural section classification:
-        // First 35% -> In-Cues (SEC_INTRO / SEC_BODY)
-        // Final 40% -> Out-Cues (SEC_OUTRO / SEC_DROP)
+        // First 18% -> SEC_INTRO (primary In-Cues)
+        // 18% .. 70% -> SEC_BODY / SEC_DROP
+        // >= 70% (with >= 12-bar margin before audible end) -> SEC_OUTRO / late SEC_DROP (Out-Cues)
         const double rel_pos = (total_dur_sec > 0.0) ? (cue.timestamp_sec / total_dur_sec) : 0.0;
         const float  phrase_energy = cue.rms_low + cue.rms_mid;
-        if (rel_pos <= 0.35) {
-            cue.type = (idx == 0 || phrase_energy < avg_beat_energy * 0.95f) ? SEC_INTRO : SEC_BODY;
-        } else if (rel_pos >= 0.60) {
-            cue.type = (idx + 1 == selected_beats.size() || phrase_energy < avg_beat_energy * 1.05f)
-                           ? SEC_OUTRO
-                           : SEC_DROP;
+        if (idx == 0 || rel_pos <= 0.18) {
+            cue.type = SEC_INTRO;
+        } else if (idx + 1 == selected_beats.size() || cue.timestamp_sec >= max_allowed_cue_sec * 0.78 || rel_pos >= 0.72) {
+            cue.type = (phrase_energy > avg_beat_energy * 1.12f && idx + 1 < selected_beats.size())
+                           ? SEC_DROP
+                           : SEC_OUTRO;
         } else {
-            cue.type = (phrase_energy > avg_beat_energy * 1.15f) ? SEC_DROP : SEC_BODY;
+            cue.type = (phrase_energy > avg_beat_energy * 1.12f) ? SEC_DROP : SEC_BODY;
         }
 
         // 4.3 Classical Vocal Activity Detection over the 8-bar STFT window

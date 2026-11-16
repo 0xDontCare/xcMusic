@@ -13,6 +13,22 @@
 
 ## Session Log
 
+### Session 9 — 2026-11-16: AutoDJ MIR Accuracy, Cue Selection & Transition Engine Refinements
+- **Completed**:
+  1. **MIR Tempo & Subharmonic Disambiguation (`src/autodj/indexer.cpp`)**:
+     - Normalized kick ($30\text{–}200\text{ Hz}$, 9 bins) and snare ($1.5\text{–}4\text{ kHz}$, 117 bins) ODF bands by bin count before weighting ($0.65$ kick $+ 0.35$ snare) so kick drum pulses are not drowned out by high-frequency synth/guitar syncopation.
+     - Applied 3-tap Hann smoothing (`[0.25, 0.50, 0.25]`) to zero-mean ODF before autocorrelation so half-integer beat lags (e.g., $\tau = 32.5$ frames at $159\text{ BPM}$ or $33.5$ frames at $154.3\text{ BPM}$) do not lose 50% correlation energy across adjacent integer bins.
+     - Implemented 4/4 metrical bar comb scoring ($1\tau, 2\tau, 3\tau, 4\tau, \tau/2$) with $3/2$, $4/3$, and $6/5$ dotted-subharmonic disambiguation and $[88, 176]\text{ BPM}$ folding, resolving `110–112 BPM` subharmonic misdetections on `150–168 BPM` Eurobeat and Metal tracks.
+  2. **Parabolic-Interpolated Spectral Peak HPCP Chromagram (`src/autodj/indexer.cpp`)**:
+     - Replaced raw linear FFT bin summing (which biased tracks toward $f_{\text{bin}} = 21.53\text{ Hz} \approx \text{F0}$ harmonics `F-A-C` = `7B`/`8A`) with local spectral peak picking, parabolic sub-bin frequency interpolation, $1/f$ spectral tilt equalization, and $(1 - \text{SFM}_M)^2$ tonal frame weighting.
+  3. **Audible-Region Cue Selection & Tempo-Scaled Transition Lengths (`src/autodj/indexer.cpp`, `src/autodj/planner.cpp`)**:
+     - Excluded silent pre-gaps and final fade-out tails (`RMS < 16%` of average beat energy) and reserved a minimum $\ge 12\text{-bar}$ / $\ge 22\text{ s}$ audible margin before the end of full-length tracks so transitions never start in silence or hit `EOF` mid-crossfade.
+     - Constrained `In-Cues` to the first $20\%$ ($\le 42\text{ s}$) of incoming tracks and scaled `overlap_bars` at fast tempos ($\ge 138\text{ BPM}$: `16 bars` for `T1`–`T3`, `8 bars` for `T4`; $< 138\text{ BPM}$: `8 bars` for `T1`–`T3`, `4 bars` for `T4`).
+  4. **Seamless Transition Progress, EOF Handling & `RubberBand` State Handoff (`src/autodj/mixer.*`, `src/ui/ui_state.cpp`, `src/db/database.cpp`, `src/main.cpp`)**:
+     - Tracked `transition_elapsed_sec_` by rendered sample count rather than `pos_a_after - transition_start_sec_`, prevented `schedule_transition` from interrupting an active transition, and zero-padded `buf_a` if Deck A reaches `EOF` during a transition so `AudioEngine` never aborts with `track_finished_` and snaps back to Deck A.
+     - Swapped `stretcher_b_` directly into `stretcher_a_glide_` on Deck B $\to$ Deck A promotion to preserve internal phase-vocoder lookahead buffers without any jump.
+     - Added automatic SQLite `mir_version = 2` schema migration and startup pending-MIR auto-indexing, plus `--diagnose-library <dir>` and real lossless FLAC verification in `--verify-init`.
+
 ### Session 8 — 2026-11-15: Phase 6 — AutoDJ Real-Time Dual-Deck Mixing Engine
 - **Completed**:
   1. **DSP Primitives for Variable-Q Sweeping HPF & Beat-Synced Dub Echo Freeze-Out (`src/dsp/dsp_primitives.h`, `src/dsp/dsp_primitives.c`)**:
