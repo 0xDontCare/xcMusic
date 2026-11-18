@@ -125,6 +125,10 @@ public:
     bool     is_captured() const noexcept { return !loop_pcm_.empty() && loop_frames_ > 0; }
     size_t   loop_frames() const noexcept { return loop_frames_; }
     size_t   splice_frames() const noexcept { return splice_frames_; }
+    size_t   read_cursor() const noexcept { return read_cursor_; }
+    void     set_read_cursor(size_t pos) noexcept {
+        if (loop_frames_ > 0) read_cursor_ = pos % loop_frames_;
+    }
     uint32_t iteration_count() const noexcept { return iteration_count_; }
     double   start_sec() const noexcept { return start_sec_; }
     double   end_sec() const noexcept { return end_sec_; }
@@ -231,11 +235,25 @@ public:
     const BeatLooper&      looper() const noexcept { return looper_; }
 
 private:
+    void prime_stretcher(RubberBand::RubberBandStretcher* stretcher,
+                         TrackDecoder& decoder,
+                         BeatLooper* active_looper,
+                         double time_ratio,
+                         double pitch_scale,
+                         double& out_last_time_ratio,
+                         double& out_last_pitch_scale);
+
+    void engage_transition_phase_locked(double pos_a_sec,
+                                        double phi_a,
+                                        TrackDecoder& deck_b);
+
     size_t read_stretched_frames(RubberBand::RubberBandStretcher* stretcher,
                                  TrackDecoder& decoder,
-                                  BeatLooper* active_looper,
+                                 BeatLooper* active_looper,
                                  double time_ratio,
                                  double pitch_scale,
+                                 double& io_last_time_ratio,
+                                 double& io_last_pitch_scale,
                                  float* out_stereo,
                                  size_t desired_frames);
 
@@ -255,21 +273,28 @@ private:
     BeatLooper                                           looper_{};
 
     TransitionCommand                                    scheduled_cmd_{};
-    bool                                                 has_scheduled_cmd_    = false;
-    bool                                                 transition_active_    = false;
-    bool                                                 manual_override_      = false;
+    bool                                                 has_scheduled_cmd_      = false;
+    bool                                                 transition_active_      = false;
+    bool                                                 manual_override_        = false;
     bool                                                 loop_released_          = false;
     double                                               transition_start_sec_   = 0.0;
     double                                               transition_elapsed_sec_ = 0.0;
     double                                               transition_dur_sec_     = 15.0;
     uint32_t                                             overlap_beats_          = 32;
+    double                                               heard_pos_b_sec_        = 0.0;
+    float                                                smoothed_speed_ratio_   = 1.0f;
+    double                                               last_rb_b_time_ratio_   = 1.0;
+    double                                               last_rb_b_pitch_scale_  = 1.0;
+    double                                               last_rb_a_time_ratio_   = 1.0;
+    double                                               last_rb_a_pitch_scale_  = 1.0;
 
-    // Post-transition 4-bar (16-beat) recovery glide on Deck A after promotion
-    bool                                                 post_glide_active_    = false;
-    double                                               post_glide_elapsed_   = 0.0;
-    double                                               post_glide_dur_sec_   = 8.0;
-    float                                                post_glide_init_cents_ = 0.0f;
-    float                                                post_glide_init_ratio_ = 1.0f;
+    // Post-transition 4-bar (16-beat) recovery glide & seamless buffer drain on Deck A
+    bool                                                 post_glide_active_      = false;
+    bool                                                 post_glide_draining_    = false;
+    double                                               post_glide_elapsed_     = 0.0;
+    double                                               post_glide_dur_sec_     = 8.0;
+    float                                                post_glide_init_cents_  = 0.0f;
+    float                                                post_glide_init_ratio_  = 1.0f;
 
     // Pre-allocated scratch buffers for RubberBand de-interleaving
     std::vector<float>                                   rb_in_interleaved_;

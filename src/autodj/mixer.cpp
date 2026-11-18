@@ -162,14 +162,13 @@ bool BeatLooper::capture_from_stereo_buffer(const float* stereo_pcm,
     }
 
     const size_t snapped_start = find_nearest_stereo_zero_crossing(stereo_pcm, total_frames, start_frame, 64);
+    // Preserve exact beat-multiple loop_frames so repeated loops in T2 never drift off the beat grid!
     size_t snapped_end = snapped_start + loop_frames;
     if (snapped_end + splice_frames_ >= total_frames) {
         if (total_frames <= snapped_start + splice_frames_ + 512) {
             return false;
         }
         snapped_end = total_frames - splice_frames_ - 1;
-    } else {
-        snapped_end = find_nearest_stereo_zero_crossing(stereo_pcm, total_frames, snapped_end, 64);
     }
 
     if (snapped_end <= snapped_start + splice_frames_ * 2) {
@@ -304,8 +303,7 @@ bool AutoDjMixer::init(float sample_rate) {
     const RubberBand::RubberBandStretcher::Options rb_opts =
         RubberBand::RubberBandStretcher::OptionProcessRealTime |
         RubberBand::RubberBandStretcher::OptionTransientsCrisp |
-        RubberBand::RubberBandStretcher::OptionPhaseLaminar |
-        RubberBand::RubberBandStretcher::OptionPitchHighConsistency;
+        RubberBand::RubberBandStretcher::OptionPhaseLaminar;
 
     stretcher_b_ = std::make_unique<RubberBand::RubberBandStretcher>(
         static_cast<size_t>(sample_rate_), 2, rb_opts, 1.0, 1.0
@@ -352,7 +350,14 @@ void AutoDjMixer::reset() {
     manual_override_        = false;
     loop_released_          = false;
     transition_elapsed_sec_ = 0.0;
+    heard_pos_b_sec_        = 0.0;
+    smoothed_speed_ratio_   = 1.0f;
+    last_rb_b_time_ratio_   = 1.0;
+    last_rb_b_pitch_scale_  = 1.0;
+    last_rb_a_time_ratio_   = 1.0;
+    last_rb_a_pitch_scale_  = 1.0;
     post_glide_active_      = false;
+    post_glide_draining_    = false;
     post_glide_elapsed_     = 0.0;
     post_glide_init_cents_  = 0.0f;
     post_glide_init_ratio_  = 1.0f;
@@ -427,11 +432,11 @@ void AutoDjMixer::schedule_transition(const TransitionCommand& cmd,
     telemetry_.loop_end_sec         = looper_.end_sec();
 
     if (engage_immediately) {
-        transition_active_             = true;
-        transition_start_sec_          = telemetry_.deck_a_pos_sec;
-        transition_elapsed_sec_        = 0.0;
-        telemetry_.transition_active   = true;
-        telemetry_.transition_progress = 0.0f;
+        double phi_a = 0.0, dt_a = 0.48;
+        uint32_t b_idx = 0;
+        uint8_t  b_bar = 0;
+        clock_a_.evaluate(telemetry_.deck_a_pos_sec, phi_a, dt_a, b_idx, b_bar);
+        engage_transition_phase_locked(telemetry_.deck_a_pos_sec, phi_a, deck_b_decoder);
     }
 }
 
@@ -439,6 +444,7 @@ void AutoDjMixer::trigger_transition_now(TrackDecoder& deck_a_decoder,
                                          TrackDecoder& deck_b_decoder,
                                          TransitionTemplateId fallback_template) {
     double cur_a = deck_a_decoder.is_open() ? deck_a_decoder.current_time_sec() : 0.0;
+    telemetry_.deck_a_pos_sec = cur_a;
     if (!has_scheduled_cmd_) {
         TransitionCommand cmd{};
         cmd.template_id        = fallback_template;
@@ -449,15 +455,11 @@ void AutoDjMixer::trigger_transition_now(TrackDecoder& deck_a_decoder,
         cmd.in_cue.phrase_length_bars = 4;
         schedule_transition(cmd, deck_b_decoder, true);
     } else {
+        transition_active_ = false; // Allow immediate re-schedule
         scheduled_cmd_.out_cue.timestamp_sec = cur_a;
         schedule_transition(scheduled_cmd_, deck_b_decoder, true);
     }
-    transition_start_sec_          = cur_a;
-    transition_elapsed_sec_        = 0.0;
-    transition_active_             = true;
-    manual_override_               = false;
-    telemetry_.transition_active   = true;
-    telemetry_.transition_progress = 0.0f;
+    manual_override_ = false;
 }
 
 void AutoDjMixer::set_manual_override(TransitionTemplateId tpl, float progress_0_to_1, bool active) {
@@ -515,12 +517,20 @@ void AutoDjMixer::compute_template_envelope(TransitionTemplateId tpl,
     switch (tpl) {
         case TRANS_T1_PHRASE_BLEND_BASS_SWAP:
         case TRANS_T3_HARMONIC_PITCH_BRIDGE: {
+            // 3-Band Drum Clarity Contour:
+            // - Low (< 200 Hz kicks & sub-bass): 1-beat linear bass swap at p = 0.5
+            // - Mid (200 Hz - 3.5 kHz): exact equal-power cos(p*pi/2) / sin(p*pi/2) (AutoDJ Spec Section 6.2)
+            // - High (> 3.5 kHz hi-hats/cymbals): staggered crossover (Deck A hi-hats fade by p = 0.85,
+            //   Deck B hi-hats enter from p = 0.15) to avoid double-ticking hi-hat clutter
+            const float high_a = std::cos(std::clamp(cp / 0.85f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
+            const float high_b = std::sin(std::clamp((cp - 0.15f) / 0.85f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
+
             out_gain_a_low  = bass_a;
             out_gain_a_mid  = eq_a;
-            out_gain_a_high = eq_a;
+            out_gain_a_high = high_a;
             out_gain_b_low  = bass_b;
             out_gain_b_mid  = eq_b;
-            out_gain_b_high = eq_b;
+            out_gain_b_high = high_b;
             break;
         }
 
@@ -532,12 +542,15 @@ void AutoDjMixer::compute_template_envelope(TransitionTemplateId tpl,
 
             // Hold Deck A bass until loop is about to release (p = 0.65 .. 0.75)
             float t2_bass_a = (cp < 0.65f) ? 1.0f : ((cp > 0.75f) ? 0.0f : (0.75f - cp) * 10.0f);
+            const float high_a = std::cos(std::clamp(cp / 0.85f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
+            const float high_b = std::sin(std::clamp((cp - 0.15f) / 0.85f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
+
             out_gain_a_low  = t2_bass_a;
             out_gain_a_mid  = eq_a;
-            out_gain_a_high = eq_a;
+            out_gain_a_high = high_a;
             out_gain_b_low  = 1.0f - t2_bass_a;
             out_gain_b_mid  = eq_b;
-            out_gain_b_high = eq_b;
+            out_gain_b_high = high_b;
             break;
         }
 
@@ -580,20 +593,182 @@ void AutoDjMixer::compute_template_envelope(TransitionTemplateId tpl,
     }
 }
 
+void AutoDjMixer::prime_stretcher(RubberBand::RubberBandStretcher* stretcher,
+                                  TrackDecoder& decoder,
+                                  BeatLooper* active_looper,
+                                  double time_ratio,
+                                  double pitch_scale,
+                                  double& out_last_time_ratio,
+                                  double& out_last_pitch_scale) {
+    if (!stretcher) {
+        return;
+    }
+
+    const double clamped_time  = std::clamp(time_ratio, 0.5, 2.0);
+    const double clamped_pitch = std::clamp(pitch_scale, 0.5, 2.0);
+
+    stretcher->reset();
+    stretcher->setTimeRatio(clamped_time);
+    stretcher->setPitchScale(clamped_pitch);
+    out_last_time_ratio  = clamped_time;
+    out_last_pitch_scale = clamped_pitch;
+
+    // 1. Supply RubberBand's required start-pad silence frames before the first true audio frame
+    size_t pad_remaining = stretcher->getPreferredStartPad();
+    std::fill(rb_in_l_.begin(), rb_in_l_.end(), 0.0f);
+    std::fill(rb_in_r_.begin(), rb_in_r_.end(), 0.0f);
+    while (pad_remaining > 0) {
+        const size_t chunk = std::min(pad_remaining, rb_in_l_.size());
+        const float* in_ptrs[2] = {rb_in_l_.data(), rb_in_r_.data()};
+        stretcher->process(in_ptrs, chunk, false);
+        pad_remaining -= chunk;
+    }
+
+    // 2. Feed audio and discard exact getStartDelay() output frames so sample 0 of the
+    //    subsequent retrieve() call aligns with sample 0 of Deck B's target downbeat/phase
+    size_t discard_remaining = stretcher->getStartDelay();
+    constexpr size_t kFeedChunk = 256;
+    int safety_iters = 0;
+
+    while ((discard_remaining > 0 || stretcher->available() < 512) && safety_iters++ < 64) {
+        int avail = stretcher->available();
+        if (avail > 0 && discard_remaining > 0) {
+            size_t to_discard = std::min(discard_remaining,
+                                         std::min(static_cast<size_t>(avail), rb_out_l_.size()));
+            float* out_ptrs[2] = {rb_out_l_.data(), rb_out_r_.data()};
+            size_t got = stretcher->retrieve(out_ptrs, to_discard);
+            discard_remaining -= std::min(discard_remaining, got);
+            if (discard_remaining == 0 && stretcher->available() >= 512) {
+                break;
+            }
+        }
+
+        size_t in_got = 0;
+        if (active_looper && active_looper->is_captured()) {
+            active_looper->read_loop_frames(rb_in_interleaved_.data(), kFeedChunk);
+            in_got = kFeedChunk;
+        } else if (decoder.is_open()) {
+            in_got = decoder.read_stereo_frames(rb_in_interleaved_.data(), kFeedChunk);
+        }
+
+        if (in_got == 0) {
+            break;
+        }
+
+        for (size_t i = 0; i < in_got; ++i) {
+            rb_in_l_[i] = rb_in_interleaved_[2 * i];
+            rb_in_r_[i] = rb_in_interleaved_[2 * i + 1];
+        }
+        const float* in_ptrs[2] = {rb_in_l_.data(), rb_in_r_.data()};
+        stretcher->process(in_ptrs, in_got, false);
+    }
+}
+
+void AutoDjMixer::engage_transition_phase_locked(double pos_a_sec,
+                                                 double phi_a,
+                                                 TrackDecoder& deck_b) {
+    transition_active_             = true;
+    transition_start_sec_          = pos_a_sec;
+    transition_elapsed_sec_        = 0.0;
+    loop_released_                 = false;
+    telemetry_.transition_active   = true;
+    telemetry_.transition_progress = 0.0f;
+
+    const TransitionTemplateId tpl = has_scheduled_cmd_
+                                         ? scheduled_cmd_.template_id
+                                         : telemetry_.active_template;
+
+    // Compute Deck A's current fractional bar phase offset in [0.0, 4.0) beats
+    double delta_phi_a = 0.0;
+    if (phi_a > 0.0) {
+        delta_phi_a = phi_a - 4.0 * std::floor(phi_a / 4.0);
+        // If within 0.08 beats of a bar downbeat (e.g. scheduled trigger), snap to 0.0
+        if (delta_phi_a < 0.08 || delta_phi_a > 3.92) {
+            delta_phi_a = 0.0;
+        }
+    }
+
+    const double bpm_a = std::clamp(static_cast<double>(clock_a_.nominal_bpm), 60.0, 200.0);
+    const double bpm_b = std::clamp(static_cast<double>(clock_b_.nominal_bpm), 60.0, 200.0);
+    const double beat_sec_b = 60.0 / bpm_b;
+
+    const float base_speed_ratio = static_cast<float>(std::clamp(bpm_a / bpm_b, 0.92, 1.08));
+    smoothed_speed_ratio_        = base_speed_ratio;
+    double rb_time_ratio         = 1.0 / static_cast<double>(base_speed_ratio);
+    double rb_pitch_scale        = 1.0;
+
+    if (tpl == TRANS_T3_HARMONIC_PITCH_BRIDGE) {
+        int8_t st = has_scheduled_cmd_ ? scheduled_cmd_.semitone_shift : 1;
+        if (st == 0) st = 1;
+        rb_pitch_scale = std::pow(2.0, static_cast<double>(st) / 12.0);
+    }
+
+    const double base_in_sec = has_scheduled_cmd_ ? scheduled_cmd_.in_cue.timestamp_sec : 0.0;
+
+    if (tpl == TRANS_T4_DUB_ECHO_FREEZE_OUT) {
+        smoothed_speed_ratio_ = 1.0f;
+        heard_pos_b_sec_      = base_in_sec;
+        if (deck_b.is_open()) {
+            deck_b.seek_to_second(base_in_sec);
+        }
+        if (stretcher_b_) {
+            stretcher_b_->reset();
+        }
+        xcm_dub_echo_reset(&deck_a_dub_echo_);
+        return;
+    }
+
+    if (tpl == TRANS_T2_INTRO_BEAT_LOOP_ROLL && looper_.is_captured()) {
+        const size_t offset_frames = static_cast<size_t>(
+            std::max<long>(0L, std::llround(delta_phi_a * beat_sec_b * static_cast<double>(sample_rate_))));
+        looper_.set_read_cursor(offset_frames);
+        heard_pos_b_sec_ = looper_.start_sec() +
+                           static_cast<double>(looper_.read_cursor()) / static_cast<double>(sample_rate_);
+        prime_stretcher(stretcher_b_.get(), deck_b, &looper_,
+                        rb_time_ratio, 1.0,
+                        last_rb_b_time_ratio_, last_rb_b_pitch_scale_);
+    } else {
+        // Align Deck B's playback entry timestamp to Deck A's exact fractional bar phase
+        // using Deck B's own beat grid timestamps when available
+        double target_b_sec = base_in_sec + delta_phi_a * beat_sec_b;
+        if (!clock_b_.beat_timestamps.empty() && delta_phi_a > 0.0) {
+            double phi_in = 0.0, dt_in = beat_sec_b;
+            uint32_t idx_in = 0;
+            uint8_t bib_in = 0;
+            clock_b_.evaluate(base_in_sec, phi_in, dt_in, idx_in, bib_in);
+            const double target_phi_b = std::round(phi_in) + delta_phi_a;
+            const long k_b = static_cast<long>(std::floor(target_phi_b));
+            const double frac_b = target_phi_b - static_cast<double>(k_b);
+            if (k_b >= 0 && static_cast<size_t>(k_b + 1) < clock_b_.beat_timestamps.size()) {
+                const double t0 = static_cast<double>(clock_b_.beat_timestamps[static_cast<size_t>(k_b)]);
+                const double t1 = static_cast<double>(clock_b_.beat_timestamps[static_cast<size_t>(k_b + 1)]);
+                target_b_sec = t0 + frac_b * (t1 - t0);
+            }
+        }
+        if (deck_b.is_open()) {
+            deck_b.seek_to_second(target_b_sec);
+        }
+        heard_pos_b_sec_ = target_b_sec;
+        prime_stretcher(stretcher_b_.get(), deck_b, nullptr,
+                        rb_time_ratio, rb_pitch_scale,
+                        last_rb_b_time_ratio_, last_rb_b_pitch_scale_);
+    }
+}
+
 size_t AutoDjMixer::read_stretched_frames(RubberBand::RubberBandStretcher* stretcher,
                                           TrackDecoder& decoder,
                                           BeatLooper* active_looper,
                                           double time_ratio,
                                           double pitch_scale,
+                                          double& io_last_time_ratio,
+                                          double& io_last_pitch_scale,
                                           float* out_stereo,
                                           size_t desired_frames) {
     if (!out_stereo || desired_frames == 0) {
         return 0;
     }
 
-    const bool bypass_rb = (!stretcher) ||
-                           (std::fabs(time_ratio - 1.0) < 1e-3 && std::fabs(pitch_scale - 1.0) < 1e-3);
-    if (bypass_rb) {
+    if (!stretcher) {
         if (active_looper && active_looper->is_captured()) {
             active_looper->read_loop_frames(out_stereo, desired_frames);
             return desired_frames;
@@ -609,8 +784,19 @@ size_t AutoDjMixer::read_stretched_frames(RubberBand::RubberBandStretcher* stret
         return got;
     }
 
-    stretcher->setTimeRatio(std::clamp(time_ratio, 0.5, 2.0));
-    stretcher->setPitchScale(std::clamp(pitch_scale, 0.5, 2.0));
+    const double clamped_time  = std::clamp(time_ratio, 0.5, 2.0);
+    const double clamped_pitch = std::clamp(pitch_scale, 0.5, 2.0);
+
+    // Deadband filter on ratio updates (> 0.06% change) so RubberBand's internal
+    // phase-vocoder resampler is not reconfigured on every 256-sample block
+    if (std::fabs(clamped_time - io_last_time_ratio) > 0.0006) {
+        stretcher->setTimeRatio(clamped_time);
+        io_last_time_ratio = clamped_time;
+    }
+    if (std::fabs(clamped_pitch - io_last_pitch_scale) > 0.0006) {
+        stretcher->setPitchScale(clamped_pitch);
+        io_last_pitch_scale = clamped_pitch;
+    }
 
     size_t produced = 0;
     constexpr size_t kFeedChunk = 256;
@@ -680,14 +866,24 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
     float buf_b[kMaxBlock * 2] = {0.0f};
 
     // 1. Evaluate Master Fractional Beat Clock on Deck A
-    const double pos_a_before = deck_a.current_time_sec();
+    //    Account for any frames still buffered inside stretcher_a_glide_ during post-glide/drain
+    double buffered_a_sec = 0.0;
+    if ((post_glide_active_ || post_glide_draining_) && stretcher_a_glide_) {
+        int avail = stretcher_a_glide_->available();
+        if (avail > 0) {
+            buffered_a_sec = static_cast<double>(avail) / static_cast<double>(sample_rate_);
+        }
+    }
+    const double pos_a_before = std::max(0.0, deck_a.current_time_sec() - buffered_a_sec);
     double phi_a = 0.0;
     double dt_a  = 0.48;
     uint32_t beat_idx_a = 0;
     uint8_t  beat_in_bar_a = 0;
     clock_a_.evaluate(pos_a_before, phi_a, dt_a, beat_idx_a, beat_in_bar_a);
 
-    const float inst_bpm_a = static_cast<float>(60.0 / std::max(0.20, dt_a));
+    const float inst_bpm_a = clock_a_.nominal_bpm > 1.0f
+                                 ? clock_a_.nominal_bpm
+                                 : static_cast<float>(60.0 / std::max(0.20, dt_a));
     telemetry_.autodj_enabled     = autodj_enabled;
     telemetry_.deck_a_pos_sec     = pos_a_before;
     telemetry_.fractional_beat    = phi_a;
@@ -697,7 +893,7 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
     telemetry_.deck_a_bpm         = inst_bpm_a;
     telemetry_.master_bpm         = inst_bpm_a;
 
-    // 2. Read Deck A PCM (or through post-transition 4-bar pitch/tempo recovery glide)
+    // 2. Read Deck A PCM (or through post-transition 4-bar pitch/tempo recovery glide + seamless drain)
     size_t got_a = 0;
     if (post_glide_active_) {
         const double block_sec = static_cast<double>(n) / static_cast<double>(sample_rate_);
@@ -709,7 +905,10 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
         double rb_time_ratio  = 1.0 / std::clamp(static_cast<double>(cur_ratio), 0.85, 1.15);
         double rb_pitch_scale = std::pow(2.0, static_cast<double>(cur_cents) / 1200.0);
 
-        got_a = read_stretched_frames(stretcher_a_glide_.get(), deck_a, nullptr, rb_time_ratio, rb_pitch_scale, buf_a, n);
+        got_a = read_stretched_frames(stretcher_a_glide_.get(), deck_a, nullptr,
+                                      rb_time_ratio, rb_pitch_scale,
+                                      last_rb_a_time_ratio_, last_rb_a_pitch_scale_,
+                                      buf_a, n);
 
         telemetry_.post_glide_active   = true;
         telemetry_.post_glide_progress = g_prog;
@@ -722,7 +921,52 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
             telemetry_.post_glide_progress = 0.0f;
             telemetry_.pitch_shift_cents   = 0.0f;
             telemetry_.time_stretch_ratio  = 1.0f;
+
+            // Flush stretcher_a_glide_'s internal analysis window with final = true so every
+            // sample already read from deck_a is drained seamlessly before direct decoder reads
+            if (stretcher_a_glide_) {
+                stretcher_a_glide_->setTimeRatio(1.0);
+                stretcher_a_glide_->setPitchScale(1.0);
+                last_rb_a_time_ratio_  = 1.0;
+                last_rb_a_pitch_scale_ = 1.0;
+                const float* in_ptrs[2] = {rb_in_l_.data(), rb_in_r_.data()};
+                stretcher_a_glide_->process(in_ptrs, 0, true);
+                post_glide_draining_ = (stretcher_a_glide_->available() > 0);
+            }
         }
+    } else if (post_glide_draining_ && stretcher_a_glide_) {
+        int avail = stretcher_a_glide_->available();
+        if (avail > 0) {
+            size_t to_get = std::min(n, std::min(static_cast<size_t>(avail), rb_out_l_.size()));
+            float* out_ptrs[2] = {rb_out_l_.data(), rb_out_r_.data()};
+            size_t drained = stretcher_a_glide_->retrieve(out_ptrs, to_get);
+            for (size_t i = 0; i < drained; ++i) {
+                buf_a[2 * i]     = rb_out_l_[i];
+                buf_a[2 * i + 1] = rb_out_r_[i];
+            }
+            got_a = drained;
+        }
+        if (got_a < n) {
+            // Stretcher output buffer is now completely drained; fill remainder directly from deck_a
+            post_glide_draining_ = false;
+            stretcher_a_glide_->reset();
+            size_t rem = n - got_a;
+            size_t direct_got = deck_a.read_stereo_frames(&buf_a[got_a * 2], rem);
+            // Smooth 16-sample micro-splice at the handover boundary if needed
+            if (got_a > 0 && direct_got > 0) {
+                const float prev_l = buf_a[(got_a - 1) * 2];
+                const float prev_r = buf_a[(got_a - 1) * 2 + 1];
+                const size_t ramp = std::min<size_t>(16, direct_got);
+                for (size_t i = 0; i < ramp; ++i) {
+                    const float a = static_cast<float>(i + 1) / static_cast<float>(ramp + 1);
+                    buf_a[(got_a + i) * 2]     = (1.0f - a) * prev_l + a * buf_a[(got_a + i) * 2];
+                    buf_a[(got_a + i) * 2 + 1] = (1.0f - a) * prev_r + a * buf_a[(got_a + i) * 2 + 1];
+                }
+            }
+            got_a += direct_got;
+        }
+        telemetry_.post_glide_active   = false;
+        telemetry_.post_glide_progress = 0.0f;
     } else {
         got_a = deck_a.read_stereo_frames(buf_a, n);
         telemetry_.post_glide_active   = false;
@@ -736,9 +980,8 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
         // (or immediately promote Deck B if already near completion)!
         if ((transition_active_ || autodj_enabled) && deck_b.is_open()) {
             if (!transition_active_) {
-                transition_active_             = true;
+                engage_transition_phase_locked(pos_a_before, phi_a, deck_b);
                 transition_elapsed_sec_        = transition_dur_sec_;
-                telemetry_.transition_active   = true;
                 telemetry_.transition_progress = 1.0f;
             }
             std::memset(buf_a, 0, n * 2 * sizeof(float));
@@ -748,7 +991,7 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
         }
     }
 
-    const double pos_a_after = deck_a.current_time_sec();
+    const double pos_a_after = std::max(0.0, deck_a.current_time_sec() - buffered_a_sec);
     telemetry_.deck_a_pos_sec = pos_a_after;
 
     // 3. Check if scheduled AutoDJ transition should auto-engage at out_cue.timestamp_sec
@@ -759,11 +1002,7 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
                                              ? trigger_sec
                                              : fallback_trigger;
         if (pos_a_after >= effective_trigger && deck_b.is_open()) {
-            transition_active_             = true;
-            transition_start_sec_          = pos_a_after;
-            transition_elapsed_sec_        = 0.0;
-            telemetry_.transition_active   = true;
-            telemetry_.transition_progress = 0.0f;
+            engage_transition_phase_locked(pos_a_after, phi_a, deck_b);
         }
     }
 
@@ -784,8 +1023,9 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
 
     // 5. Evaluate sample-accurate transition progress p in [0.0, 1.0]
     float p = telemetry_.transition_progress;
+    const double block_dur_sec = static_cast<double>(got_a) / static_cast<double>(sample_rate_);
     if (!manual_override_) {
-        transition_elapsed_sec_ += static_cast<double>(got_a) / static_cast<double>(sample_rate_);
+        transition_elapsed_sec_ += block_dur_sec;
         p = static_cast<float>(std::clamp(transition_elapsed_sec_ / std::max(0.4, transition_dur_sec_), 0.0, 1.0));
         telemetry_.transition_progress = p;
     }
@@ -794,21 +1034,31 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
                                          ? telemetry_.active_template
                                          : (has_scheduled_cmd_ ? scheduled_cmd_.template_id : telemetry_.active_template);
 
-    // 6. Evaluate Deck B Beat Clock & Instantaneous Time-Stretch Ratio R_time(k)
-    const double pos_b = (tpl == TRANS_T2_INTRO_BEAT_LOOP_ROLL && looper_.is_captured() && !loop_released_)
-                             ? looper_.start_sec()
-                             : deck_b.current_time_sec();
+    // 6. Continuous Beat-Phase PLL Servo & Smoothed Time-Stretch Ratio
+    //    Anchor base speed ratio to stable nominal global BPMs and apply a proportional
+    //    beat-phase lock loop (PLL) on wrapped beat phase error e_phi = wrap(phi_A - phi_B)
+    //    so Deck A and Deck B drum transients stay tightly locked throughout the transition.
+    const double bpm_a = std::clamp(static_cast<double>(clock_a_.nominal_bpm), 60.0, 200.0);
+    const double bpm_b = std::clamp(static_cast<double>(clock_b_.nominal_bpm), 60.0, 200.0);
+    const float base_speed_ratio = static_cast<float>(std::clamp(bpm_a / bpm_b, 0.92, 1.08));
+
     double phi_b = 0.0;
-    double dt_b  = 0.48;
+    double dt_b  = 60.0 / bpm_b;
     uint32_t beat_idx_b = 0;
     uint8_t  beat_in_bar_b = 0;
-    clock_b_.evaluate(pos_b, phi_b, dt_b, beat_idx_b, beat_in_bar_b);
+    clock_b_.evaluate(heard_pos_b_sec_, phi_b, dt_b, beat_idx_b, beat_in_bar_b);
 
-    // Per AutoDJ Spec Section 6.2:
-    //   R_time(k) = (t_{B,beat}(k+1) - t_{B,beat}(k)) / (t_{A,beat}(k+1) - t_{A,beat}(k)) = dt_B / dt_A
-    float speed_ratio = static_cast<float>(std::clamp(dt_b / std::max(0.20, dt_a), 0.92, 1.08));
-    double rb_time_ratio = std::clamp(dt_a / std::max(0.20, dt_b), 0.92, 1.08);
-    float pitch_cents = 0.0f;
+    // Wrapped beat-phase error in [-0.5, +0.5] beats: positive means Deck A is ahead of Deck B
+    const double raw_phase_diff = phi_a - phi_b;
+    const double beat_phase_err = raw_phase_diff - std::round(raw_phase_diff);
+    const float target_speed_ratio = static_cast<float>(
+        std::clamp(static_cast<double>(base_speed_ratio) * (1.0 + 0.045 * beat_phase_err), 0.92, 1.08));
+
+    smoothed_speed_ratio_ = 0.90f * smoothed_speed_ratio_ + 0.10f * target_speed_ratio;
+
+    float speed_ratio     = smoothed_speed_ratio_;
+    double rb_time_ratio  = std::clamp(1.0 / static_cast<double>(speed_ratio), 0.92, 1.08);
+    float pitch_cents     = 0.0f;
     double rb_pitch_scale = 1.0;
 
     if (tpl == TRANS_T3_HARMONIC_PITCH_BRIDGE) {
@@ -831,14 +1081,41 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
             active_looper = &looper_;
         } else if (!loop_released_) {
             loop_released_ = true;
+            // Seek deck_b to the exact fractional loop cursor timestamp so releasing the
+            // loop at p = 0.75 preserves 100% beat phase continuity into the track!
+            const double release_sec = looper_.start_sec() +
+                                       static_cast<double>(looper_.read_cursor()) / static_cast<double>(sample_rate_);
+            if (deck_b.is_open()) {
+                deck_b.seek_to_second(release_sec);
+            }
+            heard_pos_b_sec_ = release_sec;
         }
     }
 
-    if (tpl == TRANS_T4_DUB_ECHO_FREEZE_OUT && p < 0.5f) {
-        // Hold Deck B poised at c_in until the freeze-out downbeat at p = 0.5
-        std::memset(buf_b, 0, got_a * 2 * sizeof(float));
+    if (tpl == TRANS_T4_DUB_ECHO_FREEZE_OUT) {
+        if (p < 0.5f) {
+            // Hold Deck B poised at c_in until the freeze-out downbeat at p = 0.5
+            std::memset(buf_b, 0, got_a * 2 * sizeof(float));
+        } else {
+            // Unstretched direct drop on the downbeat
+            read_stretched_frames(nullptr, deck_b, nullptr,
+                                  1.0, 1.0,
+                                  last_rb_b_time_ratio_, last_rb_b_pitch_scale_,
+                                  buf_b, got_a);
+            heard_pos_b_sec_ += block_dur_sec;
+        }
     } else {
-        read_stretched_frames(stretcher_b_.get(), deck_b, active_looper, rb_time_ratio, rb_pitch_scale, buf_b, got_a);
+        read_stretched_frames(stretcher_b_.get(), deck_b, active_looper,
+                              rb_time_ratio, rb_pitch_scale,
+                              last_rb_b_time_ratio_, last_rb_b_pitch_scale_,
+                              buf_b, got_a);
+        heard_pos_b_sec_ += block_dur_sec * static_cast<double>(speed_ratio);
+        if (active_looper != nullptr) {
+            const double loop_dur = std::max(0.1, active_looper->end_sec() - active_looper->start_sec());
+            while (heard_pos_b_sec_ >= active_looper->end_sec()) {
+                heard_pos_b_sec_ -= loop_dur;
+            }
+        }
     }
 
     // 8. Compute template envelope gains, HPF cutoff, and Dub Echo parameters
@@ -859,7 +1136,7 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
 
     if (tpl == TRANS_T4_DUB_ECHO_FREEZE_OUT) {
         // 3/4 beat delay time synced to Deck A's BPM
-        float delay_3_4_beat_sec = static_cast<float>(0.75 * dt_a);
+        float delay_3_4_beat_sec = static_cast<float>(0.75 * (60.0 / bpm_a));
         xcm_dub_echo_process_stereo(&deck_a_dub_echo_, buf_a, got_a,
                                     delay_3_4_beat_sec, echo_fb, hpf_hz, echo_dry, echo_wet);
     }
@@ -875,8 +1152,8 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
     // 11. Update live telemetry snapshot
     telemetry_.transition_active    = true;
     telemetry_.active_template      = tpl;
-    telemetry_.deck_b_pos_sec       = (active_looper != nullptr) ? active_looper->start_sec() : deck_b.current_time_sec();
-    telemetry_.deck_b_bpm           = static_cast<float>(60.0 / std::max(0.20, dt_b));
+    telemetry_.deck_b_pos_sec       = heard_pos_b_sec_;
+    telemetry_.deck_b_bpm           = static_cast<float>(bpm_b);
     telemetry_.time_stretch_ratio   = speed_ratio;
     telemetry_.pitch_shift_cents    = pitch_cents;
     telemetry_.active_hpf_cutoff_hz = hpf_hz;
@@ -899,31 +1176,50 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
 
 void AutoDjMixer::on_deck_b_promoted_to_a() {
     // Transfer Deck B's beat grid and LR4 filter state to Deck A
-    clock_a_ = clock_b_;
+    clock_a_   = clock_b_;
     deck_a_xo_ = deck_b_xo_;
     xcm_lr4_reset(&deck_b_xo_);
     xcm_dub_echo_reset(&deck_a_dub_echo_);
     looper_.reset();
 
-    // If Deck B was pitch-shifted (T3: +/- 100 cents) or time-stretched (> 0.5% delta),
-    // engage the 4-bar (16-beat) post-transition recovery glide back to 0 cents / 1.0x!
-    // Swap stretcher_b_ directly into stretcher_a_glide_ so its internal phase-vocoder
-    // lookahead buffer and phase state continue seamlessly without any position jump!
+    const TransitionTemplateId finished_tpl = telemetry_.active_template;
     const float last_cents = telemetry_.pitch_shift_cents;
     const float last_ratio = telemetry_.time_stretch_ratio;
-    if (std::fabs(last_cents) > 1.0f || std::fabs(last_ratio - 1.0f) > 0.005f) {
-        post_glide_active_     = true;
-        post_glide_elapsed_    = 0.0;
-        double beat_sec        = 60.0 / std::clamp(static_cast<double>(clock_a_.nominal_bpm), 60.0, 200.0);
-        post_glide_dur_sec_    = std::max(2.0, 16.0 * beat_sec); // 4 bars = 16 beats
-        post_glide_init_cents_ = last_cents;
-        post_glide_init_ratio_ = last_ratio;
+
+    // For T1, T2, and T3, Deck B was processed through stretcher_b_, which still holds
+    // pre-fed frames in its internal phase-vocoder pipeline. Always swap stretcher_b_ into
+    // stretcher_a_glide_ so we either:
+    //  (a) glide pitch/tempo smoothly back to 0 cents / 1.0x over 4 bars and then drain, OR
+    //  (b) flush and drain stretcher_a_glide_ immediately when ratio is already ~1.0x.
+    if (finished_tpl != TRANS_T4_DUB_ECHO_FREEZE_OUT && stretcher_b_) {
         std::swap(stretcher_a_glide_, stretcher_b_);
-        if (stretcher_b_) {
-            stretcher_b_->reset();
+        last_rb_a_time_ratio_  = last_rb_b_time_ratio_;
+        last_rb_a_pitch_scale_ = last_rb_b_pitch_scale_;
+        stretcher_b_->reset();
+        last_rb_b_time_ratio_  = 1.0;
+        last_rb_b_pitch_scale_ = 1.0;
+
+        if (std::fabs(last_cents) > 1.0f || std::fabs(last_ratio - 1.0f) > 0.003f) {
+            post_glide_active_     = true;
+            post_glide_draining_   = false;
+            post_glide_elapsed_    = 0.0;
+            double beat_sec        = 60.0 / std::clamp(static_cast<double>(clock_a_.nominal_bpm), 60.0, 200.0);
+            post_glide_dur_sec_    = std::max(2.0, 16.0 * beat_sec); // 4 bars = 16 beats
+            post_glide_init_cents_ = last_cents;
+            post_glide_init_ratio_ = last_ratio;
+        } else {
+            post_glide_active_ = false;
+            stretcher_a_glide_->setTimeRatio(1.0);
+            stretcher_a_glide_->setPitchScale(1.0);
+            last_rb_a_time_ratio_  = 1.0;
+            last_rb_a_pitch_scale_ = 1.0;
+            const float* in_ptrs[2] = {rb_in_l_.data(), rb_in_r_.data()};
+            stretcher_a_glide_->process(in_ptrs, 0, true);
+            post_glide_draining_ = (stretcher_a_glide_->available() > 0);
         }
     } else {
-        post_glide_active_ = false;
+        post_glide_active_   = false;
+        post_glide_draining_ = false;
         if (stretcher_b_) {
             stretcher_b_->reset();
         }

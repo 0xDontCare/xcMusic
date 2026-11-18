@@ -253,13 +253,14 @@ float AutoDjPlanner::compute_harmonic_distance(uint8_t key_a,
         return 0.15f;
     }
 
-    // 3. +-1 semitone shift (dk == +-7 mod 12 on the circle of fifths):
+    // 3. +-1 semitone shift (circle-of-fifths transposition):
     //    Shifting B by +1 semitone advances its Camelot index by +7 (mod 12).
     //    Shifting B by -1 semitone advances its Camelot index by +5 == -7 (mod 12).
-    if (dk == 7 || dk == 5) {
+    //    - dk == 5 (+1 st -> 0) or dk == 7 (-1 st -> 0): exact key lock after +-1 semitone shift
+    //    - dk == 4 (+1 st -> 11) or dk == 8 (-1 st -> 1): adjacent fifth lock after +-1 semitone shift
+    if (dk == 7 || dk == 5 || (mode_a == mode_b && (dk == 4 || dk == 8))) {
         if (out_semitone_shift) {
-            // If num_b is +7 ahead of num_a, shifting B down by -1 semitone (-7 steps) aligns it with A
-            *out_semitone_shift = (dk == 7) ? -1 : +1;
+            *out_semitone_shift = (dk == 7 || dk == 8) ? -1 : +1;
         }
         return 0.35f;
     }
@@ -323,17 +324,35 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
         weights_.w_timbre * ev.d_timbre +
         weights_.w_energy * ev.d_energy;
 
+    // If local cue keys happened to match without pitch shift, also check global track Camelot keys
+    // so tracks whose overall keys sit +-1 semitone apart can utilize T3 Harmonic Pitch Bridge
+    if (ev.semitone_shift == 0) {
+        int8_t global_st = 0;
+        float g_dkey = compute_harmonic_distance(track_a.global_camelot_key, track_b.global_camelot_key,
+                                                 track_a.nominal_bpm, track_b.nominal_bpm,
+                                                 &global_st);
+        if (global_st != 0 && g_dkey <= 0.35f && ev.d_key > 0.0f) {
+            ev.semitone_shift = global_st;
+        }
+    }
+
     // Section 6.1 Transition Strategy Selector (Decision Matrix T1 - T4)
     // Scale overlap_bars at high BPMs (>= 138 BPM) so transitions are musical (12-25s) and never abrupt
     const bool fast_tempo = (track_a.nominal_bpm >= 138.0f);
-    if (ev.delta_bpm_rel > 0.06f || ev.d_key >= 1.5f) {
+    const bool vocal_clash_escape = (c_out.type == SEC_DROP &&
+                                     c_out.vocal_activity > 0.80f &&
+                                     c_in.vocal_activity > 0.80f);
+    const bool drop_turnaround    = ((arc_step % 5 == 4) && ev.delta_bpm_rel > 0.022f);
+
+    if (ev.delta_bpm_rel > 0.055f || ev.d_key >= 1.2f || vocal_clash_escape || drop_turnaround) {
         ev.template_id    = TRANS_T4_DUB_ECHO_FREEZE_OUT;
         ev.overlap_bars   = fast_tempo ? 8 : 4;
         ev.semitone_shift = 0;
-    } else if (ev.delta_bpm_rel <= 0.05f && ev.semitone_shift != 0) {
+    } else if (ev.delta_bpm_rel <= 0.055f && ev.semitone_shift != 0) {
         ev.template_id    = TRANS_T3_HARMONIC_PITCH_BRIDGE;
         ev.overlap_bars   = fast_tempo ? 16 : 8;
-    } else if (ev.delta_bpm_rel <= 0.04f && c_in.phrase_length_bars < 8) {
+    } else if (ev.delta_bpm_rel <= 0.045f &&
+               (c_in.phrase_length_bars < 8 || (c_in.type == SEC_INTRO && (arc_step % 3 == 1)))) {
         ev.template_id    = TRANS_T2_INTRO_BEAT_LOOP_ROLL;
         ev.overlap_bars   = fast_tempo ? 16 : 8;
         ev.semitone_shift = 0;

@@ -139,6 +139,8 @@ private:
     FftAnalyzer           fft_analyzer_{};
 
     mutable std::mutex    deck_mutex_;
+    mutable std::mutex    telemetry_mutex_;
+    AutoDjTelemetry       cached_telemetry_{};
     TrackDecoder          deck_a_;
     TrackDecoder          deck_b_;
     std::string           last_error_;

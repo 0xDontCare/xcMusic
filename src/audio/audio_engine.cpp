@@ -153,6 +153,10 @@ bool AudioEngine::load_track(const std::string& filepath,
     last_error_.clear();
     autodj_mixer_.reset();
     autodj_mixer_.set_deck_a_grid(nominal_bpm, {}, {});
+    {
+        std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+        cached_telemetry_ = autodj_mixer_.telemetry();
+    }
     xcm_spsc_clear(&master_ring_);
     playback_pos_sec_.store(0.0, std::memory_order_relaxed);
     track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
@@ -171,12 +175,21 @@ bool AudioEngine::load_deck_b(const std::string& filepath,
                               float nominal_bpm,
                               uint8_t /*camelot_key*/,
                               double /*duration_hint_sec*/) {
-    std::lock_guard<std::mutex> lock(deck_mutex_);
-    bool ok = deck_b_.open(filepath, static_cast<uint32_t>(sample_rate_));
-    if (ok) {
-        autodj_mixer_.set_deck_b_grid(nominal_bpm, {}, {});
+    // Decode file header outside deck_mutex_ so active real-time DSP rendering on Deck A
+    // (including post-transition pitch/tempo recovery glide) is never blocked on disk I/O
+    TrackDecoder temp_decoder;
+    bool ok = temp_decoder.open(filepath, static_cast<uint32_t>(sample_rate_));
+    if (!ok) {
+        return false;
     }
-    return ok;
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    deck_b_ = std::move(temp_decoder);
+    autodj_mixer_.set_deck_b_grid(nominal_bpm, {}, {});
+    {
+        std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+        cached_telemetry_ = autodj_mixer_.telemetry();
+    }
+    return true;
 }
 
 void AudioEngine::set_deck_a_beat_grid(float nominal_bpm,
@@ -184,6 +197,8 @@ void AudioEngine::set_deck_a_beat_grid(float nominal_bpm,
                                        const std::vector<uint8_t>& downbeats) {
     std::lock_guard<std::mutex> lock(deck_mutex_);
     autodj_mixer_.set_deck_a_grid(nominal_bpm, beats, downbeats);
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    cached_telemetry_ = autodj_mixer_.telemetry();
 }
 
 void AudioEngine::set_deck_b_beat_grid(float nominal_bpm,
@@ -191,17 +206,23 @@ void AudioEngine::set_deck_b_beat_grid(float nominal_bpm,
                                        const std::vector<uint8_t>& downbeats) {
     std::lock_guard<std::mutex> lock(deck_mutex_);
     autodj_mixer_.set_deck_b_grid(nominal_bpm, beats, downbeats);
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    cached_telemetry_ = autodj_mixer_.telemetry();
 }
 
 void AudioEngine::schedule_autodj_transition(const TransitionCommand& cmd, bool engage_immediately) {
     std::lock_guard<std::mutex> lock(deck_mutex_);
     autodj_mixer_.schedule_transition(cmd, deck_b_, engage_immediately);
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    cached_telemetry_ = autodj_mixer_.telemetry();
 }
 
 void AudioEngine::trigger_autodj_transition_now(TransitionTemplateId fallback_tpl) {
     std::lock_guard<std::mutex> lock(deck_mutex_);
     autodj_enabled_.store(true, std::memory_order_relaxed);
     autodj_mixer_.trigger_transition_now(deck_a_, deck_b_, fallback_tpl);
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    cached_telemetry_ = autodj_mixer_.telemetry();
 }
 
 void AudioEngine::set_autodj_manual_override(TransitionTemplateId tpl, float progress_0_to_1, bool active) {
@@ -209,11 +230,13 @@ void AudioEngine::set_autodj_manual_override(TransitionTemplateId tpl, float pro
     crossfade_pos_.store(std::clamp(progress_0_to_1, 0.0f, 1.0f), std::memory_order_relaxed);
     crossfade_active_.store(active, std::memory_order_relaxed);
     autodj_mixer_.set_manual_override(tpl, progress_0_to_1, active);
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    cached_telemetry_ = autodj_mixer_.telemetry();
 }
 
 AutoDjTelemetry AudioEngine::autodj_telemetry() const {
-    std::lock_guard<std::mutex> lock(deck_mutex_);
-    return autodj_mixer_.telemetry();
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    return cached_telemetry_;
 }
 
 void AudioEngine::set_playing(bool play) {
@@ -312,12 +335,17 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
             deck_a_ = std::move(deck_b_);
             autodj_mixer_.on_deck_b_promoted_to_a();
             track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
-            playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
+            playback_pos_sec_.store(autodj_mixer_.telemetry().deck_a_pos_sec, std::memory_order_relaxed);
             crossfade_pos_.store(0.0f, std::memory_order_relaxed);
             crossfade_active_.store(false, std::memory_order_relaxed);
             autodj_transition_completed_.store(true, std::memory_order_release);
         } else if (!pending_stop_reset_.load(std::memory_order_relaxed)) {
-            playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
+            playback_pos_sec_.store(autodj_mixer_.telemetry().deck_a_pos_sec, std::memory_order_relaxed);
+        }
+
+        {
+            std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+            cached_telemetry_ = autodj_mixer_.telemetry();
         }
 
         if (got_a == 0) {
@@ -377,7 +405,8 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
 }
 
 void AudioEngine::dsp_worker_loop() {
-    constexpr size_t kBlockFrames = 256;
+    constexpr size_t kBlockFrames = 512;
+    constexpr size_t kTargetQueuedFrames = 8192; // ~185 ms headroom at 44.1 kHz
     const auto block_duration = std::chrono::microseconds(
         static_cast<int64_t>((static_cast<double>(kBlockFrames) / sample_rate_) * 1e6)
     );
@@ -390,11 +419,19 @@ void AudioEngine::dsp_worker_loop() {
         }
 
         if (has_hw_device_.load(std::memory_order_relaxed)) {
-            // Keep roughly 2048 frames (~46 ms) queued in master_ring_ for the RT callback
-            if (xcm_spsc_available_read(&master_ring_) < 2048) {
-                render_dsp_block(kBlockFrames);
-            } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            // Burst-fill master_ring_ up to kTargetQueuedFrames (~185 ms) so Dual-Deck FLAC
+            // decoding + RubberBand phase-vocoder stretching never starve the RT callback
+            bool rendered_any = false;
+            while (worker_running_.load(std::memory_order_relaxed) &&
+                   (playing_.load(std::memory_order_relaxed) || target_playing_.load(std::memory_order_relaxed)) &&
+                   xcm_spsc_available_read(&master_ring_) < kTargetQueuedFrames) {
+                if (render_dsp_block(kBlockFrames) == 0) {
+                    break;
+                }
+                rendered_any = true;
+            }
+            if (!rendered_any) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         } else {
             // Software clock fallback when running without an audio output device

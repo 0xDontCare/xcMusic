@@ -667,24 +667,75 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
     // Fold octave ambiguities into primary range [88, 176] BPM
     while (estimated_bpm < 88.0f)  estimated_bpm *= 2.0f;
     while (estimated_bpm > 176.0f) estimated_bpm *= 0.5f;
+
+    // High-Precision Long-Lag Multi-Bar Comb Refinement (m in {1, 2, 4, 8, 16, 32} beats):
+    // Eliminates the +/- 0.25 BPM coarse STFT lag quantization error that causes beats
+    // to drift apart over 8- or 16-bar transitions!
+    if (num_stft_frames >= 512) {
+        auto eval_acf_at_float_lag = [&](double lag_f) noexcept -> float {
+            int l0 = static_cast<int>(std::floor(lag_f));
+            double frac = lag_f - static_cast<double>(l0);
+            if (l0 < 4 || static_cast<size_t>(l0 + 2) >= num_stft_frames) return 0.0f;
+            auto compute_single_lag = [&](int l) noexcept -> float {
+                if (l <= max_comb_lag) return acf[l];
+                double sum = 0.0;
+                const size_t cnt = num_stft_frames - static_cast<size_t>(l);
+                for (size_t n = static_cast<size_t>(l); n < num_stft_frames; n += 2) {
+                    sum += static_cast<double>(odf_zero_mean[n]) * static_cast<double>(odf_zero_mean[n - l]);
+                }
+                return std::max(0.0f, static_cast<float>((sum * 2.0) / static_cast<double>(std::max<size_t>(1, cnt))));
+            };
+            float a0 = compute_single_lag(l0);
+            float a1 = compute_single_lag(l0 + 1);
+            return static_cast<float>((1.0 - frac) * a0 + frac * a1);
+        };
+
+        float best_fine_bpm   = estimated_bpm;
+        float best_fine_score = -1.0f;
+        const float lo_bpm = std::max(88.0f, estimated_bpm - 1.8f);
+        const float hi_bpm = std::min(176.0f, estimated_bpm + 1.8f);
+        static constexpr int   kCombMults[6]   = {1, 2, 4, 8, 16, 32};
+        static constexpr float kCombWeights[6] = {1.00f, 0.70f, 0.85f, 0.80f, 0.75f, 0.70f};
+
+        for (float cand_bpm = lo_bpm; cand_bpm <= hi_bpm + 1e-4f; cand_bpm += 0.05f) {
+            double base_tau = (60.0 * kFrameRateHz) / static_cast<double>(cand_bpm);
+            float score = 0.0f;
+            for (int m = 0; m < 6; ++m) {
+                score += kCombWeights[m] * eval_acf_at_float_lag(base_tau * static_cast<double>(kCombMults[m]));
+            }
+            if (score > best_fine_score) {
+                best_fine_score = score;
+                best_fine_bpm   = cand_bpm;
+            }
+        }
+
+        // Snap to exact integer/half-integer DAW BPM if within +/- 0.12 BPM
+        float nearest_half = std::round(best_fine_bpm * 2.0f) * 0.5f;
+        if (std::fabs(best_fine_bpm - nearest_half) <= 0.12f) {
+            best_fine_bpm = nearest_half;
+        }
+        estimated_bpm = best_fine_bpm;
+    }
+
     out_analysis.nominal_bpm = std::round(estimated_bpm * 10.0f) / 10.0f;
 
     const double tau_bpm = (60.0 * kFrameRateHz) / static_cast<double>(out_analysis.nominal_bpm);
     const int    tau_int = std::max(8, static_cast<int>(std::round(tau_bpm)));
 
     // -------------------------------------------------------------------------
-    // 4.1.3 Dynamic Programming Beat Sequence (Ellis's DP Tracker)
+    // 4.1.3 Dynamic Programming Beat Sequence (Ellis's DP Tracker) + Phase-Locked Regularization
     // C({b_i}) = sum O(b_i) - alpha * sum (log((b_i - b_{i-1}) / tau_BPM))^2
     // -------------------------------------------------------------------------
-    constexpr float kAlphaDp = 6.5f;
-    const int min_lag = std::max(4, static_cast<int>(std::floor(0.5 * tau_bpm)));
-    const int max_lag = std::max(min_lag + 2, static_cast<int>(std::ceil(2.0 * tau_bpm)));
+    constexpr float kAlphaDp = 24.0f;
+    const int min_lag = std::max(4, static_cast<int>(std::floor(0.72 * tau_bpm)));
+    const int max_lag = std::max(min_lag + 2, static_cast<int>(std::ceil(1.38 * tau_bpm)));
 
     std::vector<float> dp_score(num_stft_frames, 0.0f);
     std::vector<int>   dp_back(num_stft_frames, -1);
 
     for (size_t n = 0; n < num_stft_frames; ++n) {
-        dp_score[n] = odf_norm[n];
+        // Weight low-band kick onset + total percussive onset so beats anchor to kick/snare transients
+        dp_score[n] = 0.65f * odf_norm[n] + 0.35f * odf_low[n];
         if (static_cast<int>(n) < min_lag) continue;
 
         int p_hi = static_cast<int>(n) - min_lag;
@@ -736,10 +787,44 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
 
     const size_t num_beats = beat_frames.size();
     out_analysis.beat_timestamps.resize(num_beats);
+
+    // Compute median fractional phase offset of DP beats relative to constant studio tempo grid tau_bpm
+    // and regularize beat timestamps so off-beat synth/guitar syncopations never shift cue points off the beat grid!
+    std::vector<double> phase_offsets;
+    phase_offsets.reserve(num_beats);
     for (size_t i = 0; i < num_beats; ++i) {
+        double raw_f = static_cast<double>(beat_frames[i]);
+        double rem   = std::fmod(raw_f, tau_bpm);
+        if (rem < 0.0) rem += tau_bpm;
+        phase_offsets.push_back(rem);
+    }
+    // Circular mean of phase_offsets on [0, tau_bpm)
+    double sin_sum = 0.0, cos_sum = 0.0;
+    const double two_pi_over_tau = (2.0 * 3.14159265358979323846) / tau_bpm;
+    for (double po : phase_offsets) {
+        sin_sum += std::sin(po * two_pi_over_tau);
+        cos_sum += std::cos(po * two_pi_over_tau);
+    }
+    double global_phase_frames = std::atan2(sin_sum, cos_sum) / two_pi_over_tau;
+    if (global_phase_frames < 0.0) global_phase_frames += tau_bpm;
+
+    for (size_t i = 0; i < num_beats; ++i) {
+        double raw_f = static_cast<double>(beat_frames[i]);
+        // Nearest grid point k * tau_bpm + global_phase_frames to raw_f
+        double k_grid = std::round((raw_f - global_phase_frames) / tau_bpm);
+        double grid_f = std::max(0.0, k_grid * tau_bpm + global_phase_frames);
+        // If DP beat is within +/- 0.25 beats of the global studio grid, lock 80% to the studio grid
+        double reg_f  = (std::fabs(raw_f - grid_f) <= 0.28 * tau_bpm)
+                            ? (0.80 * grid_f + 0.20 * raw_f)
+                            : raw_f;
         out_analysis.beat_timestamps[i] =
-            (static_cast<double>(beat_frames[i]) * static_cast<double>(kHopSize)) /
-            static_cast<double>(kSampleRate);
+            (reg_f * static_cast<double>(kHopSize)) / static_cast<double>(kSampleRate);
+    }
+    // Ensure strict monotonicity of beat_timestamps
+    for (size_t i = 1; i < num_beats; ++i) {
+        if (out_analysis.beat_timestamps[i] <= out_analysis.beat_timestamps[i - 1] + 0.05) {
+            out_analysis.beat_timestamps[i] = out_analysis.beat_timestamps[i - 1] + (tau_bpm * kHopSize) / kSampleRate;
+        }
     }
 
     // -------------------------------------------------------------------------
