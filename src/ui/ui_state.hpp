@@ -63,59 +63,210 @@ enum class LibraryNavNode : int {
     History    = 3
 };
 
-// Media Library Track Table Column IDs (used for sorting & column visibility bitmask)
+// Media Library Track Table Column IDs (29 columns, uint64_t visibility bitmask)
 enum TrackTableColId : int {
-    COL_ROW_INDEX  = 0,
-    COL_TRACK_NUM  = 1,
-    COL_DISC_NUM   = 2,
-    COL_TITLE      = 3,
-    COL_ARTIST     = 4,
-    COL_ALBUM      = 5,
-    COL_GENRE      = 6,
-    COL_YEAR       = 7,
-    COL_RATING     = 8,
-    COL_BPM_KEY    = 9,
-    COL_BITRATE    = 10,
-    COL_PLAY_COUNT = 11,
-    COL_LENGTH     = 12,
-    COL_COUNT      = 13
+    COL_ROW_INDEX    = 0,  // #
+    COL_TRACK_NUM    = 1,  // Track #
+    COL_DISC_NUM     = 2,  // Disc
+    COL_TITLE        = 3,  // Title
+    COL_ARTIST       = 4,  // Artist
+    COL_ALBUM        = 5,  // Album
+    COL_GENRE        = 6,  // Genre
+    COL_YEAR         = 7,  // Year
+    COL_RATING       = 8,  // Rating
+    COL_BPM          = 9,  // BPM
+    COL_KEY          = 10, // Key
+    COL_BITRATE      = 11, // Bitrate
+    COL_PLAY_COUNT   = 12, // Play Count
+    COL_LENGTH       = 13, // Length
+    COL_PLAYED_LAST  = 14, // Played Last
+    COL_FILENAME     = 15, // Filename
+    COL_LAST_UPDATED = 16, // Last Updated
+    COL_FILE_TIME    = 17, // File Time
+    COL_COMMENT      = 18, // Comment
+    COL_FILE_SIZE    = 19, // File Size
+    COL_TYPE         = 20, // Type (Codec)
+    COL_ALBUM_ARTIST = 21, // Album Artist
+    COL_FILE_PATH    = 22, // File Path
+    COL_ALBUM_GAIN   = 23, // Album Gain
+    COL_TRACK_GAIN   = 24, // Track Gain
+    COL_PUBLISHER    = 25, // Publisher
+    COL_COMPOSER     = 26, // Composer
+    COL_EXTENSION    = 27, // Extension
+    COL_DATE_ADDED   = 28, // Date Added
+    COL_COUNT        = 29
 };
 
-// Default visible columns bitmask: #, Track#, Disc#, Title, Artist, Album, BPM/Key, Length
-constexpr uint32_t kDefaultTrackTableColMask =
-    (1U << COL_ROW_INDEX) |
-    (1U << COL_TRACK_NUM) |
-    (1U << COL_DISC_NUM)  |
-    (1U << COL_TITLE)     |
-    (1U << COL_ARTIST)    |
-    (1U << COL_ALBUM)     |
-    (1U << COL_BPM_KEY)   |
-    (1U << COL_LENGTH);
+// Default visible Track Table columns: #, Track #, Disc, Title, Artist, Album, BPM, Key, Length
+constexpr uint64_t kDefaultTrackTableColMask =
+    (1ULL << COL_ROW_INDEX) |
+    (1ULL << COL_TRACK_NUM) |
+    (1ULL << COL_DISC_NUM)  |
+    (1ULL << COL_TITLE)     |
+    (1ULL << COL_ARTIST)    |
+    (1ULL << COL_ALBUM)     |
+    (1ULL << COL_BPM)       |
+    (1ULL << COL_KEY)       |
+    (1ULL << COL_LENGTH);
+
+constexpr uint64_t kAllTrackTableColMask = (1ULL << COL_COUNT) - 1ULL;
+
+// Local Media Artists Filter Table Column IDs (5 columns)
+enum ArtistTableColId : int {
+    ART_COL_ARTIST = 0,
+    ART_COL_ALBUMS = 1,
+    ART_COL_TRACKS = 2,
+    ART_COL_SIZE   = 3,
+    ART_COL_LENGTH = 4,
+    ART_COL_COUNT  = 5
+};
+
+constexpr uint64_t kDefaultArtistTableColMask = (1ULL << ART_COL_COUNT) - 1ULL;
+
+// Local Media Albums Filter Table Column IDs (6 columns)
+enum AlbumTableColId : int {
+    ALB_COL_ALBUM      = 0,
+    ALB_COL_YEAR       = 1,
+    ALB_COL_TRACKS     = 2,
+    ALB_COL_ALBUM_GAIN = 3,
+    ALB_COL_SIZE       = 4,
+    ALB_COL_LENGTH     = 5,
+    ALB_COL_COUNT      = 6
+};
+
+constexpr uint64_t kDefaultAlbumTableColMask = (1ULL << ALB_COL_COUNT) - 1ULL;
+
+struct ArtistFilterRow {
+    std::string artist;
+    int         album_count        = 0;
+    int         track_count        = 0;
+    uint64_t    total_size_bytes   = 0;
+    double      total_duration_sec = 0.0;
+    bool        is_all_row         = false;
+};
+
+struct AlbumFilterRow {
+    std::string key; // Internal grouping key (album + year)
+    std::string album;
+    int         year               = 0;
+    int         track_count        = 0;
+    bool        has_album_gain     = false;
+    float       album_gain_db      = 0.0f;
+    uint64_t    total_size_bytes   = 0;
+    double      total_duration_sec = 0.0;
+    bool        is_all_row         = false;
+};
+
+struct SearchQueryClause {
+    std::string field;
+    std::string value;
+};
+
+struct ParsedSearchQuery {
+    bool                           is_structured = false;
+    std::vector<SearchQueryClause> clauses;
+    std::string                    free_text;
+};
+
+enum class MetadataSaveMode : int {
+    DatabaseOnly = 0,
+    FileOnly     = 1,
+    Both         = 2
+};
+
+struct MetadataEditorState {
+    bool             open_requested             = false;
+    bool             is_open                    = false;
+    std::vector<int> target_track_indices;
+    bool             all_targets_tracked        = false;
+    bool             any_missing_bpm_with_mir   = false;
+    bool             copy_mir_bpm_batch_pending = false;
+
+    uint32_t         dirty_field_mask           = 0;
+    uint32_t         multi_value_mask           = 0;
+    bool             rating_dirty               = false;
+    bool             rating_multi_value         = false;
+
+    char             title[256]                 = {0};
+    char             artist[256]                = {0};
+    char             album[256]                 = {0};
+    char             album_artist[256]          = {0};
+    char             genre[128]                 = {0};
+    char             composer[256]              = {0};
+    char             publisher[256]             = {0};
+    char             comment[1024]              = {0};
+    char             year_str[16]               = {0};
+    char             track_num_str[16]          = {0};
+    char             disc_num_str[16]           = {0};
+    char             bpm_str[32]                = {0};
+    char             key_str[32]                = {0};
+    char             track_gain_str[32]         = {0};
+    char             album_gain_str[32]         = {0};
+    int              rating                     = 0;
+
+    // Single-track artwork preview
+    std::vector<uint8_t> art_rgba;
+    int                  art_width              = 0;
+    int                  art_height             = 0;
+    bool                 art_dirty              = false;
+
+    std::string      status_msg;
+    std::string      error_msg;
+};
 
 struct UiTrack {
-    uint64_t    track_id = 0;
+    uint64_t    track_id        = 0;
+    bool        in_library      = true; // false for untracked/external files outside watched folders
     std::string filepath;
+    std::string filename;
+    std::string extension;
     std::string title;
     std::string artist;
     std::string album;
+    std::string album_artist;
     std::string genre;
-    int         year = 0;
-    int         track_num = 0;
-    int         disc_num = 1;
-    double      duration_sec = 0.0;
-    int         bitrate_kbps = 0;
-    int         sample_rate_hz = 44100;
-    int         channels = 2;
+    std::string composer;
+    std::string publisher;
+    std::string comment;
+    std::string codec_type;
+    int         year            = 0;
+    int         track_num       = 0;
+    int         disc_num        = 1;
+    double      duration_sec    = 0.0;
+    int         bitrate_kbps    = 0;
+    int         sample_rate_hz  = 44100;
+    int         channels        = 2;
     uint64_t    file_size_bytes = 0;
-    int         rating = 0; // 0..5
-    int         play_count = 0;
-    int64_t     last_played_at = 0;
-    float       bpm = 120.0f;
-    uint8_t     camelot_key = 7; // 0..23
-    float       global_energy = 0.72f;
-    float       vocal_activity = 0.25f;
-    int         mir_status = 0;  // 0=PENDING, 1=DONE, 2=FAILED
-    uint32_t    num_beats = 0;
+    int64_t     mtime           = 0;
+    int64_t     date_added      = 0;
+    int64_t     last_updated_at = 0;
+    int         rating          = 0; // 0..5
+    int         play_count      = 0;
+    int64_t     last_played_at  = 0;
+    bool        has_album_gain  = false;
+    float       album_gain_db   = 0.0f;
+    bool        has_track_gain  = false;
+    float       track_gain_db   = 0.0f;
+    float       tag_bpm         = 0.0f;   // Explicit tag / DB override BPM (> 0 = authoritative)
+    float       mir_bpm         = 0.0f;   // MIR-estimated nominal_bpm
+    float       bpm             = 120.0f; // Effective BPM (tag_bpm > 0 ? tag_bpm : mir_bpm)
+    uint8_t     camelot_key     = 7;      // 0..23
+    float       global_energy   = 0.72f;
+    float       vocal_activity  = 0.25f;
+    int         mir_status      = 0;      // 0=PENDING, 1=DONE, 2=FAILED
+    uint32_t    num_beats       = 0;
+    uint32_t    override_mask   = 0;
+
+    float effective_replaygain_db(bool prefer_album) const noexcept {
+        if (prefer_album) {
+            if (has_album_gain) return album_gain_db;
+            if (has_track_gain) return track_gain_db;
+            return 0.0f;
+        }
+        if (has_track_gain) return track_gain_db;
+        if (has_album_gain) return album_gain_db;
+        return 0.0f;
+    }
 };
 
 struct UiState {
@@ -175,25 +326,42 @@ struct UiState {
     bool            close_to_tray = false;
 
     // Media Library state (SQLite backed)
-    std::vector<UiTrack> all_tracks;
-    std::vector<int>     filtered_track_indices;
-    std::vector<std::pair<std::string, int>> artist_filters; // (Artist, count)
-    std::vector<std::pair<std::string, int>> album_filters;  // (Album, count)
-    std::vector<uint8_t> selected_artist_mask;               // 1 = selected (index 0 = All Artists)
-    std::vector<uint8_t> selected_album_mask;                // 1 = selected (index 0 = All Albums)
-    int                  last_clicked_artist_idx = 0;
-    int                  last_clicked_album_idx = 0;
-    char                 search_query[256] = {0};
-    int                  selected_artist_idx = 0; // 0 = All Artists (primary selection)
-    int                  selected_album_idx = 0;  // 0 = All Albums (primary selection)
-    int                  selected_library_row = 0;
+    std::vector<UiTrack>         all_tracks;
+    std::vector<int>             filtered_track_indices;
+    std::vector<ArtistFilterRow> artist_filters; // Row 0 = "All Artists" (pinned)
+    std::vector<AlbumFilterRow>  album_filters;  // Row 0 = "All Albums" (pinned)
+    std::vector<uint8_t>         selected_artist_mask; // 1 = selected (index 0 = All Artists)
+    std::vector<uint8_t>         selected_album_mask;  // 1 = selected (index 0 = All Albums)
+    std::vector<uint8_t>         selected_library_mask;// Multi-row selection aligned to filtered_track_indices
+    int                          last_clicked_artist_idx = 0;
+    int                          last_clicked_album_idx = 0;
+    int                          last_clicked_library_row = 0;
+    char                         search_query[512] = {0};
+    int                          selected_artist_idx = 0; // 0 = All Artists (primary selection)
+    int                          selected_album_idx = 0;  // 0 = All Albums (primary selection)
+    int                          selected_library_row = 0;
 
-    // Cumulative multi-level sorting & toggleable column mask
+    // Artists / Albums / Tracks table sorting & persistent column layout (order, widths, visibility)
     int                                  sort_column_idx = 0;
     bool                                 sort_ascending = true;
     std::vector<std::pair<int, bool>>    sort_history; // (TrackTableColId, ascending) oldest -> newest
-    uint32_t                             table_column_mask = kDefaultTrackTableColMask;
+    uint64_t                             table_column_mask = kDefaultTrackTableColMask;
+
+    int                                  artist_sort_col = ART_COL_ARTIST;
+    bool                                 artist_sort_ascending = true;
+    int                                  album_sort_col = ALB_COL_ALBUM;
+    bool                                 album_sort_ascending = true;
+
+    DbTableLayout                        tracks_table_layout{};
+    DbTableLayout                        artists_table_layout{};
+    DbTableLayout                        albums_table_layout{};
+    bool                                 tracks_layout_apply_pending = false;
+    bool                                 artists_layout_apply_pending = false;
+    bool                                 albums_layout_apply_pending = false;
     double                               session_autosave_timer = 0.0;
+
+    // Tabbed Metadata Editor modal state (Phase 7)
+    MetadataEditorState                  metadata_editor{};
 
     // Watched Library Folders & Scanner UI state
     std::vector<std::string> watched_folders;
@@ -250,6 +418,7 @@ struct UiState {
 
     // SQLite Library, Folder, Playlist & History Management
     void reload_from_database();
+    bool is_path_in_watched_folders(const std::string& filepath) const;
     void add_watched_folder(const std::string& folder_path, bool trigger_scan = true);
     void remove_watched_folder(const std::string& folder_path);
     void trigger_library_rescan();
@@ -261,6 +430,13 @@ struct UiState {
     void clear_library_database();
     void set_track_rating(int track_idx, int rating);
 
+    // Tabbed Metadata Editor actions (Phase 7)
+    void open_metadata_editor(const std::vector<int>& track_indices);
+    void open_metadata_editor_single(int track_idx);
+    void metadata_editor_copy_mir_bpm();
+    bool metadata_editor_apply_save(MetadataSaveMode mode);
+    bool metadata_editor_clear_db_overrides();
+
     void create_new_playlist(const std::string& name, bool from_current_queue);
     void rename_selected_playlist(const std::string& new_name);
     void delete_selected_playlist();
@@ -271,8 +447,17 @@ struct UiState {
     bool import_m3u8_to_queue(const std::string& m3u_path, bool auto_play = false);
     void refresh_portable_devices();
 
+    // Focused Structured Query Search Engine (Phase 7)
+    static ParsedSearchQuery parse_search_query(const std::string& raw_query);
+    static bool matches_search_query(const UiTrack& track, const ParsedSearchQuery& parsed);
+    static bool matches_search_query(const UiTrack& track, const std::string& raw_query);
+
     void rebuild_library_filters();
+    void sort_artist_filters();
+    void sort_album_filters();
     void sort_filtered_tracks();
+    void apply_artist_column_sort(int col_id, bool ascending);
+    void apply_album_column_sort(int col_id, bool ascending);
     void apply_column_sort(int col_id, bool ascending);
     void reset_track_sort();
     bool is_column_visible(int col_id) const noexcept;
@@ -280,14 +465,19 @@ struct UiState {
 
     bool is_artist_selected(int idx) const;
     bool is_album_selected(int idx) const;
+    bool is_library_row_selected(int row) const;
     void select_artist_item(int idx, bool ctrl_held, bool shift_held);
     void select_album_item(int idx, bool ctrl_held, bool shift_held);
+    void select_library_row(int row, bool ctrl_held, bool shift_held);
     void reset_library_filter_selections();
     std::vector<int> get_tracks_for_artist_selection() const;
     std::vector<int> get_tracks_for_album_selection() const;
+    std::vector<int> get_selected_library_track_indices() const;
+    void play_filtered_tracks_from_row(int row);
 
     void reset_shuffle_history();
     void record_shuffle_visit(int queue_pos);
+    void sync_active_replaygain();
 
     void save_session_to_db();
     void load_session_from_db();
@@ -311,6 +501,10 @@ struct UiState {
     UiTrack*       current_track_mut();
 
     static std::string format_time(double seconds, bool negative_prefix = false);
+    static std::string format_time_mmss(double seconds);
+    static std::string format_file_size(uint64_t bytes);
+    static std::string format_timestamp(int64_t unix_sec);
+    static std::string format_gain_db(bool has_gain, float gain_db);
     static const char* camelot_key_name(uint8_t key);
 };
 

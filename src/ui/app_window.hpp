@@ -36,6 +36,7 @@ private:
 
     float compute_effective_ui_scale(float vp_w, float vp_h) const;
     void update_cover_art_texture();
+    void update_editor_art_texture();
     void handle_keyboard_shortcuts();
     void render_frame(double dt_sec);
     void render_title_bar(float width, const ThemePalette& pal);
@@ -51,12 +52,14 @@ private:
     void render_visualizations_tab(float width, float height, const ThemePalette& pal);
     void render_browser_tab(float width, float height, const ThemePalette& pal);
     void render_playlist_queue(float width, float height, const ThemePalette& pal);
+    void render_metadata_editor_modal(const ThemePalette& pal);
     void render_modals(const ThemePalette& pal);
 
     SDL_Window*          window_                 = nullptr;
     SDL_GLContext        gl_context_             = nullptr;
     xcm_mpris_service_t* mpris_                  = nullptr;
     unsigned int         cover_art_gl_tex_       = 0;
+    unsigned int         editor_art_gl_tex_      = 0;
     bool                 running_                = false;
     bool                 window_hidden_to_tray_  = false;
     uint64_t             last_ticks_             = 0;

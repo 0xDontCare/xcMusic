@@ -97,6 +97,28 @@ public:
     void set_volume_pan(float volume_pct, float pan_balance) noexcept;
     void set_crossfade(float progress_0_to_1, bool active) noexcept;
 
+    /**
+     * ReplayGain playback normalization controls (lock-free atomics, click-free smoothing).
+     */
+    void  set_replaygain_enabled(bool enabled) noexcept;
+    bool  is_replaygain_enabled() const noexcept { return replaygain_enabled_.load(std::memory_order_relaxed); }
+    void  set_deck_a_replaygain_db(float gain_db) noexcept;
+    void  set_deck_b_replaygain_db(float gain_db) noexcept;
+    float active_replaygain_linear() const noexcept { return replaygain_smoothed_linear_.load(std::memory_order_relaxed); }
+
+    /**
+     * Safely releases file handles on Deck A / Deck B before modifying tags on disk,
+     * and seamlessly reopens / seeks / resumes afterwards.
+     */
+    bool suspend_file_if_open(const std::string& filepath, double& out_pos_sec, bool& out_was_playing);
+    void resume_file_after_write(const std::string& filepath,
+                                 double pos_sec,
+                                 bool was_playing,
+                                 float nominal_bpm,
+                                 uint8_t camelot_key,
+                                 double duration_hint_sec,
+                                 float replaygain_db);
+
     double playback_pos_sec() const noexcept { return playback_pos_sec_.load(std::memory_order_relaxed); }
     double track_duration_sec() const noexcept { return track_duration_sec_.load(std::memory_order_relaxed); }
     bool   consume_track_finished() noexcept { return track_finished_.exchange(false, std::memory_order_acq_rel); }
@@ -143,6 +165,8 @@ private:
     AutoDjTelemetry       cached_telemetry_{};
     TrackDecoder          deck_a_;
     TrackDecoder          deck_b_;
+    std::string           deck_a_filepath_;
+    std::string           deck_b_filepath_;
     std::string           last_error_;
 
     ma_device*            ma_dev_              = nullptr;
@@ -156,6 +180,11 @@ private:
     std::atomic<float>    fade_gain_{0.0f};
     std::atomic<float>    volume_pct_{82.0f};
     std::atomic<float>    pan_balance_{0.0f};
+    std::atomic<bool>     replaygain_enabled_{true};
+    std::atomic<float>    replaygain_deck_a_db_{0.0f};
+    std::atomic<float>    replaygain_deck_b_db_{0.0f};
+    std::atomic<float>    replaygain_smoothed_linear_{1.0f};
+    std::atomic<bool>     replaygain_snap_pending_{true};
     std::atomic<float>    crossfade_pos_{0.0f};
     std::atomic<bool>     crossfade_active_{false};
     std::atomic<bool>     autodj_enabled_{false};

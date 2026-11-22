@@ -331,7 +331,8 @@ uint8_t MirIndexer::classify_krumhansl_camelot_key(const float chroma[12]) {
 bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
                                          const float* stereo_lr,
                                          size_t num_frames,
-                                         MirTrackAnalysis& out_analysis) {
+                                         MirTrackAnalysis& out_analysis,
+                                         float bpm_hint) {
     out_analysis = MirTrackAnalysis{};
     out_analysis.track_id = track_id;
 
@@ -715,6 +716,12 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
             best_fine_bpm = nearest_half;
         }
         estimated_bpm = best_fine_bpm;
+    }
+
+    // If the file carries an authoritative BPM tag (tag_bpm), calibrate MIR tempo directly to it
+    // so the beat tracker and downbeat alignment lock tightly onto the known tempo!
+    if (bpm_hint >= 40.0f && bpm_hint <= 260.0f) {
+        estimated_bpm = bpm_hint;
     }
 
     out_analysis.nominal_bpm = std::round(estimated_bpm * 10.0f) / 10.0f;
@@ -1216,7 +1223,8 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
 bool MirIndexer::analyze_single_file(uint64_t track_id,
                                      const std::string& filepath,
                                      MirTrackAnalysis& out_analysis,
-                                     double* out_audio_duration_sec) {
+                                     double* out_audio_duration_sec,
+                                     float bpm_hint) {
     TrackDecoder decoder;
     if (!decoder.open(filepath, kSampleRate)) {
         out_analysis = MirTrackAnalysis{};
@@ -1258,7 +1266,7 @@ bool MirIndexer::analyze_single_file(uint64_t track_id,
         *out_audio_duration_sec = static_cast<double>(raw_frames) / static_cast<double>(kSampleRate);
     }
 
-    return analyze_stereo_pcm_44k1(track_id, raw_lr.data(), raw_frames, out_analysis);
+    return analyze_stereo_pcm_44k1(track_id, raw_lr.data(), raw_frames, out_analysis, bpm_hint);
 }
 
 size_t MirIndexer::analyze_pending_sync(DatabaseManager& db, bool reanalyze_all) {
@@ -1298,7 +1306,7 @@ size_t MirIndexer::analyze_pending_sync(DatabaseManager& db, bool reanalyze_all)
             const auto& rec = pending[i];
             MirTrackAnalysis ana;
             double dur_sec = 0.0;
-            if (analyze_single_file(rec.track_id, rec.filepath, ana, &dur_sec)) {
+            if (analyze_single_file(rec.track_id, rec.filepath, ana, &dur_sec, rec.tag_bpm)) {
                 double prev = total_audio_sec.load(std::memory_order_relaxed);
                 while (!total_audio_sec.compare_exchange_weak(prev, prev + dur_sec, std::memory_order_relaxed)) {}
 

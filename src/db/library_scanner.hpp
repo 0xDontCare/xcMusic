@@ -10,6 +10,28 @@
 
 namespace xcm {
 
+struct TrackTagUpdate {
+    uint32_t    field_mask     = 0; // Bitmask of MetadataOverrideBits to write
+    std::string title;
+    std::string artist;
+    std::string album;
+    std::string album_artist;
+    std::string genre;
+    std::string composer;
+    std::string publisher;
+    std::string comment;
+    int         year           = 0;
+    int         track_num      = 0;
+    int         disc_num       = 1;
+    float       tag_bpm        = 0.0f;  // <= 0 clears BPM tag
+    bool        has_key_str    = false;
+    std::string key_str;                // e.g. "8A", empty clears INITIALKEY
+    bool        has_album_gain = false;
+    float       album_gain_db  = 0.0f;
+    bool        has_track_gain = false;
+    float       track_gain_db  = 0.0f;
+};
+
 class LibraryScanner {
 public:
     LibraryScanner() = default;
@@ -39,6 +61,14 @@ public:
     static bool scan_single_file(const std::string& filepath,
                                  DbTrackRecord& out_rec,
                                  std::string* out_error = nullptr);
+
+    // Permanently write selected metadata fields to an audio file via TagLib::FileRef::save()
+    static bool write_tags_to_file(const std::string& filepath,
+                                   const TrackTagUpdate& update,
+                                   std::string* out_error = nullptr);
+
+    // Parse Camelot ("1A".."12B") or musical key ("Am", "C", "F#m", "Bb maj") into 0..23 (-1 if invalid)
+    static int parse_camelot_key_tag(const std::string& key_str);
 
     // Check if a file is a candidate audio file by magic signature or known extension
     static bool is_supported_audio_file(const std::string& filepath);
