@@ -60,7 +60,7 @@ flowchart LR
    - Reads decoded PCM from **Deck A** and **Deck B**.
    - In **Standard Mode**: Plays active deck (with sample-accurate gapless handoff on Deck B when a track ends).
    - In **AutoDJ Mode**: Advances the master fractional beat clock, applies `librubberband` real-time time-stretching/pitch-shifting, 4-bar beat looping, 3-band Linkwitz-Riley (LR4, $24\text{ dB/oct}$ at $200\text{ Hz}$ and $3500\text{ Hz}$) crossovers, and Dub Echo Freeze-Out transitions (`T1`–`T4`).
-   - Passes the summed stereo signal through the **Master Bus** (Preamp, 10-Band Graphic Equalizer, Volume/Balance) and pushes frames to both the Audio Output `SPSC` buffer and the Visualizer `SPSC` tap.
+   - Passes the summed stereo signal through **Master Bus 0** (click-free ReplayGain loudness normalization using tracked `track_gain_db` / `album_gain_db`), **Master Bus 1** (Preamp, 10-Band Graphic Equalizer), **Master Bus 2** (Volume/Balance), and **Master Bus 3** (Play/Pause/Stop micro-fade envelope), pushing frames to both the Audio Output `SPSC` buffer and the Visualizer `SPSC` tap.
 4. **Planner & Pre-Fetcher Thread (`src/autodj/`)**:
    - Triggered when the active deck passes $50\%$ of its scheduled playback window.
    - Executes Depth-3, Width-8 Beam Search with Tabu set and artist/album cooldown queues, selects incoming Track B and transition template (`T1`–`T4`), pre-decodes Track B around `c_in`, and posts a `TransitionCommand` to the DSP Mixing Worker.
@@ -98,7 +98,12 @@ CREATE TABLE IF NOT EXISTS tracks (
     artist_hash     INTEGER NOT NULL DEFAULT 0, -- xxHash32 of normalized artist
     album           TEXT NOT NULL DEFAULT '',
     album_hash      INTEGER NOT NULL DEFAULT 0, -- xxHash32 of normalized album
+    album_artist    TEXT NOT NULL DEFAULT '',
     genre           TEXT NOT NULL DEFAULT '',
+    composer        TEXT NOT NULL DEFAULT '',
+    publisher       TEXT NOT NULL DEFAULT '',
+    comment         TEXT NOT NULL DEFAULT '',
+    codec_type      TEXT NOT NULL DEFAULT '',
     year            INTEGER NOT NULL DEFAULT 0,
     track_num       INTEGER NOT NULL DEFAULT 0,
     disc_num        INTEGER NOT NULL DEFAULT 1,
@@ -108,12 +113,38 @@ CREATE TABLE IF NOT EXISTS tracks (
     channels        INTEGER NOT NULL DEFAULT 2,
     rating          INTEGER NOT NULL DEFAULT 0, -- 0..5 stars
     play_count      INTEGER NOT NULL DEFAULT 0,
-    last_played_at  INTEGER NOT NULL DEFAULT 0
+    last_played_at  INTEGER NOT NULL DEFAULT 0,
+    album_gain_db   REAL,                       -- ReplayGain album gain in dB (NULL if absent)
+    track_gain_db   REAL,                       -- ReplayGain track gain in dB (NULL if absent)
+    tag_bpm         REAL NOT NULL DEFAULT 0.0,  -- Authoritative tag/edited BPM (>0 overrides MIR nominal_bpm)
+    date_added      INTEGER NOT NULL DEFAULT 0, -- Preserved across folder rescans
+    last_updated_at INTEGER NOT NULL DEFAULT 0  -- Updated on scan or metadata edit
 );
 
 CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
 CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album);
 CREATE INDEX IF NOT EXISTS idx_tracks_title  ON tracks(title);
+
+CREATE TABLE IF NOT EXISTS track_metadata_overrides (
+    track_id        INTEGER PRIMARY KEY REFERENCES tracks(track_id) ON DELETE CASCADE,
+    override_mask   INTEGER NOT NULL DEFAULT 0, -- Bitmask of DB-overridden metadata fields
+    title           TEXT NOT NULL DEFAULT '',
+    artist          TEXT NOT NULL DEFAULT '',
+    album           TEXT NOT NULL DEFAULT '',
+    album_artist    TEXT NOT NULL DEFAULT '',
+    genre           TEXT NOT NULL DEFAULT '',
+    composer        TEXT NOT NULL DEFAULT '',
+    publisher       TEXT NOT NULL DEFAULT '',
+    comment         TEXT NOT NULL DEFAULT '',
+    year            INTEGER NOT NULL DEFAULT 0,
+    track_num       INTEGER NOT NULL DEFAULT 0,
+    disc_num        INTEGER NOT NULL DEFAULT 1,
+    tag_bpm         REAL NOT NULL DEFAULT 0.0,
+    camelot_key     INTEGER NOT NULL DEFAULT 0,
+    album_gain_db   REAL,
+    track_gain_db   REAL,
+    updated_at      INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS autodj_analysis (
     track_id        INTEGER PRIMARY KEY REFERENCES tracks(track_id) ON DELETE CASCADE,

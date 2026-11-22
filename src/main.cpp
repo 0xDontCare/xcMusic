@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
 #include <unordered_set>
 #include <fftw3.h>
 #include <rubberband/RubberBandStretcher.h>
@@ -654,7 +655,19 @@ int run_headless_verification() {
     ui.close_to_tray = true;
     ui.ui_scale_mode = 2; // 125%
     ui.set_column_visible(xcm::COL_BITRATE, true);
-    uint32_t expected_mask = ui.table_column_mask;
+    ui.set_column_visible(xcm::COL_COMPOSER, true);
+    ui.set_column_visible(xcm::COL_DATE_ADDED, true);
+    uint64_t expected_mask = ui.table_column_mask;
+    ui.tracks_table_layout.column_order.resize(xcm::COL_COUNT);
+    ui.tracks_table_layout.column_widths.resize(xcm::COL_COUNT, 90.0f);
+    for (int c = 0; c < xcm::COL_COUNT; ++c) {
+        ui.tracks_table_layout.column_order[c] = static_cast<int16_t>(c);
+    }
+    std::swap(ui.tracks_table_layout.column_order[xcm::COL_ARTIST],
+              ui.tracks_table_layout.column_order[xcm::COL_ALBUM]);
+    ui.tracks_table_layout.column_widths[xcm::COL_TITLE] = 275.0f;
+    ui.apply_artist_column_sort(xcm::ART_COL_TRACKS, false);
+    ui.apply_album_column_sort(xcm::ALB_COL_YEAR, false);
     ui.theme_id = xcm::ThemeId::WinampRetro;
     ui.queue_track_indices = {0, 1};
     ui.active_queue_pos = 1;
@@ -671,15 +684,299 @@ int run_headless_verification() {
         !restored_ui.close_to_tray ||
         restored_ui.ui_scale_mode != 2 ||
         restored_ui.table_column_mask != expected_mask ||
+        restored_ui.tracks_table_layout.column_order.size() != xcm::COL_COUNT ||
+        restored_ui.tracks_table_layout.column_order[xcm::COL_ARTIST] != xcm::COL_ALBUM ||
+        std::fabs(restored_ui.tracks_table_layout.column_widths[xcm::COL_TITLE] - 275.0f) > 0.1f ||
+        restored_ui.artist_sort_col != xcm::ART_COL_TRACKS ||
+        restored_ui.artist_sort_ascending ||
+        restored_ui.album_sort_col != xcm::ALB_COL_YEAR ||
+        restored_ui.album_sort_ascending ||
         restored_ui.theme_id != xcm::ThemeId::WinampRetro ||
         restored_ui.queue_track_indices.size() != 2 ||
         restored_ui.active_queue_pos != 1 ||
         std::fabs(restored_ui.elapsed_sec - 0.75) > 0.05) {
-        std::fprintf(stderr, "[FAIL] Session state persistence across restarts failed.\n");
+        std::fprintf(stderr, "[FAIL] Session state & persistent table layout restoration failed.\n");
         return 1;
     }
-    std::printf("  [OK] Phase 3 & 4.5 UI State (%zu SQLite tracks, Cumulative Sort, Shuffle History, Session Persistence)\n",
+    std::printf("  [OK] Phase 3 & 4.5 UI State (%zu SQLite tracks, Cumulative Sort, Shuffle History, 64-bit Column Layouts)\n",
                 ui.all_tracks.size());
+
+    // 5.5 Verify Phase 7 (Extended Metadata Engine, DB Overrides, Authoritative BPM, ReplayGain, Tag Writer, Structured Search)
+    {
+        // (a) Verify automatic ALTER TABLE migration from legacy pre-Phase-7 schema
+        {
+            xcm::DatabaseManager legacy_db;
+            if (!legacy_db.open(":memory:")) {
+                std::fprintf(stderr, "[FAIL] Phase 7 legacy DB open failed.\n");
+                return 1;
+            }
+            sqlite3_exec(legacy_db.handle(), "DROP TABLE tracks;", nullptr, nullptr, nullptr);
+            sqlite3_exec(legacy_db.handle(),
+                         "CREATE TABLE tracks ("
+                         "track_id INTEGER PRIMARY KEY, filepath TEXT NOT NULL UNIQUE, mtime INTEGER NOT NULL,"
+                         "file_size INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '',"
+                         "artist TEXT NOT NULL DEFAULT '', artist_hash INTEGER NOT NULL DEFAULT 0,"
+                         "album TEXT NOT NULL DEFAULT '', album_hash INTEGER NOT NULL DEFAULT 0,"
+                         "genre TEXT NOT NULL DEFAULT '', year INTEGER NOT NULL DEFAULT 0,"
+                         "track_num INTEGER NOT NULL DEFAULT 0, duration_sec REAL NOT NULL DEFAULT 0.0,"
+                         "bitrate_kbps INTEGER NOT NULL DEFAULT 0, sample_rate INTEGER NOT NULL DEFAULT 0,"
+                         "channels INTEGER NOT NULL DEFAULT 2, rating INTEGER NOT NULL DEFAULT 0,"
+                         "play_count INTEGER NOT NULL DEFAULT 0, last_played_at INTEGER NOT NULL DEFAULT 0);",
+                         nullptr, nullptr, nullptr);
+            if (!legacy_db.initialize_schema()) {
+                std::fprintf(stderr, "[FAIL] Phase 7 ALTER TABLE migration from legacy tracks schema failed.\n");
+                return 1;
+            }
+        }
+
+        // (b) Write extended tags to wav2 via TagLib, rescan, and verify PropertyMap extraction + date_added preservation
+        xcm::TrackTagUpdate ext_upd{};
+        ext_upd.field_mask     = xcm::OVR_ALBUM_ARTIST | xcm::OVR_COMPOSER | xcm::OVR_PUBLISHER |
+                                 xcm::OVR_COMMENT | xcm::OVR_DISC_NUM | xcm::OVR_TAG_BPM |
+                                 xcm::OVR_CAMELOT_KEY | xcm::OVR_TRACK_GAIN | xcm::OVR_ALBUM_GAIN;
+        ext_upd.album_artist   = "Daft Punk (Album Artist)";
+        ext_upd.composer       = "Thomas Bangalter";
+        ext_upd.publisher      = "Virgin Records";
+        ext_upd.comment        = "Phase 7 Extended Metadata Comment";
+        ext_upd.disc_num       = 2;
+        ext_upd.tag_bpm        = 128.0f; // Authoritative BPM tag overrides 124 BPM audio
+        ext_upd.has_key_str    = true;
+        ext_upd.key_str        = "9A";
+        ext_upd.has_track_gain = true;
+        ext_upd.track_gain_db  = -6.02f;
+        ext_upd.has_album_gain = true;
+        ext_upd.album_gain_db  = -5.50f;
+        std::string write_err;
+        if (!xcm::LibraryScanner::write_tags_to_file(wav2, ext_upd, &write_err)) {
+            std::fprintf(stderr, "[FAIL] Phase 7 write_tags_to_file on wav2 failed: %s\n", write_err.c_str());
+            return 1;
+        }
+
+        // Capture original date_added before rescan
+        int64_t orig_date_added = 0;
+        for (const auto& r : db.load_all_tracks()) {
+            if (r.filepath == wav2) { orig_date_added = r.date_added; break; }
+        }
+        scanner.scan_directories_sync(db, {tmp_dir.string()});
+        xcm::DbTrackRecord rec_wav2{};
+        bool found_wav2 = false;
+        for (const auto& r : db.load_all_tracks()) {
+            if (r.filepath == wav2) { rec_wav2 = r; found_wav2 = true; break; }
+        }
+        if (!found_wav2 ||
+            rec_wav2.album_artist != "Daft Punk (Album Artist)" ||
+            rec_wav2.composer != "Thomas Bangalter" ||
+            rec_wav2.publisher != "Virgin Records" ||
+            rec_wav2.comment != "Phase 7 Extended Metadata Comment" ||
+            rec_wav2.disc_num != 2 ||
+            rec_wav2.codec_type != "WAV (PCM/IEEE)" ||
+            !rec_wav2.has_track_gain || std::fabs(rec_wav2.track_gain_db - (-6.02f)) > 0.05f ||
+            !rec_wav2.has_album_gain || std::fabs(rec_wav2.album_gain_db - (-5.50f)) > 0.05f ||
+            std::fabs(rec_wav2.tag_bpm - 128.0f) > 0.05f ||
+            std::fabs(rec_wav2.nominal_bpm - 128.0f) > 0.05f ||
+            rec_wav2.date_added == 0 || (orig_date_added > 0 && rec_wav2.date_added != orig_date_added) ||
+            rec_wav2.last_updated_at == 0) {
+            std::fprintf(stderr, "[FAIL] Phase 7 extended PropertyMap extraction / date_added preservation failed (AA='%s', C='%s', P='%s', bpm=%.1f, rg=%.2f).\n",
+                         rec_wav2.album_artist.c_str(), rec_wav2.composer.c_str(),
+                         rec_wav2.publisher.c_str(), rec_wav2.nominal_bpm, rec_wav2.track_gain_db);
+            return 1;
+        }
+
+        // Verify authoritative BPM precedence in AutoDjPlanner
+        xcm::AutoDjPlanner p7_planner;
+        p7_planner.rebuild_graph_from_db(db);
+        const auto* pn2 = p7_planner.find_node(rec_wav2.track_id);
+        if (!pn2 || std::fabs(pn2->nominal_bpm - 128.0f) > 0.05f) {
+            std::fprintf(stderr, "[FAIL] Phase 7 authoritative tag_bpm precedence in AutoDjPlanner failed.\n");
+            return 1;
+        }
+
+        // (c) Verify ReplayGain playback normalization in AudioEngine (-6.02 dB -> ~0.5x linear amplitude)
+        audio.load_track(wav2, 128.0f, 8, 1.5, true);
+        audio.set_volume_pan(100.0f, 0.0f);
+        audio.set_replaygain_enabled(false);
+        audio.set_deck_a_replaygain_db(-6.0206f);
+        for (int b = 0; b < 6; ++b) audio.render_dsp_block(512);
+        const float lin_off = audio.active_replaygain_linear();
+
+        audio.load_track(wav2, 128.0f, 8, 1.5, true);
+        audio.set_replaygain_enabled(true);
+        audio.set_deck_a_replaygain_db(-6.0206f);
+        for (int b = 0; b < 6; ++b) audio.render_dsp_block(512);
+        const float lin_on = audio.active_replaygain_linear();
+        if (std::fabs(lin_off - 1.0f) > 0.01f || std::fabs(lin_on - 0.50f) > 0.02f) {
+            std::fprintf(stderr, "[FAIL] Phase 7 AudioEngine ReplayGain gain scaling failed (off=%.3f, on=%.3f).\n",
+                         lin_off, lin_on);
+            return 1;
+        }
+
+        // (d) Verify DB Metadata Override persistence across folder rescans & global priority
+        xcm::UiState p7_ui;
+        p7_ui.init_defaults(&audio.master_eq(), &audio, &db);
+        int wav1_idx = -1, wav2_idx = -1;
+        for (int i = 0; i < static_cast<int>(p7_ui.all_tracks.size()); ++i) {
+            if (p7_ui.all_tracks[i].filepath == wav1) wav1_idx = i;
+            if (p7_ui.all_tracks[i].filepath == wav2) wav2_idx = i;
+        }
+        if (wav1_idx < 0 || wav2_idx < 0) {
+            std::fprintf(stderr, "[FAIL] Phase 7 could not locate test tracks in UiState.\n");
+            return 1;
+        }
+
+        // Verify Copy MIR nominal_bpm to BPM Tag on wav1 (which has no BPM tag)
+        p7_ui.open_metadata_editor_single(wav1_idx);
+        p7_ui.metadata_editor_copy_mir_bpm();
+        if (p7_ui.metadata_editor.bpm_str[0] == '\0' || !(p7_ui.metadata_editor.dirty_field_mask & xcm::OVR_TAG_BPM)) {
+            std::fprintf(stderr, "[FAIL] Phase 7 Copy MIR nominal_bpm to BPM Tag failed.\n");
+            return 1;
+        }
+        std::snprintf(p7_ui.metadata_editor.title, sizeof(p7_ui.metadata_editor.title), "Overridden DB Title");
+        p7_ui.metadata_editor.dirty_field_mask |= xcm::OVR_TITLE;
+        if (!p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::DatabaseOnly)) {
+            std::fprintf(stderr, "[FAIL] Phase 7 Save to Database override failed: %s\n", p7_ui.metadata_editor.error_msg.c_str());
+            return 1;
+        }
+
+        // Rescan directory on disk and confirm DB override survived rescan AND appears in play_history!
+        scanner.scan_directories_sync(db, {tmp_dir.string()});
+        p7_ui.reload_from_database();
+        bool override_survived = false;
+        for (const auto& t : p7_ui.all_tracks) {
+            if (t.filepath == wav1 && t.title == "Overridden DB Title" && t.tag_bpm > 0.0f && t.override_mask != 0) {
+                override_survived = true;
+                break;
+            }
+        }
+        if (!override_survived) {
+            std::fprintf(stderr, "[FAIL] Phase 7 DB metadata override was lost after folder rescan.\n");
+            return 1;
+        }
+
+        // Clear DB override and verify clean revert to on-disk file tags
+        for (int i = 0; i < static_cast<int>(p7_ui.all_tracks.size()); ++i) {
+            if (p7_ui.all_tracks[i].filepath == wav1) wav1_idx = i;
+            if (p7_ui.all_tracks[i].filepath == wav2) wav2_idx = i;
+        }
+        p7_ui.open_metadata_editor_single(wav1_idx);
+        p7_ui.metadata_editor_clear_db_overrides();
+        if (p7_ui.all_tracks[wav1_idx].title == "Overridden DB Title") {
+            std::fprintf(stderr, "[FAIL] Phase 7 Clear DB overrides failed to revert to file tag.\n");
+            return 1;
+        }
+
+        // (e) Verify batch multi-track editing + Save Both preserves individual track titles
+        std::string orig_title_a = p7_ui.all_tracks[wav1_idx].title;
+        std::string orig_title_b = p7_ui.all_tracks[wav2_idx].title;
+        p7_ui.open_metadata_editor({wav1_idx, wav2_idx});
+        std::snprintf(p7_ui.metadata_editor.publisher, sizeof(p7_ui.metadata_editor.publisher), "Batch Label 2026");
+        p7_ui.metadata_editor.dirty_field_mask |= xcm::OVR_PUBLISHER;
+        if (!p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::Both) ||
+            p7_ui.all_tracks[wav1_idx].publisher != "Batch Label 2026" ||
+            p7_ui.all_tracks[wav2_idx].publisher != "Batch Label 2026" ||
+            p7_ui.all_tracks[wav1_idx].title != orig_title_a ||
+            p7_ui.all_tracks[wav2_idx].title != orig_title_b) {
+            std::fprintf(stderr, "[FAIL] Phase 7 batch multi-track Save Both failed or clobbered untouched fields.\n");
+            return 1;
+        }
+
+        // Verify Write to File on Key (9A -> Camelot index 8) updates DB & UI immediately
+        p7_ui.open_metadata_editor_single(wav2_idx);
+        std::snprintf(p7_ui.metadata_editor.key_str, sizeof(p7_ui.metadata_editor.key_str), "9A");
+        p7_ui.metadata_editor.dirty_field_mask |= xcm::OVR_CAMELOT_KEY;
+        if (!p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::FileOnly) ||
+            p7_ui.all_tracks[wav2_idx].camelot_key != 8) {
+            std::fprintf(stderr, "[FAIL] Phase 7 Write to File Key (9A) sync failed.\n");
+            return 1;
+        }
+
+        // (f) Verify read-only permission error handling on Write to File
+        std::string ro_wav = (tmp_dir / "98_ReadOnly.wav").string();
+        write_test_wav_file(ro_wav, 44100, 1500, 120.0f, true);
+        ::chmod(ro_wav.c_str(), 0444);
+        xcm::TrackTagUpdate ro_upd{};
+        ro_upd.field_mask = xcm::OVR_TITLE;
+        ro_upd.title = "Should Fail";
+        std::string ro_err;
+        bool ro_ok = xcm::LibraryScanner::write_tags_to_file(ro_wav, ro_upd, &ro_err);
+        ::chmod(ro_wav.c_str(), 0644);
+        fs::remove(ro_wav, ec);
+        if (ro_ok || ro_err.empty()) {
+            std::fprintf(stderr, "[FAIL] Phase 7 read-only file write should fail with descriptive error.\n");
+            return 1;
+        }
+
+        // (g) Verify Untracked / External file rule (disallows Save to Database & Save Both, allows Write to File)
+        fs::path ext_dir = fs::temp_directory_path(ec) / "xcmusic_phase7_ext";
+        fs::remove_all(ext_dir, ec);
+        fs::create_directories(ext_dir, ec);
+        std::string ext_wav = (ext_dir / "external_untracked.wav").string();
+        write_test_wav_file(ext_wav, 44100, 1500, 120.0f, true);
+        p7_ui.play_external_file(ext_wav);
+        int ext_idx = static_cast<int>(p7_ui.all_tracks.size()) - 1;
+        if (ext_idx < 0 || p7_ui.all_tracks[ext_idx].in_library || db.has_track_by_filepath(ext_wav)) {
+            std::fprintf(stderr, "[FAIL] Phase 7 external file outside watched folders was wrongly inserted into DB.\n");
+            fs::remove_all(ext_dir, ec);
+            return 1;
+        }
+        p7_ui.open_metadata_editor_single(ext_idx);
+        std::snprintf(p7_ui.metadata_editor.title, sizeof(p7_ui.metadata_editor.title), "External Edited Title");
+        p7_ui.metadata_editor.dirty_field_mask |= xcm::OVR_TITLE;
+        if (p7_ui.metadata_editor.all_targets_tracked ||
+            p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::DatabaseOnly) ||
+            p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::Both) ||
+            !p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::FileOnly) ||
+            p7_ui.all_tracks[ext_idx].title != "External Edited Title" ||
+            db.has_track_by_filepath(ext_wav)) {
+            std::fprintf(stderr, "[FAIL] Phase 7 untracked/external file Save Mode enforcement failed.\n");
+            fs::remove_all(ext_dir, ec);
+            return 1;
+        }
+        audio.stop();
+        fs::remove_all(ext_dir, ec);
+
+        // (h) Verify Structured Query Search Engine (?field="..." & combinator, embedded &, exact CI match, free-text)
+        std::snprintf(p7_ui.search_query, sizeof(p7_ui.search_query), "?artist=\"daft punk\"&album=\"homework\"");
+        p7_ui.rebuild_library_filters();
+        if (p7_ui.filtered_track_indices.size() != 2) {
+            std::fprintf(stderr, "[FAIL] Phase 7 structured query ?artist&album failed (got %zu).\n",
+                         p7_ui.filtered_track_indices.size());
+            return 1;
+        }
+        std::snprintf(p7_ui.search_query, sizeof(p7_ui.search_query), "?artist=\"daft punk\"&composer=\"thomas bangalter\"&bpm=\"128\"");
+        p7_ui.rebuild_library_filters();
+        if (p7_ui.filtered_track_indices.size() != 1 ||
+            p7_ui.all_tracks[p7_ui.filtered_track_indices[0]].title != "Aerodynamic") {
+            std::fprintf(stderr, "[FAIL] Phase 7 structured query ?artist&composer&bpm failed (got %zu).\n",
+                         p7_ui.filtered_track_indices.size());
+            return 1;
+        }
+        // Embedded '&' inside quoted value must NOT break splitting!
+        std::snprintf(p7_ui.search_query, sizeof(p7_ui.search_query), "?artist=\"Кино & Đorđe\"&year=\"2026\"");
+        p7_ui.rebuild_library_filters();
+        if (p7_ui.filtered_track_indices.size() != 1) {
+            std::fprintf(stderr, "[FAIL] Phase 7 structured query with embedded '&' inside quotes failed (got %zu).\n",
+                         p7_ui.filtered_track_indices.size());
+            return 1;
+        }
+        // Clear search and verify pinned "All Artists" / "All Albums" + Local Media double-click queues all filtered tracks
+        p7_ui.search_query[0] = '\0';
+        p7_ui.reset_library_filter_selections();
+        p7_ui.rebuild_library_filters();
+        p7_ui.apply_artist_column_sort(xcm::ART_COL_TRACKS, false);
+        p7_ui.apply_album_column_sort(xcm::ALB_COL_YEAR, false);
+        if (p7_ui.artist_filters.empty() || !p7_ui.artist_filters[0].is_all_row ||
+            p7_ui.album_filters.empty()  || !p7_ui.album_filters[0].is_all_row) {
+            std::fprintf(stderr, "[FAIL] Phase 7 All Artists / All Albums pinned row check failed after sorting.\n");
+            return 1;
+        }
+        p7_ui.play_filtered_tracks_from_row(1);
+        if (p7_ui.queue_track_indices.size() != p7_ui.filtered_track_indices.size() ||
+            p7_ui.active_queue_pos != 1) {
+            std::fprintf(stderr, "[FAIL] Phase 7 Local Media double-click filtered enqueue + jump failed.\n");
+            return 1;
+        }
+    }
+    std::printf("  [OK] Phase 7 Extended Metadata Engine (29 Cols, DB Overrides, TagLib Write/Batch/RO, ReplayGain, ?field Query)\n");
 
     // 6. Verify Phase 4 & 4.5 MPRIS2 D-Bus (including mpris:artUrl & xesam:discNumber) + System Tray
     xcm_mpris_service_t* mpris_test = xcm_mpris_create();

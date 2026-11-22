@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <xxhash.h>
 
 namespace xcm {
@@ -24,7 +25,214 @@ std::string safe_column_text(sqlite3_stmt* stmt, int col) {
     return txt ? reinterpret_cast<const char*>(txt) : "";
 }
 
+void hydrate_track_row_from_stmt(sqlite3_stmt* stmt, DbTrackRecord& r) {
+    r.track_id        = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
+    r.filepath        = safe_column_text(stmt, 1);
+    r.mtime           = sqlite3_column_int64(stmt, 2);
+    r.file_size       = static_cast<uint64_t>(sqlite3_column_int64(stmt, 3));
+    r.title           = safe_column_text(stmt, 4);
+    r.artist          = safe_column_text(stmt, 5);
+    r.artist_hash     = static_cast<uint32_t>(sqlite3_column_int64(stmt, 6));
+    r.album           = safe_column_text(stmt, 7);
+    r.album_hash      = static_cast<uint32_t>(sqlite3_column_int64(stmt, 8));
+    r.album_artist    = safe_column_text(stmt, 9);
+    r.genre           = safe_column_text(stmt, 10);
+    r.composer        = safe_column_text(stmt, 11);
+    r.publisher       = safe_column_text(stmt, 12);
+    r.comment         = safe_column_text(stmt, 13);
+    r.codec_type      = safe_column_text(stmt, 14);
+    r.year            = sqlite3_column_int(stmt, 15);
+    r.track_num       = sqlite3_column_int(stmt, 16);
+    r.disc_num        = std::max(1, sqlite3_column_int(stmt, 17));
+    r.duration_sec    = sqlite3_column_double(stmt, 18);
+    r.bitrate_kbps    = sqlite3_column_int(stmt, 19);
+    r.sample_rate     = sqlite3_column_int(stmt, 20);
+    r.channels        = sqlite3_column_int(stmt, 21);
+    r.rating          = sqlite3_column_int(stmt, 22);
+    r.play_count      = sqlite3_column_int(stmt, 23);
+    r.last_played_at  = sqlite3_column_int64(stmt, 24);
+
+    if (sqlite3_column_type(stmt, 25) != SQLITE_NULL) {
+        r.has_album_gain = true;
+        r.album_gain_db  = static_cast<float>(sqlite3_column_double(stmt, 25));
+    } else {
+        r.has_album_gain = false;
+        r.album_gain_db  = 0.0f;
+    }
+    if (sqlite3_column_type(stmt, 26) != SQLITE_NULL) {
+        r.has_track_gain = true;
+        r.track_gain_db  = static_cast<float>(sqlite3_column_double(stmt, 26));
+    } else {
+        r.has_track_gain = false;
+        r.track_gain_db  = 0.0f;
+    }
+
+    r.tag_bpm         = static_cast<float>(sqlite3_column_double(stmt, 27));
+    r.date_added      = sqlite3_column_int64(stmt, 28);
+    r.last_updated_at = sqlite3_column_int64(stmt, 29);
+
+    r.mir_status      = sqlite3_column_int(stmt, 30);
+    r.mir_bpm         = static_cast<float>(sqlite3_column_double(stmt, 31));
+    r.camelot_key     = static_cast<uint8_t>(std::clamp(sqlite3_column_int(stmt, 32), 0, 23));
+    r.global_energy   = static_cast<float>(sqlite3_column_double(stmt, 33));
+    r.num_beats       = static_cast<uint32_t>(std::max(0, sqlite3_column_int(stmt, 34)));
+    if (sqlite3_column_type(stmt, 35) != SQLITE_NULL) {
+        r.vocal_activity = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 35), 0.0, 1.0));
+    } else {
+        r.vocal_activity = 0.25f;
+    }
+
+    // Apply DB metadata overrides (columns 36..51) so DB edits take global priority
+    const uint32_t mask = static_cast<uint32_t>(sqlite3_column_int64(stmt, 36));
+    r.override_mask = mask;
+    if (mask != 0u) {
+        if (mask & OVR_TITLE)        r.title        = safe_column_text(stmt, 37);
+        if (mask & OVR_ARTIST) {
+            r.artist      = safe_column_text(stmt, 38);
+            r.artist_hash = DatabaseManager::compute_string_hash32(DatabaseManager::normalize_for_hash(r.artist));
+        }
+        if (mask & OVR_ALBUM) {
+            r.album      = safe_column_text(stmt, 39);
+            r.album_hash = DatabaseManager::compute_string_hash32(DatabaseManager::normalize_for_hash(r.album));
+        }
+        if (mask & OVR_ALBUM_ARTIST) r.album_artist = safe_column_text(stmt, 40);
+        if (mask & OVR_GENRE)        r.genre        = safe_column_text(stmt, 41);
+        if (mask & OVR_COMPOSER)     r.composer     = safe_column_text(stmt, 42);
+        if (mask & OVR_PUBLISHER)    r.publisher    = safe_column_text(stmt, 43);
+        if (mask & OVR_COMMENT)      r.comment      = safe_column_text(stmt, 44);
+        if (mask & OVR_YEAR)         r.year         = sqlite3_column_int(stmt, 45);
+        if (mask & OVR_TRACK_NUM)    r.track_num    = sqlite3_column_int(stmt, 46);
+        if (mask & OVR_DISC_NUM)     r.disc_num     = std::max(1, sqlite3_column_int(stmt, 47));
+        if (mask & OVR_TAG_BPM)      r.tag_bpm      = static_cast<float>(sqlite3_column_double(stmt, 48));
+        if (mask & OVR_CAMELOT_KEY)  r.camelot_key  = static_cast<uint8_t>(std::clamp(sqlite3_column_int(stmt, 49), 0, 23));
+        if (mask & OVR_ALBUM_GAIN) {
+            if (sqlite3_column_type(stmt, 50) != SQLITE_NULL) {
+                r.has_album_gain = true;
+                r.album_gain_db  = static_cast<float>(sqlite3_column_double(stmt, 50));
+            } else {
+                r.has_album_gain = false;
+                r.album_gain_db  = 0.0f;
+            }
+        }
+        if (mask & OVR_TRACK_GAIN) {
+            if (sqlite3_column_type(stmt, 51) != SQLITE_NULL) {
+                r.has_track_gain = true;
+                r.track_gain_db  = static_cast<float>(sqlite3_column_double(stmt, 51));
+            } else {
+                r.has_track_gain = false;
+                r.track_gain_db  = 0.0f;
+            }
+        }
+    }
+
+    // Authoritative BPM precedence: populated tag_bpm (file tag or DB override) overrides MIR nominal_bpm
+    if (r.tag_bpm > 0.0f) {
+        r.nominal_bpm = r.tag_bpm;
+    } else if (r.mir_bpm > 0.0f) {
+        r.nominal_bpm = r.mir_bpm;
+    } else {
+        r.nominal_bpm = 120.0f;
+    }
+}
+
+static constexpr const char* kSelectTrackFullColumnsSql = R"SQL(
+    SELECT
+        t.track_id, t.filepath, t.mtime, t.file_size,
+        t.title, t.artist, t.artist_hash, t.album, t.album_hash,
+        COALESCE(t.album_artist, ''), t.genre,
+        COALESCE(t.composer, ''), COALESCE(t.publisher, ''), COALESCE(t.comment, ''),
+        COALESCE(t.codec_type, ''),
+        t.year, t.track_num, COALESCE(t.disc_num, 1), t.duration_sec,
+        t.bitrate_kbps, t.sample_rate, t.channels,
+        t.rating, t.play_count, t.last_played_at,
+        t.album_gain_db, t.track_gain_db,
+        COALESCE(t.tag_bpm, 0.0), COALESCE(t.date_added, 0), COALESCE(t.last_updated_at, 0),
+        COALESCE(a.status, 0),
+        COALESCE(a.nominal_bpm, 0.0),
+        COALESCE(a.camelot_key, 7),
+        COALESCE(a.global_energy, 0.72),
+        COALESCE(a.num_beats, 0),
+        (SELECT AVG(c.vocal_prob) FROM autodj_cues c WHERE c.track_id = t.track_id),
+        COALESCE(o.override_mask, 0),
+        COALESCE(o.title, ''), COALESCE(o.artist, ''), COALESCE(o.album, ''),
+        COALESCE(o.album_artist, ''), COALESCE(o.genre, ''),
+        COALESCE(o.composer, ''), COALESCE(o.publisher, ''), COALESCE(o.comment, ''),
+        COALESCE(o.year, 0), COALESCE(o.track_num, 0), COALESCE(o.disc_num, 1),
+        COALESCE(o.tag_bpm, 0.0), COALESCE(o.camelot_key, 7),
+        o.album_gain_db, o.track_gain_db
+    FROM tracks t
+    LEFT JOIN autodj_analysis a ON a.track_id = t.track_id
+    LEFT JOIN track_metadata_overrides o ON o.track_id = t.track_id
+)SQL";
+
 } // namespace
+
+// =============================================================================
+// DbTableLayout Serialization (Order, Widths, Visibility, Sort)
+// =============================================================================
+std::string DbTableLayout::serialize() const {
+    std::ostringstream oss;
+    oss << "v1|mask=" << visibility_mask
+        << "|sort=" << sort_col_id
+        << "|asc=" << (sort_ascending ? 1 : 0)
+        << "|ord=";
+    for (size_t i = 0; i < column_order.size(); ++i) {
+        if (i > 0) oss << ',';
+        oss << column_order[i];
+    }
+    oss << "|w=";
+    for (size_t i = 0; i < column_widths.size(); ++i) {
+        if (i > 0) oss << ',';
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f", column_widths[i]);
+        oss << buf;
+    }
+    return oss.str();
+}
+
+bool DbTableLayout::deserialize(const std::string& text, DbTableLayout& out_layout) {
+    if (text.rfind("v1|", 0) != 0) {
+        return false;
+    }
+    DbTableLayout parsed;
+    size_t pos = 3;
+    while (pos < text.size()) {
+        size_t next = text.find('|', pos);
+        std::string token = (next == std::string::npos) ? text.substr(pos) : text.substr(pos, next - pos);
+        pos = (next == std::string::npos) ? text.size() : (next + 1);
+
+        size_t eq = token.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = token.substr(0, eq);
+        std::string val = token.substr(eq + 1);
+
+        if (key == "mask") {
+            parsed.visibility_mask = std::strtoull(val.c_str(), nullptr, 10);
+        } else if (key == "sort") {
+            parsed.sort_col_id = std::atoi(val.c_str());
+        } else if (key == "asc") {
+            parsed.sort_ascending = (std::atoi(val.c_str()) != 0);
+        } else if (key == "ord" && !val.empty()) {
+            std::istringstream iss(val);
+            std::string item;
+            while (std::getline(iss, item, ',')) {
+                if (!item.empty()) {
+                    parsed.column_order.push_back(static_cast<int16_t>(std::atoi(item.c_str())));
+                }
+            }
+        } else if (key == "w" && !val.empty()) {
+            std::istringstream iss(val);
+            std::string item;
+            while (std::getline(iss, item, ',')) {
+                if (!item.empty()) {
+                    parsed.column_widths.push_back(std::strtof(item.c_str(), nullptr));
+                }
+            }
+        }
+    }
+    out_layout = std::move(parsed);
+    return true;
+}
 
 DatabaseManager::~DatabaseManager() {
     close();
@@ -98,7 +306,12 @@ bool DatabaseManager::initialize_schema() {
             artist_hash     INTEGER NOT NULL DEFAULT 0,
             album           TEXT NOT NULL DEFAULT '',
             album_hash      INTEGER NOT NULL DEFAULT 0,
+            album_artist    TEXT NOT NULL DEFAULT '',
             genre           TEXT NOT NULL DEFAULT '',
+            composer        TEXT NOT NULL DEFAULT '',
+            publisher       TEXT NOT NULL DEFAULT '',
+            comment         TEXT NOT NULL DEFAULT '',
+            codec_type      TEXT NOT NULL DEFAULT '',
             year            INTEGER NOT NULL DEFAULT 0,
             track_num       INTEGER NOT NULL DEFAULT 0,
             disc_num        INTEGER NOT NULL DEFAULT 1,
@@ -108,12 +321,38 @@ bool DatabaseManager::initialize_schema() {
             channels        INTEGER NOT NULL DEFAULT 2,
             rating          INTEGER NOT NULL DEFAULT 0,
             play_count      INTEGER NOT NULL DEFAULT 0,
-            last_played_at  INTEGER NOT NULL DEFAULT 0
+            last_played_at  INTEGER NOT NULL DEFAULT 0,
+            album_gain_db   REAL,
+            track_gain_db   REAL,
+            tag_bpm         REAL NOT NULL DEFAULT 0.0,
+            date_added      INTEGER NOT NULL DEFAULT 0,
+            last_updated_at INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
         CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album);
         CREATE INDEX IF NOT EXISTS idx_tracks_title  ON tracks(title);
+
+        CREATE TABLE IF NOT EXISTS track_metadata_overrides (
+            track_id        INTEGER PRIMARY KEY REFERENCES tracks(track_id) ON DELETE CASCADE,
+            override_mask   INTEGER NOT NULL DEFAULT 0,
+            title           TEXT NOT NULL DEFAULT '',
+            artist          TEXT NOT NULL DEFAULT '',
+            album           TEXT NOT NULL DEFAULT '',
+            album_artist    TEXT NOT NULL DEFAULT '',
+            genre           TEXT NOT NULL DEFAULT '',
+            composer        TEXT NOT NULL DEFAULT '',
+            publisher       TEXT NOT NULL DEFAULT '',
+            comment         TEXT NOT NULL DEFAULT '',
+            year            INTEGER NOT NULL DEFAULT 0,
+            track_num       INTEGER NOT NULL DEFAULT 0,
+            disc_num        INTEGER NOT NULL DEFAULT 1,
+            tag_bpm         REAL NOT NULL DEFAULT 0.0,
+            camelot_key     INTEGER NOT NULL DEFAULT 0,
+            album_gain_db   REAL,
+            track_gain_db   REAL,
+            updated_at      INTEGER NOT NULL DEFAULT 0
+        );
 
         CREATE TABLE IF NOT EXISTS autodj_analysis (
             track_id        INTEGER PRIMARY KEY REFERENCES tracks(track_id) ON DELETE CASCADE,
@@ -199,7 +438,10 @@ bool DatabaseManager::initialize_schema() {
             replaygain_enabled   INTEGER NOT NULL DEFAULT 1,
             close_to_tray        INTEGER NOT NULL DEFAULT 0,
             ui_scale_mode        INTEGER NOT NULL DEFAULT 0,
-            table_column_mask    INTEGER NOT NULL DEFAULT 0
+            table_column_mask    INTEGER NOT NULL DEFAULT 0,
+            tracks_table_layout  TEXT NOT NULL DEFAULT '',
+            artists_table_layout TEXT NOT NULL DEFAULT '',
+            albums_table_layout  TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS session_queue (
@@ -215,11 +457,42 @@ bool DatabaseManager::initialize_schema() {
     // Migrate existing databases to add newer columns seamlessly
     sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN disc_num INTEGER NOT NULL DEFAULT 1;",
                  nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN album_artist TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN composer TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN publisher TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN comment TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN codec_type TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN album_gain_db REAL;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN track_gain_db REAL;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN tag_bpm REAL NOT NULL DEFAULT 0.0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN date_added INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN last_updated_at INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "UPDATE tracks SET date_added = CASE WHEN mtime > 0 THEN mtime ELSE CAST(strftime('%s','now') AS INTEGER) END WHERE date_added = 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "UPDATE tracks SET last_updated_at = date_added WHERE last_updated_at = 0;",
+                 nullptr, nullptr, nullptr);
+
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN close_to_tray INTEGER NOT NULL DEFAULT 0;",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN ui_scale_mode INTEGER NOT NULL DEFAULT 0;",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN table_column_mask INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN tracks_table_layout TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN artists_table_layout TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN albums_table_layout TEXT NOT NULL DEFAULT '';",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE autodj_analysis ADD COLUMN mir_version INTEGER NOT NULL DEFAULT 1;",
                  nullptr, nullptr, nullptr);
@@ -308,6 +581,10 @@ bool DatabaseManager::upsert_track_unlocked(const DbTrackRecord& rec,
     sqlite3_reset(stmt_track);
     sqlite3_clear_bindings(stmt_track);
 
+    const int64_t now = current_unix_time();
+    const int64_t added_ts   = (rec.date_added > 0) ? rec.date_added : now;
+    const int64_t updated_ts = (rec.last_updated_at > 0) ? rec.last_updated_at : now;
+
     sqlite3_bind_int64(stmt_track, 1,  static_cast<sqlite3_int64>(rec.track_id));
     sqlite3_bind_text(stmt_track,  2,  rec.filepath.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt_track, 3,  rec.mtime);
@@ -317,15 +594,33 @@ bool DatabaseManager::upsert_track_unlocked(const DbTrackRecord& rec,
     sqlite3_bind_int64(stmt_track, 7,  static_cast<sqlite3_int64>(rec.artist_hash));
     sqlite3_bind_text(stmt_track,  8,  rec.album.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt_track, 9,  static_cast<sqlite3_int64>(rec.album_hash));
-    sqlite3_bind_text(stmt_track,  10, rec.genre.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt_track,   11, rec.year);
-    sqlite3_bind_int(stmt_track,   12, rec.track_num);
-    sqlite3_bind_int(stmt_track,   13, std::max(1, rec.disc_num));
-    sqlite3_bind_double(stmt_track,14, rec.duration_sec);
-    sqlite3_bind_int(stmt_track,   15, rec.bitrate_kbps);
-    sqlite3_bind_int(stmt_track,   16, rec.sample_rate);
-    sqlite3_bind_int(stmt_track,   17, rec.channels);
-    sqlite3_bind_int(stmt_track,   18, rec.rating);
+    sqlite3_bind_text(stmt_track,  10, rec.album_artist.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt_track,  11, rec.genre.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt_track,  12, rec.composer.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt_track,  13, rec.publisher.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt_track,  14, rec.comment.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt_track,  15, rec.codec_type.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt_track,   16, rec.year);
+    sqlite3_bind_int(stmt_track,   17, rec.track_num);
+    sqlite3_bind_int(stmt_track,   18, std::max(1, rec.disc_num));
+    sqlite3_bind_double(stmt_track,19, rec.duration_sec);
+    sqlite3_bind_int(stmt_track,   20, rec.bitrate_kbps);
+    sqlite3_bind_int(stmt_track,   21, rec.sample_rate);
+    sqlite3_bind_int(stmt_track,   22, rec.channels);
+    sqlite3_bind_int(stmt_track,   23, rec.rating);
+    if (rec.has_album_gain) {
+        sqlite3_bind_double(stmt_track, 24, static_cast<double>(rec.album_gain_db));
+    } else {
+        sqlite3_bind_null(stmt_track, 24);
+    }
+    if (rec.has_track_gain) {
+        sqlite3_bind_double(stmt_track, 25, static_cast<double>(rec.track_gain_db));
+    } else {
+        sqlite3_bind_null(stmt_track, 25);
+    }
+    sqlite3_bind_double(stmt_track, 26, static_cast<double>(std::max(0.0f, rec.tag_bpm)));
+    sqlite3_bind_int64(stmt_track,  27, added_ts);
+    sqlite3_bind_int64(stmt_track,  28, updated_ts);
 
     if (sqlite3_step(stmt_track) != SQLITE_DONE) {
         return false;
@@ -334,11 +629,11 @@ bool DatabaseManager::upsert_track_unlocked(const DbTrackRecord& rec,
     if (stmt_mir) {
         sqlite3_reset(stmt_mir);
         sqlite3_clear_bindings(stmt_mir);
-        sqlite3_bind_int64(stmt_mir, 1, static_cast<sqlite3_int64>(rec.track_id));
-        sqlite3_bind_int(stmt_mir,   2, rec.mir_status);
-        sqlite3_bind_double(stmt_mir,3, static_cast<double>(rec.nominal_bpm));
-        sqlite3_bind_int(stmt_mir,   4, static_cast<int>(rec.camelot_key));
-        sqlite3_bind_double(stmt_mir,5, static_cast<double>(rec.global_energy));
+        sqlite3_bind_text(stmt_mir,   1, rec.filepath.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt_mir,    2, rec.mir_status);
+        sqlite3_bind_double(stmt_mir, 3, static_cast<double>(rec.nominal_bpm));
+        sqlite3_bind_int(stmt_mir,    4, static_cast<int>(rec.camelot_key));
+        sqlite3_bind_double(stmt_mir, 5, static_cast<double>(rec.global_energy));
         sqlite3_step(stmt_mir);
     }
 
@@ -358,35 +653,49 @@ bool DatabaseManager::upsert_tracks_batch(const std::vector<DbTrackRecord>& reco
     static constexpr const char* kUpsertTrackSql = R"SQL(
         INSERT INTO tracks (
             track_id, filepath, mtime, file_size,
-            title, artist, artist_hash, album, album_hash, genre,
-            year, track_num, disc_num, duration_sec, bitrate_kbps, sample_rate, channels, rating
+            title, artist, artist_hash, album, album_hash,
+            album_artist, genre, composer, publisher, comment, codec_type,
+            year, track_num, disc_num, duration_sec, bitrate_kbps, sample_rate, channels, rating,
+            album_gain_db, track_gain_db, tag_bpm, date_added, last_updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4,
-            ?5, ?6, ?7, ?8, ?9, ?10,
-            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
+            ?5, ?6, ?7, ?8, ?9,
+            ?10, ?11, ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+            ?24, ?25, ?26, ?27, ?28
         )
         ON CONFLICT(filepath) DO UPDATE SET
-            mtime        = excluded.mtime,
-            file_size    = excluded.file_size,
-            title        = excluded.title,
-            artist       = excluded.artist,
-            artist_hash  = excluded.artist_hash,
-            album        = excluded.album,
-            album_hash   = excluded.album_hash,
-            genre        = excluded.genre,
-            year         = excluded.year,
-            track_num    = excluded.track_num,
-            disc_num     = excluded.disc_num,
-            duration_sec = excluded.duration_sec,
-            bitrate_kbps = excluded.bitrate_kbps,
-            sample_rate  = excluded.sample_rate,
-            channels     = excluded.channels;
+            mtime           = excluded.mtime,
+            file_size       = excluded.file_size,
+            title           = excluded.title,
+            artist          = excluded.artist,
+            artist_hash     = excluded.artist_hash,
+            album           = excluded.album,
+            album_hash      = excluded.album_hash,
+            album_artist    = excluded.album_artist,
+            genre           = excluded.genre,
+            composer        = excluded.composer,
+            publisher       = excluded.publisher,
+            comment         = excluded.comment,
+            codec_type      = excluded.codec_type,
+            year            = excluded.year,
+            track_num       = excluded.track_num,
+            disc_num        = excluded.disc_num,
+            duration_sec    = excluded.duration_sec,
+            bitrate_kbps    = excluded.bitrate_kbps,
+            sample_rate     = excluded.sample_rate,
+            channels        = excluded.channels,
+            album_gain_db   = excluded.album_gain_db,
+            track_gain_db   = excluded.track_gain_db,
+            tag_bpm         = excluded.tag_bpm,
+            date_added      = CASE WHEN tracks.date_added > 0 THEN tracks.date_added ELSE excluded.date_added END,
+            last_updated_at = excluded.last_updated_at;
     )SQL";
 
     static constexpr const char* kUpsertMirSql = R"SQL(
         INSERT OR IGNORE INTO autodj_analysis (
             track_id, status, nominal_bpm, camelot_key, global_energy, num_beats
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 0);
+        ) SELECT track_id, ?2, ?3, ?4, ?5, 0 FROM tracks WHERE filepath = ?1;
     )SQL";
 
     sqlite3_stmt* stmt_track = nullptr;
@@ -412,60 +721,21 @@ std::vector<DbTrackRecord> DatabaseManager::load_all_tracks() {
     std::vector<DbTrackRecord> out;
     if (!db_) return out;
 
-    static constexpr const char* kQuerySql = R"SQL(
-        SELECT
-            t.track_id, t.filepath, t.mtime, t.file_size,
-            t.title, t.artist, t.artist_hash, t.album, t.album_hash, t.genre,
-            t.year, t.track_num, COALESCE(t.disc_num, 1), t.duration_sec, t.bitrate_kbps, t.sample_rate, t.channels,
-            t.rating, t.play_count, t.last_played_at,
-            COALESCE(a.status, 0),
-            COALESCE(a.nominal_bpm, 120.0),
-            COALESCE(a.camelot_key, 7),
-            COALESCE(a.global_energy, 0.72),
-            COALESCE(a.num_beats, 0),
-            (SELECT AVG(c.vocal_prob) FROM autodj_cues c WHERE c.track_id = t.track_id)
-        FROM tracks t
-        LEFT JOIN autodj_analysis a ON a.track_id = t.track_id
-        ORDER BY LOWER(t.artist) ASC, LOWER(t.album) ASC, COALESCE(t.disc_num, 1) ASC, t.track_num ASC, LOWER(t.title) ASC;
-    )SQL";
+    std::string sql = std::string(kSelectTrackFullColumnsSql) +
+        " ORDER BY LOWER(CASE WHEN (COALESCE(o.override_mask, 0) & 2) != 0 THEN o.artist ELSE t.artist END) ASC,"
+        " LOWER(CASE WHEN (COALESCE(o.override_mask, 0) & 4) != 0 THEN o.album ELSE t.album END) ASC,"
+        " CASE WHEN (COALESCE(o.override_mask, 0) & 1024) != 0 THEN o.disc_num ELSE COALESCE(t.disc_num, 1) END ASC,"
+        " CASE WHEN (COALESCE(o.override_mask, 0) & 512) != 0 THEN o.track_num ELSE t.track_num END ASC,"
+        " LOWER(CASE WHEN (COALESCE(o.override_mask, 0) & 1) != 0 THEN o.title ELSE t.title END) ASC;";
 
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kQuerySql, -1, &stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         return out;
     }
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         DbTrackRecord r;
-        r.track_id       = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
-        r.filepath       = safe_column_text(stmt, 1);
-        r.mtime          = sqlite3_column_int64(stmt, 2);
-        r.file_size      = static_cast<uint64_t>(sqlite3_column_int64(stmt, 3));
-        r.title          = safe_column_text(stmt, 4);
-        r.artist         = safe_column_text(stmt, 5);
-        r.artist_hash    = static_cast<uint32_t>(sqlite3_column_int64(stmt, 6));
-        r.album          = safe_column_text(stmt, 7);
-        r.album_hash     = static_cast<uint32_t>(sqlite3_column_int64(stmt, 8));
-        r.genre          = safe_column_text(stmt, 9);
-        r.year           = sqlite3_column_int(stmt, 10);
-        r.track_num      = sqlite3_column_int(stmt, 11);
-        r.disc_num       = std::max(1, sqlite3_column_int(stmt, 12));
-        r.duration_sec   = sqlite3_column_double(stmt, 13);
-        r.bitrate_kbps   = sqlite3_column_int(stmt, 14);
-        r.sample_rate    = sqlite3_column_int(stmt, 15);
-        r.channels       = sqlite3_column_int(stmt, 16);
-        r.rating         = sqlite3_column_int(stmt, 17);
-        r.play_count     = sqlite3_column_int(stmt, 18);
-        r.last_played_at = sqlite3_column_int64(stmt, 19);
-        r.mir_status     = sqlite3_column_int(stmt, 20);
-        r.nominal_bpm    = static_cast<float>(sqlite3_column_double(stmt, 21));
-        r.camelot_key    = static_cast<uint8_t>(std::clamp(sqlite3_column_int(stmt, 22), 0, 23));
-        r.global_energy  = static_cast<float>(sqlite3_column_double(stmt, 23));
-        r.num_beats      = static_cast<uint32_t>(std::max(0, sqlite3_column_int(stmt, 24)));
-        if (sqlite3_column_type(stmt, 25) != SQLITE_NULL) {
-            r.vocal_activity = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 25), 0.0, 1.0));
-        } else {
-            r.vocal_activity = 0.25f;
-        }
+        hydrate_track_row_from_stmt(stmt, r);
         out.push_back(std::move(r));
     }
 
@@ -473,19 +743,380 @@ std::vector<DbTrackRecord> DatabaseManager::load_all_tracks() {
     return out;
 }
 
+bool DatabaseManager::load_track_by_id(uint64_t track_id, DbTrackRecord& out_rec) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_rec = DbTrackRecord{};
+    if (!db_ || track_id == 0) return false;
+
+    std::string sql = std::string(kSelectTrackFullColumnsSql) + " WHERE t.track_id = ?1;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(track_id));
+    bool found = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        hydrate_track_row_from_stmt(stmt, out_rec);
+        found = true;
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+bool DatabaseManager::has_track(uint64_t track_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || track_id == 0) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT 1 FROM tracks WHERE track_id = ?1 LIMIT 1;", -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(track_id));
+    bool exists = (sqlite3_step(stmt) == SQLITE_ROW);
+    sqlite3_finalize(stmt);
+    return exists;
+}
+
+bool DatabaseManager::has_track_by_filepath(const std::string& filepath, uint64_t* out_track_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || filepath.empty()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT track_id FROM tracks WHERE filepath = ?1 LIMIT 1;", -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, filepath.c_str(), -1, SQLITE_TRANSIENT);
+    bool exists = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        exists = true;
+        if (out_track_id) {
+            *out_track_id = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
+        }
+    }
+    sqlite3_finalize(stmt);
+    return exists;
+}
+
 bool DatabaseManager::update_track_rating(uint64_t track_id, int rating) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!db_) return false;
 
-    static constexpr const char* kSql = "UPDATE tracks SET rating = ?1 WHERE track_id = ?2;";
+    static constexpr const char* kSql =
+        "UPDATE tracks SET rating = ?1, last_updated_at = ?2 WHERE track_id = ?3;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
 
     sqlite3_bind_int(stmt, 1, std::clamp(rating, 0, 5));
-    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(track_id));
+    sqlite3_bind_int64(stmt, 2, current_unix_time());
+    sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(track_id));
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
     return ok;
+}
+
+// =============================================================================
+// DB Metadata Override Layer & File-Write Sync (Phase 7)
+// =============================================================================
+bool DatabaseManager::load_track_metadata_override(uint64_t track_id, DbTrackMetadataOverride& out_ovr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_ovr = DbTrackMetadataOverride{};
+    if (!db_ || track_id == 0) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        SELECT
+            override_mask, title, artist, album, album_artist, genre,
+            composer, publisher, comment, year, track_num, disc_num,
+            tag_bpm, camelot_key, album_gain_db, track_gain_db, updated_at
+        FROM track_metadata_overrides
+        WHERE track_id = ?1;
+    )SQL";
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(track_id));
+
+    bool found = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        out_ovr.track_id      = track_id;
+        out_ovr.override_mask = static_cast<uint32_t>(sqlite3_column_int64(stmt, 0));
+        out_ovr.title         = safe_column_text(stmt, 1);
+        out_ovr.artist        = safe_column_text(stmt, 2);
+        out_ovr.album         = safe_column_text(stmt, 3);
+        out_ovr.album_artist  = safe_column_text(stmt, 4);
+        out_ovr.genre         = safe_column_text(stmt, 5);
+        out_ovr.composer      = safe_column_text(stmt, 6);
+        out_ovr.publisher     = safe_column_text(stmt, 7);
+        out_ovr.comment       = safe_column_text(stmt, 8);
+        out_ovr.year          = sqlite3_column_int(stmt, 9);
+        out_ovr.track_num     = sqlite3_column_int(stmt, 10);
+        out_ovr.disc_num      = std::max(1, sqlite3_column_int(stmt, 11));
+        out_ovr.tag_bpm       = static_cast<float>(sqlite3_column_double(stmt, 12));
+        out_ovr.camelot_key   = static_cast<uint8_t>(std::clamp(sqlite3_column_int(stmt, 13), 0, 23));
+        if (sqlite3_column_type(stmt, 14) != SQLITE_NULL) {
+            out_ovr.has_album_gain = true;
+            out_ovr.album_gain_db  = static_cast<float>(sqlite3_column_double(stmt, 14));
+        }
+        if (sqlite3_column_type(stmt, 15) != SQLITE_NULL) {
+            out_ovr.has_track_gain = true;
+            out_ovr.track_gain_db  = static_cast<float>(sqlite3_column_double(stmt, 15));
+        }
+        out_ovr.updated_at = sqlite3_column_int64(stmt, 16);
+        found = true;
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+bool DatabaseManager::save_track_metadata_override(const DbTrackMetadataOverride& ovr) {
+    if (ovr.track_id == 0 || ovr.override_mask == 0u) return false;
+
+    // Load any existing override row so partial/batch updates merge cleanly
+    DbTrackMetadataOverride merged;
+    bool had_existing = load_track_metadata_override(ovr.track_id, merged);
+    if (!had_existing) {
+        merged = DbTrackMetadataOverride{};
+        merged.track_id = ovr.track_id;
+    }
+
+    const uint32_t m = ovr.override_mask;
+    merged.override_mask |= m;
+    if (m & OVR_TITLE)        merged.title        = ovr.title;
+    if (m & OVR_ARTIST)       merged.artist       = ovr.artist;
+    if (m & OVR_ALBUM)        merged.album        = ovr.album;
+    if (m & OVR_ALBUM_ARTIST) merged.album_artist = ovr.album_artist;
+    if (m & OVR_GENRE)        merged.genre        = ovr.genre;
+    if (m & OVR_COMPOSER)     merged.composer     = ovr.composer;
+    if (m & OVR_PUBLISHER)    merged.publisher    = ovr.publisher;
+    if (m & OVR_COMMENT)      merged.comment      = ovr.comment;
+    if (m & OVR_YEAR)         merged.year         = ovr.year;
+    if (m & OVR_TRACK_NUM)    merged.track_num    = ovr.track_num;
+    if (m & OVR_DISC_NUM)     merged.disc_num     = std::max(1, ovr.disc_num);
+    if (m & OVR_TAG_BPM)      merged.tag_bpm      = std::max(0.0f, ovr.tag_bpm);
+    if (m & OVR_CAMELOT_KEY)  merged.camelot_key  = static_cast<uint8_t>(ovr.camelot_key % 24);
+    if (m & OVR_ALBUM_GAIN) {
+        merged.has_album_gain = ovr.has_album_gain;
+        merged.album_gain_db  = ovr.album_gain_db;
+    }
+    if (m & OVR_TRACK_GAIN) {
+        merged.has_track_gain = ovr.has_track_gain;
+        merged.track_gain_db  = ovr.track_gain_db;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return false;
+
+    const int64_t now = current_unix_time();
+    static constexpr const char* kUpsertOvrSql = R"SQL(
+        INSERT INTO track_metadata_overrides (
+            track_id, override_mask, title, artist, album, album_artist, genre,
+            composer, publisher, comment, year, track_num, disc_num,
+            tag_bpm, camelot_key, album_gain_db, track_gain_db, updated_at
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18
+        )
+        ON CONFLICT(track_id) DO UPDATE SET
+            override_mask = excluded.override_mask,
+            title         = excluded.title,
+            artist        = excluded.artist,
+            album         = excluded.album,
+            album_artist  = excluded.album_artist,
+            genre         = excluded.genre,
+            composer      = excluded.composer,
+            publisher     = excluded.publisher,
+            comment       = excluded.comment,
+            year          = excluded.year,
+            track_num     = excluded.track_num,
+            disc_num      = excluded.disc_num,
+            tag_bpm       = excluded.tag_bpm,
+            camelot_key   = excluded.camelot_key,
+            album_gain_db = excluded.album_gain_db,
+            track_gain_db = excluded.track_gain_db,
+            updated_at    = excluded.updated_at;
+    )SQL";
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kUpsertOvrSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+
+    sqlite3_bind_int64(stmt, 1,  static_cast<sqlite3_int64>(merged.track_id));
+    sqlite3_bind_int64(stmt, 2,  static_cast<sqlite3_int64>(merged.override_mask));
+    sqlite3_bind_text(stmt,  3,  merged.title.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt,  4,  merged.artist.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt,  5,  merged.album.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt,  6,  merged.album_artist.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt,  7,  merged.genre.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt,  8,  merged.composer.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt,  9,  merged.publisher.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt,  10, merged.comment.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt,   11, merged.year);
+    sqlite3_bind_int(stmt,   12, merged.track_num);
+    sqlite3_bind_int(stmt,   13, std::max(1, merged.disc_num));
+    sqlite3_bind_double(stmt,14, static_cast<double>(merged.tag_bpm));
+    sqlite3_bind_int(stmt,   15, static_cast<int>(merged.camelot_key));
+    if (merged.has_album_gain) {
+        sqlite3_bind_double(stmt, 16, static_cast<double>(merged.album_gain_db));
+    } else {
+        sqlite3_bind_null(stmt, 16);
+    }
+    if (merged.has_track_gain) {
+        sqlite3_bind_double(stmt, 17, static_cast<double>(merged.track_gain_db));
+    } else {
+        sqlite3_bind_null(stmt, 17);
+    }
+    sqlite3_bind_int64(stmt, 18, now);
+
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    if (ok) {
+        sqlite3_stmt* u_stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "UPDATE tracks SET last_updated_at = ?1 WHERE track_id = ?2;", -1, &u_stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(u_stmt, 1, now);
+            sqlite3_bind_int64(u_stmt, 2, static_cast<sqlite3_int64>(merged.track_id));
+            sqlite3_step(u_stmt);
+            sqlite3_finalize(u_stmt);
+        }
+    }
+    return ok;
+}
+
+bool DatabaseManager::clear_track_metadata_override(uint64_t track_id, uint32_t clear_mask) {
+    if (track_id == 0 || clear_mask == 0u) return false;
+
+    DbTrackMetadataOverride existing;
+    bool found = load_track_metadata_override(track_id, existing);
+    if (!found) return true;
+
+    const uint32_t remaining = existing.override_mask & (~clear_mask);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return false;
+
+    if (remaining == 0u) {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "DELETE FROM track_metadata_overrides WHERE track_id = ?1;", -1, &stmt, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(track_id));
+        bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+        return ok;
+    } else {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "UPDATE track_metadata_overrides SET override_mask = ?1, updated_at = ?2 WHERE track_id = ?3;",
+                               -1, &stmt, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(remaining));
+        sqlite3_bind_int64(stmt, 2, current_unix_time());
+        sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(track_id));
+        bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+        return ok;
+    }
+}
+
+bool DatabaseManager::update_track_after_file_write(const DbTrackRecord& updated_rec, uint32_t clear_override_mask) {
+    if (updated_rec.filepath.empty() && updated_rec.track_id == 0) return false;
+
+    // Resolve persisted track_id (by track_id or filepath)
+    uint64_t persisted_tid = updated_rec.track_id;
+    if (persisted_tid == 0 || !has_track(persisted_tid)) {
+        if (!has_track_by_filepath(updated_rec.filepath, &persisted_tid)) {
+            return false;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!db_) return false;
+
+        const int64_t now = current_unix_time();
+        static constexpr const char* kUpdateSql = R"SQL(
+            UPDATE tracks SET
+                mtime           = ?1,
+                file_size       = ?2,
+                title           = ?3,
+                artist          = ?4,
+                artist_hash     = ?5,
+                album           = ?6,
+                album_hash      = ?7,
+                album_artist    = ?8,
+                genre           = ?9,
+                composer        = ?10,
+                publisher       = ?11,
+                comment         = ?12,
+                codec_type      = ?13,
+                year            = ?14,
+                track_num       = ?15,
+                disc_num        = ?16,
+                duration_sec    = ?17,
+                bitrate_kbps    = ?18,
+                sample_rate     = ?19,
+                channels        = ?20,
+                album_gain_db   = ?21,
+                track_gain_db   = ?22,
+                tag_bpm         = ?23,
+                last_updated_at = ?24
+            WHERE track_id = ?25;
+        )SQL";
+
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, kUpdateSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+
+        sqlite3_bind_int64(stmt,  1,  updated_rec.mtime);
+        sqlite3_bind_int64(stmt,  2,  static_cast<sqlite3_int64>(updated_rec.file_size));
+        sqlite3_bind_text(stmt,   3,  updated_rec.title.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt,   4,  updated_rec.artist.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt,  5,  static_cast<sqlite3_int64>(updated_rec.artist_hash));
+        sqlite3_bind_text(stmt,   6,  updated_rec.album.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt,  7,  static_cast<sqlite3_int64>(updated_rec.album_hash));
+        sqlite3_bind_text(stmt,   8,  updated_rec.album_artist.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt,   9,  updated_rec.genre.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt,   10, updated_rec.composer.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt,   11, updated_rec.publisher.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt,   12, updated_rec.comment.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt,   13, updated_rec.codec_type.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt,    14, updated_rec.year);
+        sqlite3_bind_int(stmt,    15, updated_rec.track_num);
+        sqlite3_bind_int(stmt,    16, std::max(1, updated_rec.disc_num));
+        sqlite3_bind_double(stmt, 17, updated_rec.duration_sec);
+        sqlite3_bind_int(stmt,    18, updated_rec.bitrate_kbps);
+        sqlite3_bind_int(stmt,    19, updated_rec.sample_rate);
+        sqlite3_bind_int(stmt,    20, updated_rec.channels);
+        if (updated_rec.has_album_gain) {
+            sqlite3_bind_double(stmt, 21, static_cast<double>(updated_rec.album_gain_db));
+        } else {
+            sqlite3_bind_null(stmt, 21);
+        }
+        if (updated_rec.has_track_gain) {
+            sqlite3_bind_double(stmt, 22, static_cast<double>(updated_rec.track_gain_db));
+        } else {
+            sqlite3_bind_null(stmt, 22);
+        }
+        sqlite3_bind_double(stmt, 23, static_cast<double>(std::max(0.0f, updated_rec.tag_bpm)));
+        sqlite3_bind_int64(stmt,  24, now);
+        sqlite3_bind_int64(stmt,  25, static_cast<sqlite3_int64>(persisted_tid));
+
+        bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+        if (!ok) return false;
+
+        if ((clear_override_mask & OVR_CAMELOT_KEY) != 0u) {
+            sqlite3_stmt* k_stmt = nullptr;
+            if (sqlite3_prepare_v2(db_, "UPDATE autodj_analysis SET camelot_key = ?1 WHERE track_id = ?2;",
+                                   -1, &k_stmt, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int(k_stmt, 1, static_cast<int>(updated_rec.camelot_key % 24));
+                sqlite3_bind_int64(k_stmt, 2, static_cast<sqlite3_int64>(persisted_tid));
+                sqlite3_step(k_stmt);
+                sqlite3_finalize(k_stmt);
+            }
+        }
+    }
+
+    if (clear_override_mask != 0u) {
+        clear_track_metadata_override(persisted_tid, clear_override_mask);
+    }
+    return true;
 }
 
 int DatabaseManager::prune_missing_tracks() {
@@ -540,62 +1171,19 @@ std::vector<DbTrackRecord> DatabaseManager::load_pending_mir_tracks(bool include
     std::vector<DbTrackRecord> out;
     if (!db_) return out;
 
-    const char* sql = include_failed
-        ? R"SQL(
-            SELECT
-                t.track_id, t.filepath, t.mtime, t.file_size,
-                t.title, t.artist, t.artist_hash, t.album, t.album_hash, t.genre,
-                t.year, t.track_num, COALESCE(t.disc_num, 1), t.duration_sec,
-                t.bitrate_kbps, t.sample_rate, t.channels,
-                COALESCE(a.status, 0), COALESCE(a.nominal_bpm, 120.0),
-                COALESCE(a.camelot_key, 7), COALESCE(a.global_energy, 0.70)
-            FROM tracks t
-            LEFT JOIN autodj_analysis a ON a.track_id = t.track_id
-            WHERE COALESCE(a.status, 0) != 1
-            ORDER BY t.track_id ASC;
-        )SQL"
-        : R"SQL(
-            SELECT
-                t.track_id, t.filepath, t.mtime, t.file_size,
-                t.title, t.artist, t.artist_hash, t.album, t.album_hash, t.genre,
-                t.year, t.track_num, COALESCE(t.disc_num, 1), t.duration_sec,
-                t.bitrate_kbps, t.sample_rate, t.channels,
-                COALESCE(a.status, 0), COALESCE(a.nominal_bpm, 120.0),
-                COALESCE(a.camelot_key, 7), COALESCE(a.global_energy, 0.70)
-            FROM tracks t
-            LEFT JOIN autodj_analysis a ON a.track_id = t.track_id
-            WHERE COALESCE(a.status, 0) = 0
-            ORDER BY t.track_id ASC;
-        )SQL";
+    std::string sql = std::string(kSelectTrackFullColumnsSql) +
+        (include_failed
+            ? " WHERE COALESCE(a.status, 0) != 1 ORDER BY t.track_id ASC;"
+            : " WHERE COALESCE(a.status, 0) = 0 ORDER BY t.track_id ASC;");
 
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         return out;
     }
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         DbTrackRecord r;
-        r.track_id      = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
-        r.filepath      = safe_column_text(stmt, 1);
-        r.mtime         = sqlite3_column_int64(stmt, 2);
-        r.file_size     = static_cast<uint64_t>(sqlite3_column_int64(stmt, 3));
-        r.title         = safe_column_text(stmt, 4);
-        r.artist        = safe_column_text(stmt, 5);
-        r.artist_hash   = static_cast<uint32_t>(sqlite3_column_int64(stmt, 6));
-        r.album         = safe_column_text(stmt, 7);
-        r.album_hash    = static_cast<uint32_t>(sqlite3_column_int64(stmt, 8));
-        r.genre         = safe_column_text(stmt, 9);
-        r.year          = sqlite3_column_int(stmt, 10);
-        r.track_num     = sqlite3_column_int(stmt, 11);
-        r.disc_num      = std::max(1, sqlite3_column_int(stmt, 12));
-        r.duration_sec  = sqlite3_column_double(stmt, 13);
-        r.bitrate_kbps  = sqlite3_column_int(stmt, 14);
-        r.sample_rate   = sqlite3_column_int(stmt, 15);
-        r.channels      = sqlite3_column_int(stmt, 16);
-        r.mir_status    = sqlite3_column_int(stmt, 17);
-        r.nominal_bpm   = static_cast<float>(sqlite3_column_double(stmt, 18));
-        r.camelot_key   = static_cast<uint8_t>(std::clamp(sqlite3_column_int(stmt, 19), 0, 23));
-        r.global_energy = static_cast<float>(sqlite3_column_double(stmt, 20));
+        hydrate_track_row_from_stmt(stmt, r);
         out.push_back(std::move(r));
     }
     sqlite3_finalize(stmt);
@@ -880,10 +1468,15 @@ std::vector<DbHistoryRecord> DatabaseManager::load_play_history(int limit) {
 
     static constexpr const char* kSql = R"SQL(
         SELECT
-            h.history_id, h.track_id, t.filepath, t.title, t.artist, t.album, t.duration_sec,
+            h.history_id, h.track_id, t.filepath,
+            CASE WHEN (COALESCE(o.override_mask, 0) & 1) != 0 THEN o.title ELSE t.title END,
+            CASE WHEN (COALESCE(o.override_mask, 0) & 2) != 0 THEN o.artist ELSE t.artist END,
+            CASE WHEN (COALESCE(o.override_mask, 0) & 4) != 0 THEN o.album ELSE t.album END,
+            t.duration_sec,
             h.played_at, h.autodj_session
         FROM play_history h
         INNER JOIN tracks t ON t.track_id = h.track_id
+        LEFT JOIN track_metadata_overrides o ON o.track_id = t.track_id
         ORDER BY h.played_at DESC, h.history_id DESC
         LIMIT ?1;
     )SQL";
@@ -1137,7 +1730,8 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             eq_enabled, eq_auto, eq_preset_idx, preamp_db, eq_bands_blob,
             sort_column_idx, sort_ascending, browser_current_dir,
             audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled,
-            close_to_tray, ui_scale_mode, table_column_mask
+            close_to_tray, ui_scale_mode, table_column_mask,
+            tracks_table_layout, artists_table_layout, albums_table_layout
         ) VALUES (
             1,
             ?1, ?2, ?3,
@@ -1147,7 +1741,8 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20,
             ?21, ?22, ?23,
-            ?24, ?25, ?26, ?27, ?28, ?29, ?30
+            ?24, ?25, ?26, ?27, ?28, ?29, ?30,
+            ?31, ?32, ?33
         );
     )SQL";
 
@@ -1188,6 +1783,9 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
     sqlite3_bind_int(stmt,    28, state.close_to_tray ? 1 : 0);
     sqlite3_bind_int(stmt,    29, state.ui_scale_mode);
     sqlite3_bind_int64(stmt,  30, static_cast<sqlite3_int64>(state.table_column_mask));
+    sqlite3_bind_text(stmt,   31, state.tracks_table_layout.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt,   32, state.artists_table_layout.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt,   33, state.albums_table_layout.c_str(), -1, SQLITE_TRANSIENT);
 
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
@@ -1226,7 +1824,10 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
             audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled,
             COALESCE(close_to_tray, 0),
             COALESCE(ui_scale_mode, 0),
-            COALESCE(table_column_mask, 0)
+            COALESCE(table_column_mask, 0),
+            COALESCE(tracks_table_layout, ''),
+            COALESCE(artists_table_layout, ''),
+            COALESCE(albums_table_layout, '')
         FROM player_session
         WHERE session_id = 1;
     )SQL";
@@ -1276,7 +1877,10 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
     out_state.replaygain_enabled   = (sqlite3_column_int(stmt, 26) != 0);
     out_state.close_to_tray        = (sqlite3_column_int(stmt, 27) != 0);
     out_state.ui_scale_mode        = sqlite3_column_int(stmt, 28);
-    out_state.table_column_mask    = static_cast<uint32_t>(sqlite3_column_int64(stmt, 29));
+    out_state.table_column_mask    = static_cast<uint64_t>(sqlite3_column_int64(stmt, 29));
+    out_state.tracks_table_layout  = safe_column_text(stmt, 30);
+    out_state.artists_table_layout = safe_column_text(stmt, 31);
+    out_state.albums_table_layout  = safe_column_text(stmt, 32);
 
     sqlite3_finalize(stmt);
 

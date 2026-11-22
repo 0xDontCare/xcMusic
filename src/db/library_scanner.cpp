@@ -42,22 +42,73 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
-// Parse Camelot key string ("1A".."12A", "1B".."12B") or musical key into 0..23
-int parse_camelot_key_tag(const std::string& key_str) {
-    if (key_str.empty()) return -1;
-    std::string u;
-    for (char c : key_str) {
-        if (!std::isspace(static_cast<unsigned char>(c))) {
-            u.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+std::string trim_whitespace(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+std::string first_prop_value(const TagLib::PropertyMap& props, std::initializer_list<const char*> keys) {
+    for (const char* k : keys) {
+        if (props.contains(k) && !props[k].isEmpty()) {
+            std::string val = trim_whitespace(props[k].front().to8Bit(true));
+            if (!val.empty()) {
+                return val;
+            }
         }
     }
-    if (u.size() >= 2 && (u.back() == 'A' || u.back() == 'B')) {
-        int num = std::atoi(u.substr(0, u.size() - 1).c_str());
-        if (num >= 1 && num <= 12) {
-            return (u.back() == 'B' ? 12 : 0) + (num - 1);
+    return "";
+}
+
+bool parse_replaygain_db(const std::string& raw, float& out_db) {
+    std::string s = trim_whitespace(raw);
+    if (s.empty()) return false;
+    char* end_ptr = nullptr;
+    float v = std::strtof(s.c_str(), &end_ptr);
+    if (end_ptr == s.c_str() || !std::isfinite(v)) return false;
+    if (v < -40.0f || v > 40.0f) return false;
+    out_db = v;
+    return true;
+}
+
+bool parse_r128_gain_db(const std::string& raw, float& out_db) {
+    std::string s = trim_whitespace(raw);
+    if (s.empty()) return false;
+    char* end_ptr = nullptr;
+    long q78 = std::strtol(s.c_str(), &end_ptr, 10);
+    if (end_ptr == s.c_str()) return false;
+    // RFC 7845 Opus R128_*_GAIN is Q7.8 fixed-point dB relative to -23 LUFS;
+    // +5.0 dB aligns it with standard ReplayGain (-18 LUFS reference).
+    float db = (static_cast<float>(q78) / 256.0f) + 5.0f;
+    if (!std::isfinite(db) || db < -40.0f || db > 40.0f) return false;
+    out_db = db;
+    return true;
+}
+
+std::string format_bpm_tag_string(float bpm) {
+    char buf[32];
+    float rounded_int = std::round(bpm);
+    if (std::fabs(bpm - rounded_int) < 0.01f) {
+        std::snprintf(buf, sizeof(buf), "%.0f", rounded_int);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.2f", bpm);
+        // Strip trailing zero after decimal point
+        size_t len = std::strlen(buf);
+        if (len > 0 && buf[len - 1] == '0') {
+            buf[len - 1] = '\0';
         }
     }
-    return -1;
+    return std::string(buf);
+}
+
+void set_or_erase_prop(TagLib::PropertyMap& props, const char* key, const std::string& val) {
+    if (val.empty()) {
+        props.erase(key);
+    } else {
+        props.replace(key, TagLib::StringList(TagLib::String(val, TagLib::String::UTF8)));
+    }
 }
 
 bool decode_rgba_and_downsample(const unsigned char* raw_pixels, int w, int h,
@@ -150,6 +201,77 @@ bool LibraryScanner::is_supported_audio_file(const std::string& filepath) {
     return probe.signature_valid && probe.format != AudioCodecFormat::Unknown;
 }
 
+int LibraryScanner::parse_camelot_key_tag(const std::string& key_str) {
+    if (key_str.empty()) return -1;
+    std::string u;
+    for (char c : key_str) {
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            u.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+        }
+    }
+    if (u.empty()) return -1;
+
+    // 1. Direct Camelot wheel notation: "1A".."12A" (0..11), "1B".."12B" (12..23)
+    if (u.size() >= 2 && (u.back() == 'A' || u.back() == 'B')) {
+        bool all_digits = true;
+        for (size_t i = 0; i + 1 < u.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(u[i]))) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) {
+            int num = std::atoi(u.substr(0, u.size() - 1).c_str());
+            if (num >= 1 && num <= 12) {
+                return (u.back() == 'B' ? 12 : 0) + (num - 1);
+            }
+        }
+    }
+
+    // 2. Standard musical key notation: e.g. "Am", "C", "F#m", "Bb", "Ebm", "C#min", "Gmaj"
+    int pc = -1;
+    switch (u[0]) {
+        case 'C': pc = 0;  break;
+        case 'D': pc = 2;  break;
+        case 'E': pc = 4;  break;
+        case 'F': pc = 5;  break;
+        case 'G': pc = 7;  break;
+        case 'A': pc = 9;  break;
+        case 'B': pc = 11; break;
+        default: return -1;
+    }
+
+    size_t pos = 1;
+    if (pos < u.size()) {
+        if (u[pos] == '#' || u[pos] == 'S') {
+            pc = (pc + 1) % 12;
+            pos++;
+        } else if (u[pos] == 'B') {
+            pc = (pc + 11) % 12;
+            pos++;
+        }
+    }
+
+    std::string rest = u.substr(pos);
+    bool is_minor = false;
+    if (rest.empty() || rest == "MAJ" || rest == "MAJOR" || rest == "M+" || rest == "D") {
+        is_minor = false;
+    } else if (rest == "M" || rest == "MIN" || rest == "MINOR" || rest == "-") {
+        is_minor = true;
+    } else {
+        return -1;
+    }
+
+    // Map pitch class (0=C..11=B) to Camelot index:
+    // Minor (0..11 = 1A..12A): Abm(8)->0, Ebm(3)->1, Bbm(10)->2, Fm(5)->3, Cm(0)->4, Gm(7)->5,
+    //                          Dm(2)->6, Am(9)->7, Em(4)->8, Bm(11)->9, F#m(6)->10, C#m(1)->11
+    // Major (12..23 = 1B..12B): B(11)->12, F#(6)->13, Db(1)->14, Ab(8)->15, Eb(3)->16, Bb(10)->17,
+    //                           F(5)->18, C(0)->19, G(7)->20, D(2)->21, A(9)->22, E(4)->23
+    static constexpr int kPcToCamelotMinor[12] = {4, 11, 6, 1, 8, 3, 10, 5, 0, 7, 2, 9};
+    static constexpr int kPcToCamelotMajor[12] = {19, 14, 21, 16, 23, 18, 13, 20, 15, 22, 17, 12};
+    return is_minor ? kPcToCamelotMinor[pc] : kPcToCamelotMajor[pc];
+}
+
 bool LibraryScanner::scan_single_file(const std::string& filepath,
                                       DbTrackRecord& out_rec,
                                       std::string* out_error) {
@@ -171,26 +293,30 @@ bool LibraryScanner::scan_single_file(const std::string& filepath,
 
     uint64_t fsize = fs::file_size(canon_str, ec);
     auto ftime = fs::last_write_time(canon_str, ec);
-    int64_t mtime = ec ? current_unix_sec() : file_time_to_unix_sec(ftime);
+    int64_t now_ts = current_unix_sec();
+    int64_t mtime = ec ? now_ts : file_time_to_unix_sec(ftime);
 
     out_rec = DbTrackRecord{};
-    out_rec.filepath       = canon_str;
-    out_rec.mtime          = mtime;
-    out_rec.file_size      = fsize;
-    out_rec.track_id       = DatabaseManager::compute_track_id(canon_str, mtime);
-    out_rec.title          = canon_p.stem().string();
-    out_rec.artist         = "Unknown Artist";
-    out_rec.album          = canon_p.parent_path().filename().string();
+    out_rec.filepath        = canon_str;
+    out_rec.mtime           = mtime;
+    out_rec.file_size       = fsize;
+    out_rec.track_id        = DatabaseManager::compute_track_id(canon_str, mtime);
+    out_rec.title           = canon_p.stem().string();
+    out_rec.artist          = "Unknown Artist";
+    out_rec.album           = canon_p.parent_path().filename().string();
     if (out_rec.album.empty()) out_rec.album = "Unknown Album";
-    out_rec.genre          = "Unknown";
-    out_rec.year           = 0;
-    out_rec.track_num      = 0;
-    out_rec.disc_num       = 1;
-    out_rec.duration_sec   = decoded_info.duration_sec;
-    out_rec.bitrate_kbps   = decoded_info.bitrate_kbps;
-    out_rec.sample_rate    = decoded_info.sample_rate_hz;
-    out_rec.channels       = decoded_info.channels;
-    out_rec.rating         = 0;
+    out_rec.genre           = "Unknown";
+    out_rec.codec_type      = decoded_info.codec_name;
+    out_rec.year            = 0;
+    out_rec.track_num       = 0;
+    out_rec.disc_num        = 1;
+    out_rec.duration_sec    = decoded_info.duration_sec;
+    out_rec.bitrate_kbps    = decoded_info.bitrate_kbps;
+    out_rec.sample_rate     = decoded_info.sample_rate_hz;
+    out_rec.channels        = decoded_info.channels;
+    out_rec.rating          = 0;
+    out_rec.date_added      = now_ts;
+    out_rec.last_updated_at = now_ts;
 
     // Seed deterministic initial BPM/Key/Energy from track_id until Phase 5 MIR STFT analysis runs
     out_rec.nominal_bpm    = 96.0f + static_cast<float>(out_rec.track_id % 42);
@@ -201,45 +327,87 @@ bool LibraryScanner::scan_single_file(const std::string& filepath,
     TagLib::FileRef fref(canon_str.c_str());
     if (!fref.isNull()) {
         if (TagLib::Tag* tag = fref.tag()) {
-            std::string t_title  = tag->title().to8Bit(true);
-            std::string t_artist = tag->artist().to8Bit(true);
-            std::string t_album  = tag->album().to8Bit(true);
-            std::string t_genre  = tag->genre().to8Bit(true);
+            std::string t_title   = trim_whitespace(tag->title().to8Bit(true));
+            std::string t_artist  = trim_whitespace(tag->artist().to8Bit(true));
+            std::string t_album   = trim_whitespace(tag->album().to8Bit(true));
+            std::string t_genre   = trim_whitespace(tag->genre().to8Bit(true));
+            std::string t_comment = trim_whitespace(tag->comment().to8Bit(true));
 
-            if (!t_title.empty())  out_rec.title  = t_title;
-            if (!t_artist.empty()) out_rec.artist = t_artist;
-            if (!t_album.empty())  out_rec.album  = t_album;
-            if (!t_genre.empty())  out_rec.genre  = t_genre;
-            if (tag->year() > 0)   out_rec.year   = static_cast<int>(tag->year());
-            if (tag->track() > 0)  out_rec.track_num = static_cast<int>(tag->track());
+            if (!t_title.empty())   out_rec.title   = t_title;
+            if (!t_artist.empty())  out_rec.artist  = t_artist;
+            if (!t_album.empty())   out_rec.album   = t_album;
+            if (!t_genre.empty())   out_rec.genre   = t_genre;
+            if (!t_comment.empty()) out_rec.comment = t_comment;
+            if (tag->year() > 0)    out_rec.year    = static_cast<int>(tag->year());
+            if (tag->track() > 0)   out_rec.track_num = static_cast<int>(tag->track());
+        }
 
-            // Check PropertyMap for DISCNUMBER, BPM, and INITIALKEY/KEY tags
-            TagLib::PropertyMap props = tag->properties();
-            for (const char* dname : {"DISCNUMBER", "DISC", "TPOS"}) {
-                if (props.contains(dname) && !props[dname].isEmpty()) {
-                    int dval = std::atoi(props[dname].front().to8Bit(true).c_str());
-                    if (dval >= 1 && dval <= 99) {
-                        out_rec.disc_num = dval;
-                        break;
-                    }
-                }
-            }
-            if (props.contains("BPM") && !props["BPM"].isEmpty()) {
-                float bpm_val = std::strtof(props["BPM"].front().to8Bit(true).c_str(), nullptr);
-                if (bpm_val >= 50.0f && bpm_val <= 220.0f) {
-                    out_rec.nominal_bpm = bpm_val;
-                }
-            }
-            for (const char* kname : {"INITIALKEY", "KEY"}) {
-                if (props.contains(kname) && !props[kname].isEmpty()) {
-                    int ck = parse_camelot_key_tag(props[kname].front().to8Bit(true));
-                    if (ck >= 0 && ck < 24) {
-                        out_rec.camelot_key = static_cast<uint8_t>(ck);
-                        break;
-                    }
-                }
+        // Extract extended metadata from unified TagLib::PropertyMap
+        TagLib::PropertyMap props = fref.properties();
+        if (props.isEmpty() && fref.tag()) {
+            props = fref.tag()->properties();
+        }
+
+        if (out_rec.comment.empty()) {
+            out_rec.comment = first_prop_value(props, {"COMMENT"});
+        }
+        out_rec.album_artist = first_prop_value(props, {"ALBUMARTIST", "ALBUM ARTIST", "TPE2"});
+        out_rec.composer     = first_prop_value(props, {"COMPOSER", "TCOM"});
+        out_rec.publisher    = first_prop_value(props, {"LABEL", "PUBLISHER", "ORGANIZATION", "TPUB"});
+
+        std::string disc_str = first_prop_value(props, {"DISCNUMBER", "DISC", "TPOS"});
+        if (!disc_str.empty()) {
+            int dval = std::atoi(disc_str.c_str());
+            if (dval >= 1 && dval <= 99) {
+                out_rec.disc_num = dval;
             }
         }
+
+        // Explicit BPM tag (authoritative over MIR nominal_bpm)
+        std::string bpm_str = first_prop_value(props, {"BPM", "TBPM", "TEMPO"});
+        if (!bpm_str.empty()) {
+            float bpm_val = std::strtof(bpm_str.c_str(), nullptr);
+            if (std::isfinite(bpm_val) && bpm_val >= 30.0f && bpm_val <= 300.0f) {
+                out_rec.tag_bpm     = bpm_val;
+                out_rec.nominal_bpm = bpm_val;
+            }
+        }
+
+        // Musical / Camelot Key tag
+        std::string key_str = first_prop_value(props, {"INITIALKEY", "KEY", "TKEY"});
+        if (!key_str.empty()) {
+            int ck = parse_camelot_key_tag(key_str);
+            if (ck >= 0 && ck < 24) {
+                out_rec.camelot_key = static_cast<uint8_t>(ck);
+            }
+        }
+
+        // ReplayGain Track / Album Gains (standard dB tags + RFC 7845 Opus R128 Q7.8 fallback)
+        std::string rg_trk = first_prop_value(props, {"REPLAYGAIN_TRACK_GAIN", "TXXX:REPLAYGAIN_TRACK_GAIN"});
+        float parsed_db = 0.0f;
+        if (!rg_trk.empty() && parse_replaygain_db(rg_trk, parsed_db)) {
+            out_rec.has_track_gain = true;
+            out_rec.track_gain_db  = parsed_db;
+        } else {
+            std::string r128_trk = first_prop_value(props, {"R128_TRACK_GAIN"});
+            if (!r128_trk.empty() && parse_r128_gain_db(r128_trk, parsed_db)) {
+                out_rec.has_track_gain = true;
+                out_rec.track_gain_db  = parsed_db;
+            }
+        }
+
+        std::string rg_alb = first_prop_value(props, {"REPLAYGAIN_ALBUM_GAIN", "TXXX:REPLAYGAIN_ALBUM_GAIN"});
+        if (!rg_alb.empty() && parse_replaygain_db(rg_alb, parsed_db)) {
+            out_rec.has_album_gain = true;
+            out_rec.album_gain_db  = parsed_db;
+        } else {
+            std::string r128_alb = first_prop_value(props, {"R128_ALBUM_GAIN"});
+            if (!r128_alb.empty() && parse_r128_gain_db(r128_alb, parsed_db)) {
+                out_rec.has_album_gain = true;
+                out_rec.album_gain_db  = parsed_db;
+            }
+        }
+
         if (TagLib::AudioProperties* aprops = fref.audioProperties()) {
             if (aprops->lengthInMilliseconds() > 0) {
                 out_rec.duration_sec = static_cast<double>(aprops->lengthInMilliseconds()) / 1000.0;
@@ -254,6 +422,126 @@ bool LibraryScanner::scan_single_file(const std::string& filepath,
         DatabaseManager::normalize_for_hash(out_rec.artist));
     out_rec.album_hash  = DatabaseManager::compute_string_hash32(
         DatabaseManager::normalize_for_hash(out_rec.album));
+
+    return true;
+}
+
+bool LibraryScanner::write_tags_to_file(const std::string& filepath,
+                                        const TrackTagUpdate& update,
+                                        std::string* out_error) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (filepath.empty() || !fs::exists(filepath, ec) || !fs::is_regular_file(filepath, ec)) {
+        if (out_error) *out_error = "File does not exist or is not a regular file: " + filepath;
+        return false;
+    }
+
+    // Explicit read-only / write permission check before opening TagLib
+    if (::access(filepath.c_str(), W_OK) != 0) {
+        if (out_error) {
+            *out_error = "Cannot write tags (file is read-only or permission denied): " + filepath;
+        }
+        return false;
+    }
+
+    TagLib::FileRef fref(filepath.c_str());
+    if (fref.isNull() || !fref.file()) {
+        if (out_error) {
+            *out_error = "TagLib could not open file for tag writing: " + filepath;
+        }
+        return false;
+    }
+    if (fref.file()->readOnly()) {
+        if (out_error) {
+            *out_error = "Cannot write tags (file opened read-only by TagLib): " + filepath;
+        }
+        return false;
+    }
+
+    TagLib::PropertyMap props = fref.properties();
+    const uint32_t m = update.field_mask;
+
+    if (m & OVR_TITLE)        set_or_erase_prop(props, "TITLE", update.title);
+    if (m & OVR_ARTIST)       set_or_erase_prop(props, "ARTIST", update.artist);
+    if (m & OVR_ALBUM)        set_or_erase_prop(props, "ALBUM", update.album);
+    if (m & OVR_ALBUM_ARTIST) {
+        props.erase("ALBUM ARTIST");
+        set_or_erase_prop(props, "ALBUMARTIST", update.album_artist);
+    }
+    if (m & OVR_GENRE)        set_or_erase_prop(props, "GENRE", update.genre);
+    if (m & OVR_COMPOSER)     set_or_erase_prop(props, "COMPOSER", update.composer);
+    if (m & OVR_PUBLISHER) {
+        props.erase("PUBLISHER");
+        props.erase("ORGANIZATION");
+        set_or_erase_prop(props, "LABEL", update.publisher);
+    }
+    if (m & OVR_COMMENT)      set_or_erase_prop(props, "COMMENT", update.comment);
+    if (m & OVR_YEAR) {
+        set_or_erase_prop(props, "DATE", (update.year > 0) ? std::to_string(update.year) : "");
+    }
+    if (m & OVR_TRACK_NUM) {
+        set_or_erase_prop(props, "TRACKNUMBER", (update.track_num > 0) ? std::to_string(update.track_num) : "");
+    }
+    if (m & OVR_DISC_NUM) {
+        props.erase("DISC");
+        set_or_erase_prop(props, "DISCNUMBER", (update.disc_num > 0) ? std::to_string(update.disc_num) : "");
+    }
+    if (m & OVR_TAG_BPM) {
+        props.erase("TEMPO");
+        if (update.tag_bpm > 0.0f) {
+            set_or_erase_prop(props, "BPM", format_bpm_tag_string(update.tag_bpm));
+        } else {
+            props.erase("BPM");
+        }
+    }
+    if (m & OVR_CAMELOT_KEY) {
+        props.erase("KEY");
+        if (update.has_key_str && !update.key_str.empty()) {
+            set_or_erase_prop(props, "INITIALKEY", update.key_str);
+        } else {
+            props.erase("INITIALKEY");
+        }
+    }
+    if (m & OVR_TRACK_GAIN) {
+        props.erase("R128_TRACK_GAIN");
+        if (update.has_track_gain) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%+.2f dB", update.track_gain_db);
+            set_or_erase_prop(props, "REPLAYGAIN_TRACK_GAIN", buf);
+        } else {
+            props.erase("REPLAYGAIN_TRACK_GAIN");
+        }
+    }
+    if (m & OVR_ALBUM_GAIN) {
+        props.erase("R128_ALBUM_GAIN");
+        if (update.has_album_gain) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%+.2f dB", update.album_gain_db);
+            set_or_erase_prop(props, "REPLAYGAIN_ALBUM_GAIN", buf);
+        } else {
+            props.erase("REPLAYGAIN_ALBUM_GAIN");
+        }
+    }
+
+    fref.setProperties(props);
+
+    // Also update core TagLib::Tag fields for containers with dual tag blocks (e.g. WAV RIFF INFO / ID3v1)
+    if (TagLib::Tag* tag = fref.tag()) {
+        if (m & OVR_TITLE)     tag->setTitle(TagLib::String(update.title, TagLib::String::UTF8));
+        if (m & OVR_ARTIST)    tag->setArtist(TagLib::String(update.artist, TagLib::String::UTF8));
+        if (m & OVR_ALBUM)     tag->setAlbum(TagLib::String(update.album, TagLib::String::UTF8));
+        if (m & OVR_GENRE)     tag->setGenre(TagLib::String(update.genre, TagLib::String::UTF8));
+        if (m & OVR_COMMENT)   tag->setComment(TagLib::String(update.comment, TagLib::String::UTF8));
+        if (m & OVR_YEAR)      tag->setYear(static_cast<unsigned int>(std::max(0, update.year)));
+        if (m & OVR_TRACK_NUM) tag->setTrack(static_cast<unsigned int>(std::max(0, update.track_num)));
+    }
+
+    if (!fref.save()) {
+        if (out_error) {
+            *out_error = "Failed to save tags to file (read-only permissions or unsupported container): " + filepath;
+        }
+        return false;
+    }
 
     return true;
 }

@@ -5,13 +5,41 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 6 (`v0.3.0`) Completed & Released** — Phases `0` through `6` are verified and merged to `main` (`v0.3.0`). Next up: **Phase 7 (`v0.4.0`) — Extended Metadata Engine, Local Media Querying & Tag Editor**.
-- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.3.0`).
-- **Build Status**: Compiles cleanly in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, magic-byte signature validation & unplayable file rejection, Phase 5.1 Offline MIR Indexer, Phase 5.2 Depth-3 Width-8 Beam Search Graph Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine (`LR4` crossover, `RubberBand` beat-synced stretcher/pitch-shifter with PLL beat-phase lock, $5\text{ ms}$ raised-cosine `BeatLooper`, `Dub Echo Freeze-Out`, `T1`–`T4` automated transitions & Deck B $\to$ Deck A promotion), MPRIS2 + System Tray loopback, UI scaling, and Dear ImGui layout checks.
+- **Current Phase**: **Phase 7 (`v0.4.0`) Completed & Released** — Phases `0` through `7` are verified and merged to `main` (`v0.4.0`). Next up: **Phase 8 (`v0.5.0`) — Active Queue Expansion, Unified Track Context Menus & Marquee Fix**.
+- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.4.0`).
+- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 29-column persistent table layouts, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks.
 
 ---
 
 ## Session Log
+
+### Session 11 — 2026-11-23: Phase 7 (`v0.4.0`) — Extended Metadata Engine, Local Media Querying & Tag Editor
+- **Completed**:
+  1. **Unified SQLite Schema, TagLib `PropertyMap` Extraction & DB Metadata Overrides (`src/db/database.*`, `src/db/library_scanner.*`, `src/autodj/indexer.*`, `src/autodj/planner.cpp`)**:
+     - Extended `tracks` table (with automatic `ALTER TABLE` migrations and timestamp backfill) with `album_artist`, `composer`, `publisher`, `comment`, `codec_type`, nullable `album_gain_db` / `track_gain_db`, `tag_bpm`, `date_added` (preserved across rescans), and `last_updated_at`.
+     - Extracted extended metadata via `TagLib::PropertyMap` (`ALBUMARTIST`, `COMPOSER`, `LABEL`/`PUBLISHER`/`ORGANIZATION`, `COMMENT`, `DISCNUMBER`, `BPM`/`TBPM`, `INITIALKEY`/`KEY` with both Camelot and musical key parsing, `REPLAYGAIN_*` dB and RFC 7845 Opus `R128_*` Q7.8 gains) plus `codec_type` from magic-byte probing.
+     - Implemented authoritative BPM precedence: populated `tag_bpm` (file tag or DB override) overrides MIR `nominal_bpm` across DB hydration, UI display, `MirIndexer` tempo/beat calibration, and `AutoDjPlanner`.
+     - Added the `track_metadata_overrides` table with per-field `override_mask` bitmask so DB-only metadata edits take global priority across Media Library, Top Deck, Marquee, Queue, Play History, and MPRIS2 while surviving folder rescans.
+     - Implemented `LibraryScanner::write_tags_to_file` using `TagLib::FileRef::save()` with explicit write-permission/read-only validation and `AudioEngine::suspend_file_if_open` / `resume_file_after_write` for glitch-free in-place editing of active tracks.
+  2. **Playback ReplayGain Normalization (`src/audio/audio_engine.*`, `src/ui/ui_state.cpp`, `src/mpris/mpris_service.c`)**:
+     - Wired the `[Options]` `ReplayGain` toggle (`replaygain_enabled`) in `AudioEngine` using lock-free atomics and a click-free $12\text{ ms}$ 1-pole smoother over `track_gain_db` / `album_gain_db` (interpolating smoothly across Dual-Deck transitions and promoting Deck B gain on handoff).
+     - Extended `xcm_mpris_update_state` metadata diffing to include `genre`, `track_num`, and `bpm_int` so live tag edits immediately broadcast `PropertiesChanged` over MPRIS2 D-Bus.
+  3. **Tabbed Metadata Editor Modal (`src/ui/ui_state.*`, `src/ui/app_window.*`)**:
+     - Built the 3-tab `"Metadata Editor / File Info"` modal (`Basic Tags`, `Credits & DJ / ReplayGain`, `File Properties & Artwork` with dedicated OpenGL artwork preview) accessible from Queue `Misc -> File info...`, Queue item right-click, Local Media Track/Artist/Album context menus, and Browser Inspector.
+     - Implemented **Save to Database** (strictly enabled for tracked library files only and disabled for untracked/external queue items), **Write to File**, **Save Both** (tracked files only), **Copy MIR `nominal_bpm` to `BPM` Tag**, **Clear DB Overrides**, and single + batch multi-track editing with read-only permission error feedback.
+  4. **Local Media Multi-Column Tables, Persistent Layouts, Double-Click Queue & Structured Query Search (`src/ui/ui_state.*`, `src/ui/app_window.cpp`, `src/db/database.*`)**:
+     - Upgraded `Artists` (`Artist`, `Albums`, `Tracks`, `Size`, `Length` in `MM:SS`) and `Albums` (`Album`, `Year`, `Tracks`, `Album Gain`, `Size`, `Length` in `MM:SS`) filter panes to sortable, reorderable, hideable multi-column `ImGuiTable`s with `"All Artists"` / `"All Albums"` pinned at top.
+     - Expanded Local Media Track Table to all **29 columns** (`#`, `Track #`, `Disc`, `Title`, `Artist`, `Album`, `Genre`, `Year`, `Rating`, `BPM`, `Key`, `Bitrate`, `Play Count`, `Length`, `Played Last`, `Filename`, `Last Updated`, `File Time`, `Comment`, `File Size`, `Type`, `Album Artist`, `File Path`, `Album Gain`, `Track Gain`, `Publisher`, `Composer`, `Extension`, `Date Added`) with `uint64_t table_column_mask`, live column dragging/reordering (`ImGuiTableFlags_Reorderable`), right-click header customization menu across all 3 tables (removing the `[Columns]` toolbar button), and persistent column visibility, order, widths, and sort in `player_session`.
+     - Updated Local Media Track Table double-click (`play_filtered_tracks_from_row`) to enqueue all currently filtered tracks and jump immediately to the double-clicked track.
+     - Implemented the focused structured query engine (`parse_search_query` / `matches_search_query`) supporting `?artist="..."`, `?album="..."`, `?title="..."`, `?genre="..."`, `?year="..."`, `?composer="..."`, `?bpm="..."`, etc., combinable left-to-right with `&` (quote-aware for embedded `&`) with case-insensitive exact field matching alongside free-text search.
+  5. **Verification & `v0.4.0` Release (`src/main.cpp`, `src/core/version.hpp`, `CMakeLists.txt`, `docs/*`)**:
+     - Added comprehensive Phase 7 verification coverage to `--verify-init` (legacy `ALTER TABLE` migration, `PropertyMap` round-trip, `date_added` preservation, authoritative `tag_bpm`, ReplayGain linear scaling, DB override survival across rescans, batch editing, read-only rejection, untracked external file save-mode enforcement, structured `?field` queries with embedded `&`, pinned filter rows, and 64-bit layout persistence).
+     - Bumped version to `v0.4.0`, verified clean `Release` and `Debug` builds + `--verify-init`, merged `develop` into `main`, and tagged `v0.4.0`.
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 8 (`v0.5.0` — Active Queue Expansion, Unified Track Context Menus & Marquee Fix)** on `develop`:
+     - Implement full `Ctrl+Click`/`Shift+Click` multi-selection for Active Queue (`selected_queue_mask`), persist untracked/external queue items in `session_queue` by `filepath` only, and cache currently playing/paused tracks if removed from the queue.
+     - Expand Active Queue bottom action bar (`+ Add` native `SDL_ShowOpenFileDialog` / `SDL_ShowOpenFolderDialog`, `- Rem`, `Sel`, `Misc` hover submenus including `Change Entry Path...` and queue sorting).
+     - Unify right-click track context menus across Local Media, Active Queue, Playlists, and History (`Search Artist`, `Search Album`, `Explore Item Folder`, `Remove from Library`) and fix the Top Deck scrolling marquee wrap/clipping behavior.
 
 ### Session 10 — 2026-11-23: Release `v0.3.0` Checkpoint & Merge to `main`
 - **Completed**:

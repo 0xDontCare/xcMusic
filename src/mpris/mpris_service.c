@@ -1036,10 +1036,13 @@ void xcm_mpris_update_state(xcm_mpris_service_t *svc, const xcm_mpris_state_t *s
     const bool metadata_diff = first_init ||
                                (svc->state.track_id != state->track_id) ||
                                (svc->state.length_us != state->length_us) ||
+                               (svc->state.track_num != state->track_num) ||
                                (svc->state.disc_num != state->disc_num) ||
+                               (svc->state.bpm_int != state->bpm_int) ||
                                (strcmp(svc->state.title, state->title) != 0) ||
                                (strcmp(svc->state.artist, state->artist) != 0) ||
                                (strcmp(svc->state.album, state->album) != 0) ||
+                               (strcmp(svc->state.genre, state->genre) != 0) ||
                                (strcmp(svc->state.art_url, state->art_url) != 0);
 
     svc->state = *state;

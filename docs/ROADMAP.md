@@ -112,26 +112,26 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 7 (`v0.4.0`): Extended Metadata Engine, Local Media Querying & Tag Editor
-- [ ] **1. Unified SQLite Schema, Tag Extraction & Metadata Overrides (`src/db/database.*`, `src/db/library_scanner.*`)**:
-  - [ ] Extend `tracks` table (via `ALTER TABLE` migrations) with `album_artist`, `composer`, `publisher`, `comment`, `codec_type`, `album_gain_db`, `track_gain_db`, `tag_bpm` (explicit tag/edited BPM), `date_added` (preserved across rescans), and `last_updated_at`.
-  - [ ] Extract extended tags via `TagLib::PropertyMap` (`ALBUMARTIST`, `COMPOSER`, `PUBLISHER`/`LABEL`/`ORGANIZATION`, `COMMENT`, `BPM`, `INITIALKEY`/`KEY`, `REPLAYGAIN_*` / `R128_*`) and determine `codec_type` from magic-byte probing.
-  - [ ] Implement authoritative BPM precedence: when a track carries a populated `BPM` tag (`tag_bpm`), prefer it over MIR-estimated `nominal_bpm` for display/AutoDJ (and optionally calibrate/constrain MIR tempo estimation with it).
-  - [ ] Add a DB metadata override layer (`track_metadata_overrides` table or per-field override bitmask) for tracked library files so database-only metadata edits take priority globally across the player (Media Library, Top Deck, Marquee, Queue, MPRIS2) and are preserved across folder rescans.
-- [ ] **2. Playback ReplayGain Normalization (`src/audio/audio_engine.*`)**:
-  - [ ] Wire the existing `[Options]` `ReplayGain` toggle (`replaygain_enabled`) in `AudioEngine` so tracked `track_gain_db` / `album_gain_db` values actively adjust playback gain cleanly.
-- [ ] **3. Tabbed Metadata Editor Modal (`src/ui/`)**:
-  - [ ] Build a multi-tab Metadata Editor modal (`Basic Tags`, `Credits & DJ / ReplayGain`, `File Properties & Artwork`) accessible from Queue `Misc -> File info...` and the track right-click context menu.
-  - [ ] Support three save modes: **Save to Database** (enabled **exclusively for tracked library files** and disabled for untracked/external queue items), **Write to File** (writes tags permanently via `TagLib::FileRef::save()`, updates `mtime`/`file_size` and active stream/UI/MPRIS2 state), and **Save Both** (tracked files only).
-  - [ ] Add an explicit Metadata Editor action to **Copy MIR `nominal_bpm` to `BPM` Tag** when a file lacks a populated `BPM` tag, plus single-track and batch multi-track editing with read-only permission error handling.
-- [ ] **4. Local Media Tables, Column Customization & Focused Query Search (`src/ui/app_window.cpp`, `src/ui/ui_state.*`)**:
-  - [ ] Upgrade `Artists` and `Albums` filter panes to sortable, reorderable multi-column `ImGuiTable`s (`"All Artists"` / `"All Albums"` pinned at top):
+- [x] **1. Unified SQLite Schema, Tag Extraction & Metadata Overrides (`src/db/database.*`, `src/db/library_scanner.*`)**:
+  - [x] Extend `tracks` table (via `ALTER TABLE` migrations) with `album_artist`, `composer`, `publisher`, `comment`, `codec_type`, `album_gain_db`, `track_gain_db`, `tag_bpm` (explicit tag/edited BPM), `date_added` (preserved across rescans), and `last_updated_at`.
+  - [x] Extract extended tags via `TagLib::PropertyMap` (`ALBUMARTIST`, `COMPOSER`, `PUBLISHER`/`LABEL`/`ORGANIZATION`, `COMMENT`, `BPM`, `INITIALKEY`/`KEY`, `REPLAYGAIN_*` / `R128_*`) and determine `codec_type` from magic-byte probing.
+  - [x] Implement authoritative BPM precedence: when a track carries a populated `BPM` tag (`tag_bpm`), prefer it over MIR-estimated `nominal_bpm` for display/AutoDJ (and optionally calibrate/constrain MIR tempo estimation with it).
+  - [x] Add a DB metadata override layer (`track_metadata_overrides` table or per-field override bitmask) for tracked library files so database-only metadata edits take priority globally across the player (Media Library, Top Deck, Marquee, Queue, MPRIS2) and are preserved across folder rescans.
+- [x] **2. Playback ReplayGain Normalization (`src/audio/audio_engine.*`)**:
+  - [x] Wire the existing `[Options]` `ReplayGain` toggle (`replaygain_enabled`) in `AudioEngine` so tracked `track_gain_db` / `album_gain_db` values actively adjust playback gain cleanly.
+- [x] **3. Tabbed Metadata Editor Modal (`src/ui/`)**:
+  - [x] Build a multi-tab Metadata Editor modal (`Basic Tags`, `Credits & DJ / ReplayGain`, `File Properties & Artwork`) accessible from Queue `Misc -> File info...` and the track right-click context menu.
+  - [x] Support three save modes: **Save to Database** (enabled **exclusively for tracked library files** and disabled for untracked/external queue items), **Write to File** (writes tags permanently via `TagLib::FileRef::save()`, updates `mtime`/`file_size` and active stream/UI/MPRIS2 state), and **Save Both** (tracked files only).
+  - [x] Add an explicit Metadata Editor action to **Copy MIR `nominal_bpm` to `BPM` Tag** when a file lacks a populated `BPM` tag, plus single-track and batch multi-track editing with read-only permission error handling.
+- [x] **4. Local Media Tables, Column Customization & Focused Query Search (`src/ui/app_window.cpp`, `src/ui/ui_state.*`)**:
+  - [x] Upgrade `Artists` and `Albums` filter panes to sortable, reorderable multi-column `ImGuiTable`s (`"All Artists"` / `"All Albums"` pinned at top):
     - `Artists`: `Artist`, `Albums` (count), `Tracks` (count), `Size`, `Length` (`MM:SS` format).
     - `Albums`: `Album`, `Year`, `Tracks` (count), `Album Gain`, `Size`, `Length`.
-  - [ ] Expand Track Table columns to support all 27+ metadata/file attributes (`Artist`, `Album`, `Track #`, `Disc`, `Title`, `Length`, `Genre`, `Rating`, `Play Count`, `Played Last`, `Year`, `Filename`, `Last Updated`, `File Time`, `Comment`, `File Size`, `Bitrate`, `Type`, `Album Artist`, `File Path`, `Album Gain`, `Track Gain`, `Publisher`, `Composer`, `Extension`, `BPM`, `Date Added`, plus `#` and `Key`), upgrading `table_column_mask` from `uint32_t` to `uint64_t`.
-  - [ ] Enable live column dragging/swapping (`ImGuiTableFlags_Reorderable`) with persistent column order and widths in `player_session`; remove the `[Columns]` toolbar button and open a right-click column-customization menu on any column header across all three tables (`Artists`, `Albums`, `Tracks`).
-  - [ ] Update Local Media Track Table double-click to enqueue all currently filtered tracks visible in the table and jump immediately to playing the double-clicked track.
-  - [ ] Upgrade the Local Media search bar with a focused structured query engine supporting field filters such as `?artist="<name>"`, `?album="<name>"` (plus additional metadata fields like `?title="..."`, `?genre="..."`, `?year="..."`, `?composer="..."`, `?bpm="..."`), combinable with `&` (`?artist="<name>"&album="<name>"`), evaluated left-to-right with case-insensitive exact field matching alongside standard free-text search.
-  - [ ] **Release `v0.4.0` Checkpoint**: Bump `version.hpp` to `v0.4.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+  - [x] Expand Track Table columns to support all 27+ metadata/file attributes (`Artist`, `Album`, `Track #`, `Disc`, `Title`, `Length`, `Genre`, `Rating`, `Play Count`, `Played Last`, `Year`, `Filename`, `Last Updated`, `File Time`, `Comment`, `File Size`, `Bitrate`, `Type`, `Album Artist`, `File Path`, `Album Gain`, `Track Gain`, `Publisher`, `Composer`, `Extension`, `BPM`, `Date Added`, plus `#` and `Key`), upgrading `table_column_mask` from `uint32_t` to `uint64_t`.
+  - [x] Enable live column dragging/swapping (`ImGuiTableFlags_Reorderable`) with persistent column order and widths in `player_session`; remove the `[Columns]` toolbar button and open a right-click column-customization menu on any column header across all three tables (`Artists`, `Albums`, `Tracks`).
+  - [x] Update Local Media Track Table double-click to enqueue all currently filtered tracks visible in the table and jump immediately to playing the double-clicked track.
+  - [x] Upgrade the Local Media search bar with a focused structured query engine supporting field filters such as `?artist="<name>"`, `?album="<name>"` (plus additional metadata fields like `?title="..."`, `?genre="..."`, `?year="..."`, `?composer="..."`, `?bpm="..."`), combinable with `&` (`?artist="<name>"&album="<name>"`), evaluated left-to-right with case-insensitive exact field matching alongside standard free-text search.
+  - [x] **Release `v0.4.0` Checkpoint**: Bump `version.hpp` to `v0.4.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
 
 ---
 

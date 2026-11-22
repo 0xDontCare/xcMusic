@@ -151,6 +151,7 @@ bool AudioEngine::load_track(const std::string& filepath,
     }
 
     last_error_.clear();
+    deck_a_filepath_ = filepath;
     autodj_mixer_.reset();
     autodj_mixer_.set_deck_a_grid(nominal_bpm, {}, {});
     {
@@ -163,6 +164,7 @@ bool AudioEngine::load_track(const std::string& filepath,
     track_finished_.store(false, std::memory_order_relaxed);
     autodj_transition_completed_.store(false, std::memory_order_relaxed);
     pending_stop_reset_.store(false, std::memory_order_relaxed);
+    replaygain_snap_pending_.store(true, std::memory_order_release);
 
     // Start from 0 gain so Play ramps smoothly over ~22 ms
     fade_gain_.store(0.0f, std::memory_order_relaxed);
@@ -184,6 +186,7 @@ bool AudioEngine::load_deck_b(const std::string& filepath,
     }
     std::lock_guard<std::mutex> lock(deck_mutex_);
     deck_b_ = std::move(temp_decoder);
+    deck_b_filepath_ = filepath;
     autodj_mixer_.set_deck_b_grid(nominal_bpm, {}, {});
     {
         std::lock_guard<std::mutex> tlock(telemetry_mutex_);
@@ -286,6 +289,58 @@ void AudioEngine::set_crossfade(float progress_0_to_1, bool active) noexcept {
     crossfade_active_.store(active, std::memory_order_relaxed);
 }
 
+void AudioEngine::set_replaygain_enabled(bool enabled) noexcept {
+    replaygain_enabled_.store(enabled, std::memory_order_relaxed);
+}
+
+void AudioEngine::set_deck_a_replaygain_db(float gain_db) noexcept {
+    if (!std::isfinite(gain_db)) gain_db = 0.0f;
+    replaygain_deck_a_db_.store(std::clamp(gain_db, -24.0f, 18.0f), std::memory_order_relaxed);
+}
+
+void AudioEngine::set_deck_b_replaygain_db(float gain_db) noexcept {
+    if (!std::isfinite(gain_db)) gain_db = 0.0f;
+    replaygain_deck_b_db_.store(std::clamp(gain_db, -24.0f, 18.0f), std::memory_order_relaxed);
+}
+
+bool AudioEngine::suspend_file_if_open(const std::string& filepath, double& out_pos_sec, bool& out_was_playing) {
+    out_pos_sec     = 0.0;
+    out_was_playing = false;
+    if (filepath.empty()) return false;
+
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    if (deck_b_.is_open() && deck_b_filepath_ == filepath) {
+        deck_b_.close();
+        deck_b_filepath_.clear();
+    }
+    if (deck_a_.is_open() && deck_a_filepath_ == filepath) {
+        out_pos_sec     = deck_a_.current_time_sec();
+        out_was_playing = target_playing_.load(std::memory_order_relaxed);
+        target_playing_.store(false, std::memory_order_release);
+        playing_.store(false, std::memory_order_release);
+        deck_a_.close();
+        xcm_spsc_clear(&master_ring_);
+        return true;
+    }
+    return false;
+}
+
+void AudioEngine::resume_file_after_write(const std::string& filepath,
+                                          double pos_sec,
+                                          bool was_playing,
+                                          float nominal_bpm,
+                                          uint8_t camelot_key,
+                                          double duration_hint_sec,
+                                          float replaygain_db) {
+    set_deck_a_replaygain_db(replaygain_db);
+    if (load_track(filepath, nominal_bpm, camelot_key, duration_hint_sec, was_playing)) {
+        if (pos_sec > 0.05) {
+            seek(pos_sec);
+        }
+        set_playing(was_playing);
+    }
+}
+
 AudioStreamInfo AudioEngine::active_stream_info() const {
     std::lock_guard<std::mutex> lock(deck_mutex_);
     return deck_a_.stream_info();
@@ -333,6 +388,10 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
             // position) into Deck A and engage the 4-bar post-transition pitch/tempo recovery glide!
             deck_a_.close();
             deck_a_ = std::move(deck_b_);
+            deck_a_filepath_ = std::move(deck_b_filepath_);
+            deck_b_filepath_.clear();
+            replaygain_deck_a_db_.store(replaygain_deck_b_db_.load(std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
             autodj_mixer_.on_deck_b_promoted_to_a();
             track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
             playback_pos_sec_.store(autodj_mixer_.telemetry().deck_a_pos_sec, std::memory_order_relaxed);
@@ -343,9 +402,10 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
             playback_pos_sec_.store(autodj_mixer_.telemetry().deck_a_pos_sec, std::memory_order_relaxed);
         }
 
+        const AutoDjTelemetry cur_tel = autodj_mixer_.telemetry();
         {
             std::lock_guard<std::mutex> tlock(telemetry_mutex_);
-            cached_telemetry_ = autodj_mixer_.telemetry();
+            cached_telemetry_ = cur_tel;
         }
 
         if (got_a == 0) {
@@ -355,6 +415,35 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
             fade_gain_.store(0.0f, std::memory_order_relaxed);
             return 0;
         }
+
+        // Master Bus 0: ReplayGain Loudness Normalization (click-free 12 ms 1-pole smoother)
+        float target_rg_db = 0.0f;
+        if (replaygain_enabled_.load(std::memory_order_relaxed)) {
+            const float rg_a = replaygain_deck_a_db_.load(std::memory_order_relaxed);
+            if (cur_tel.transition_active) {
+                const float rg_b = replaygain_deck_b_db_.load(std::memory_order_relaxed);
+                const float p    = std::clamp(cur_tel.transition_progress, 0.0f, 1.0f);
+                target_rg_db     = rg_a * (1.0f - p) + rg_b * p;
+            } else {
+                target_rg_db = rg_a;
+            }
+        }
+        const float target_rg_lin = std::pow(10.0f, std::clamp(target_rg_db, -24.0f, 18.0f) / 20.0f);
+        float rg_lin = replaygain_smoothed_linear_.load(std::memory_order_relaxed);
+        if (replaygain_snap_pending_.exchange(false, std::memory_order_acq_rel)) {
+            rg_lin = target_rg_lin;
+        }
+        const float rg_alpha = 1.0f - std::exp(-1.0f / std::max(16.0f, 0.012f * sample_rate_));
+        if (std::fabs(rg_lin - 1.0f) > 1e-5f || std::fabs(target_rg_lin - 1.0f) > 1e-5f) {
+            for (size_t i = 0; i < got_a; ++i) {
+                rg_lin += rg_alpha * (target_rg_lin - rg_lin);
+                buf_a[2 * i]     *= rg_lin;
+                buf_a[2 * i + 1] *= rg_lin;
+            }
+        } else {
+            rg_lin = 1.0f;
+        }
+        replaygain_smoothed_linear_.store(rg_lin, std::memory_order_relaxed);
     }
 
     // Master Bus 1: 10-Band Cascaded Biquad Graphic Equalizer + Preamp

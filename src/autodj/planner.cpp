@@ -112,13 +112,41 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
 
         auto it = mir_map.find(r.track_id);
         if (it != mir_map.end()) {
-            node.nominal_bpm        = it->second.nominal_bpm;
-            node.global_camelot_key = it->second.camelot_key % 24;
+            // Authoritative BPM precedence: populated tag_bpm (file tag or DB override) overrides MIR nominal_bpm
+            const float mir_bpm = it->second.nominal_bpm;
+            const float eff_bpm = (r.tag_bpm > 0.0f) ? r.tag_bpm : mir_bpm;
+            node.nominal_bpm        = eff_bpm;
+            node.global_camelot_key = ((r.override_mask & OVR_CAMELOT_KEY) != 0u)
+                                          ? (r.camelot_key % 24)
+                                          : (it->second.camelot_key % 24);
             node.global_energy      = it->second.global_energy;
             node.vocal_activity     = it->second.vocal_activity;
             node.beat_timestamps    = it->second.beat_timestamps;
             node.is_downbeat        = it->second.is_downbeat;
             node.cues               = it->second.cues;
+
+            // If authoritative tag_bpm diverges significantly (>3%) from the cached MIR beat grid,
+            // anchor a clean studio beat grid at eff_bpm from the first downbeat so PLL/RubberBand stays locked.
+            if (r.tag_bpm > 0.0f && mir_bpm > 0.0f &&
+                std::fabs(eff_bpm - mir_bpm) / eff_bpm > 0.03f &&
+                node.duration_sec > 1.0) {
+                double anchor = 0.0;
+                for (size_t b = 0; b < node.beat_timestamps.size() && b < node.is_downbeat.size(); ++b) {
+                    if (node.is_downbeat[b] != 0) {
+                        anchor = node.beat_timestamps[b];
+                        break;
+                    }
+                }
+                const double beat_sec = 60.0 / static_cast<double>(eff_bpm);
+                while (anchor >= beat_sec) anchor -= beat_sec;
+                node.beat_timestamps.clear();
+                node.is_downbeat.clear();
+                size_t bi = 0;
+                for (double t = anchor; t < node.duration_sec; t += beat_sec, ++bi) {
+                    node.beat_timestamps.push_back(t);
+                    node.is_downbeat.push_back((bi % 4 == 0) ? 1 : 0);
+                }
+            }
         }
         ensure_fallback_cues(node);
         built.push_back(std::move(node));

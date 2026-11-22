@@ -35,11 +35,13 @@ public:
     /**
      * Analyzes a single audio file on disk (or pre-decoded stereo PCM) and populates
      * out_analysis with beats, downbeats, Camelot key, BPM, energy, vocal activity, and cues.
+     * When bpm_hint > 0.0 (from authoritative tag_bpm), calibrates tempo & beat tracking to it.
      */
     static bool analyze_single_file(uint64_t track_id,
                                     const std::string& filepath,
                                     MirTrackAnalysis& out_analysis,
-                                    double* out_audio_duration_sec = nullptr);
+                                    double* out_audio_duration_sec = nullptr,
+                                    float bpm_hint = 0.0f);
 
     /**
      * Analyzes pre-resampled 44.1 kHz interleaved stereo float PCM [L, R, L, R...] directly.
@@ -47,7 +49,8 @@ public:
     static bool analyze_stereo_pcm_44k1(uint64_t track_id,
                                         const float* stereo_lr,
                                         size_t num_frames,
-                                        MirTrackAnalysis& out_analysis);
+                                        MirTrackAnalysis& out_analysis,
+                                        float bpm_hint = 0.0f);
 
     /**
      * Resamples interleaved stereo float PCM from src_sample_rate to 44100 Hz.

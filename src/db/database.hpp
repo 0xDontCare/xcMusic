@@ -10,6 +10,59 @@
 
 namespace xcm {
 
+enum MetadataOverrideBits : uint32_t {
+    OVR_NONE         = 0u,
+    OVR_TITLE        = 1u << 0,
+    OVR_ARTIST       = 1u << 1,
+    OVR_ALBUM        = 1u << 2,
+    OVR_ALBUM_ARTIST = 1u << 3,
+    OVR_GENRE        = 1u << 4,
+    OVR_COMPOSER     = 1u << 5,
+    OVR_PUBLISHER    = 1u << 6,
+    OVR_COMMENT      = 1u << 7,
+    OVR_YEAR         = 1u << 8,
+    OVR_TRACK_NUM    = 1u << 9,
+    OVR_DISC_NUM     = 1u << 10,
+    OVR_TAG_BPM      = 1u << 11,
+    OVR_CAMELOT_KEY  = 1u << 12,
+    OVR_ALBUM_GAIN   = 1u << 13,
+    OVR_TRACK_GAIN   = 1u << 14
+};
+
+struct DbTrackMetadataOverride {
+    uint64_t    track_id       = 0;
+    uint32_t    override_mask  = 0;
+    std::string title;
+    std::string artist;
+    std::string album;
+    std::string album_artist;
+    std::string genre;
+    std::string composer;
+    std::string publisher;
+    std::string comment;
+    int         year           = 0;
+    int         track_num      = 0;
+    int         disc_num       = 1;
+    float       tag_bpm        = 0.0f;
+    uint8_t     camelot_key    = 7;
+    bool        has_album_gain = false;
+    float       album_gain_db  = 0.0f;
+    bool        has_track_gain = false;
+    float       track_gain_db  = 0.0f;
+    int64_t     updated_at     = 0;
+};
+
+struct DbTableLayout {
+    uint64_t             visibility_mask = 0;
+    std::vector<int16_t> column_order;  // DisplayOrder for column 0..N-1
+    std::vector<float>   column_widths; // Normalized widths/weights (at ui_scale = 1.0)
+    int                  sort_col_id     = -1;
+    bool                 sort_ascending  = true;
+
+    std::string serialize() const;
+    static bool deserialize(const std::string& text, DbTableLayout& out_layout);
+};
+
 struct MirTrackAnalysis {
     uint64_t              track_id       = 0;
     int                   status         = 0; // 0=PENDING, 1=DONE, 2=FAILED
@@ -23,34 +76,48 @@ struct MirTrackAnalysis {
 };
 
 struct DbTrackRecord {
-    uint64_t    track_id       = 0;
+    uint64_t    track_id        = 0;
     std::string filepath;
-    int64_t     mtime          = 0;
-    uint64_t    file_size      = 0;
+    int64_t     mtime           = 0;
+    uint64_t    file_size       = 0;
     std::string title;
     std::string artist;
-    uint32_t    artist_hash    = 0;
+    uint32_t    artist_hash     = 0;
     std::string album;
-    uint32_t    album_hash     = 0;
+    uint32_t    album_hash      = 0;
+    std::string album_artist;
     std::string genre;
-    int         year           = 0;
-    int         track_num      = 0;
-    int         disc_num       = 1;
-    double      duration_sec   = 0.0;
-    int         bitrate_kbps   = 0;
-    int         sample_rate    = 44100;
-    int         channels       = 2;
-    int         rating         = 0; // 0..5 stars
-    int         play_count     = 0;
-    int64_t     last_played_at = 0;
+    std::string composer;
+    std::string publisher;
+    std::string comment;
+    std::string codec_type;
+    int         year            = 0;
+    int         track_num       = 0;
+    int         disc_num        = 1;
+    double      duration_sec    = 0.0;
+    int         bitrate_kbps    = 0;
+    int         sample_rate     = 44100;
+    int         channels        = 2;
+    int         rating          = 0; // 0..5 stars
+    int         play_count      = 0;
+    int64_t     last_played_at  = 0;
+    bool        has_album_gain  = false;
+    float       album_gain_db   = 0.0f;
+    bool        has_track_gain  = false;
+    float       track_gain_db   = 0.0f;
+    float       tag_bpm         = 0.0f; // Explicit BPM tag / override (> 0.0 means authoritative)
+    int64_t     date_added      = 0;    // Preserved across rescans
+    int64_t     last_updated_at = 0;    // Updated on scan or metadata edit
+    uint32_t    override_mask   = 0;    // Active DB metadata override bits
 
     // AutoDJ analysis descriptors (joined from autodj_analysis & autodj_cues)
-    int         mir_status     = 0; // 0=PENDING, 1=DONE, 2=FAILED
-    float       nominal_bpm    = 120.0f;
-    uint8_t     camelot_key    = 7; // 0..23
-    float       global_energy  = 0.70f;
-    float       vocal_activity = 0.25f;
-    uint32_t    num_beats      = 0;
+    int         mir_status      = 0;      // 0=PENDING, 1=DONE, 2=FAILED
+    float       mir_bpm         = 0.0f;   // Raw MIR-estimated BPM from autodj_analysis
+    float       nominal_bpm     = 120.0f; // Effective BPM (authoritative tag_bpm > 0 ? tag_bpm : mir_bpm)
+    uint8_t     camelot_key     = 7;      // 0..23
+    float       global_energy   = 0.70f;
+    float       vocal_activity  = 0.25f;
+    uint32_t    num_beats       = 0;
 };
 
 struct DbFolderRecord {
@@ -110,7 +177,10 @@ struct DbSessionState {
     bool                  replaygain_enabled   = true;
     bool                  close_to_tray        = false;
     int                   ui_scale_mode        = 0; // 0=Auto, 1=100%, 2=125%, 3=150%, 4=175%, 5=200%
-    uint32_t              table_column_mask    = 0; // Bitmask of visible Track Table columns
+    uint64_t              table_column_mask    = 0; // 64-bit bitmask of visible Track Table columns
+    std::string           tracks_table_layout;      // Serialized DbTableLayout for Local Media Tracks
+    std::string           artists_table_layout;     // Serialized DbTableLayout for Local Media Artists
+    std::string           albums_table_layout;      // Serialized DbTableLayout for Local Media Albums
     std::vector<uint64_t> queue_track_ids;
 };
 
@@ -138,9 +208,18 @@ public:
     bool upsert_track(const DbTrackRecord& rec);
     bool upsert_tracks_batch(const std::vector<DbTrackRecord>& records);
     std::vector<DbTrackRecord> load_all_tracks();
+    bool load_track_by_id(uint64_t track_id, DbTrackRecord& out_rec);
+    bool has_track(uint64_t track_id);
+    bool has_track_by_filepath(const std::string& filepath, uint64_t* out_track_id = nullptr);
     bool update_track_rating(uint64_t track_id, int rating);
     int  prune_missing_tracks();
     bool clear_all_tracks();
+
+    // DB Metadata Override Layer & File-Write Sync (Phase 7)
+    bool save_track_metadata_override(const DbTrackMetadataOverride& ovr);
+    bool load_track_metadata_override(uint64_t track_id, DbTrackMetadataOverride& out_ovr);
+    bool clear_track_metadata_override(uint64_t track_id, uint32_t clear_mask = 0xFFFFFFFFu);
+    bool update_track_after_file_write(const DbTrackRecord& updated_rec, uint32_t clear_override_mask = 0xFFFFFFFFu);
 
     // AutoDJ MIR Analysis & Structural Cues Persistence (Phase 5)
     std::vector<DbTrackRecord> load_pending_mir_tracks(bool include_failed = false);
