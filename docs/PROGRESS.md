@@ -5,13 +5,25 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 6 Completed** — All 6 core roadmap phases (`Phase 0` through `Phase 6`) are fully implemented and verified!
-- **Active Branch**: `develop`.
-- **Build Status**: Compiles cleanly in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, magic-byte signature validation & unplayable file rejection, Phase 5.1 Offline MIR Indexer ($\approx 421\times$ real-time/core in Release, $\approx 99\times$ in Debug), Phase 5.2 Depth-3 Width-8 Beam Search Graph Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine (`LR4` crossover, `RubberBand` beat-synced stretcher/pitch-shifter, $5\text{ ms}$ raised-cosine `BeatLooper`, `Dub Echo Freeze-Out`, `T1`–`T4` automated transitions & Deck B $\to$ Deck A promotion), MPRIS2 + System Tray loopback, UI scaling, and Dear ImGui layout checks.
+- **Current Phase**: **Phase 6 (`v0.3.0`) Completed & Released** — Phases `0` through `6` are verified and merged to `main` (`v0.3.0`). Next up: **Phase 7 (`v0.4.0`) — Extended Metadata Engine, Local Media Querying & Tag Editor**.
+- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.3.0`).
+- **Build Status**: Compiles cleanly in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, magic-byte signature validation & unplayable file rejection, Phase 5.1 Offline MIR Indexer, Phase 5.2 Depth-3 Width-8 Beam Search Graph Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine (`LR4` crossover, `RubberBand` beat-synced stretcher/pitch-shifter with PLL beat-phase lock, $5\text{ ms}$ raised-cosine `BeatLooper`, `Dub Echo Freeze-Out`, `T1`–`T4` automated transitions & Deck B $\to$ Deck A promotion), MPRIS2 + System Tray loopback, UI scaling, and Dear ImGui layout checks.
 
 ---
 
 ## Session Log
+
+### Session 10 — 2026-11-23: Release `v0.3.0` Checkpoint & Merge to `main`
+- **Completed**:
+  1. **Version Bump (`src/core/version.hpp`, `docs/ROADMAP.md`, `docs/PROGRESS.md`)**:
+     - Bumped `XCMUSIC_VERSION_*` to `v0.3.0` (`0.3.0`, build date `2026-11-23`).
+     - Marked **Phase 6 (`v0.3.0`)** checkpoint complete in `docs/ROADMAP.md`, built cleanly in `Release` and `Debug` modes, and passed `./build/xcMusic --verify-init`.
+     - Merged `develop` into `main` and created release tag `v0.3.0`.
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 7 (`v0.4.0` — Extended Metadata Engine, Local Media Querying & Tag Editor)** on `develop`:
+     - Extend SQLite `tracks` schema & `LibraryScanner` `TagLib::PropertyMap` extraction (`album_artist`, `composer`, `publisher`, `comment`, `codec_type`, ReplayGain gains, `tag_bpm`, `date_added`, `last_updated_at`) plus DB metadata overrides and authoritative `tag_bpm` precedence.
+     - Wire `ReplayGain` playback normalization in `AudioEngine`.
+     - Build the tabbed Metadata Editor modal (`Save to Database`, `Write to File`, `Save Both`, `Copy MIR nominal_bpm to BPM Tag`) and upgrade Local Media tables (`Artists`, `Albums`, 27+ reorderable `Tracks` columns, focused `?field="..."` query search).
 
 ### Session 9 — 2026-11-16 / 2026-11-18: AutoDJ MIR Accuracy, Beat-Phase Lock, Stutter-Free Post-Glide & `T1`–`T4` Balance
 - **Completed**:

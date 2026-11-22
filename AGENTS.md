@@ -12,6 +12,7 @@ At the start of any new session or subagent task:
 3. **Reference specifications in `_temp/`**:
    - [`_temp/UI_prototype.html`](_temp/UI_prototype.html) & [`_temp/UI_prototype.png`](_temp/UI_prototype.png): Reference layout and proportions for the main window and panels.
    - [`_temp/AutoDJ_Spec.md`](_temp/AutoDJ_Spec.md): Complete mathematical and systems blueprint for the Classical DSP Autonomous DJ Engine (`AutoDJ`).
+   - **Volatile scratch notes (`_temp/notes.txt`)**: `_temp/notes.txt` is a volatile user scratchpad that is periodically overwritten once ideas are transferred into formal project documentation. **Never reference `_temp/notes.txt` in `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, `docs/PROGRESS.md`, or any other permanent documentation files.**
 4. **Check `git status` and `git branch`** to ensure work is happening on `develop` or an appropriate `feat/*` branch (never commit untested/WIP code directly to `main`).
 
 ---
@@ -78,7 +79,7 @@ xcMusic/
 ## 5. Git Branching Strategy
 
 - **`main`**: Stable baseline, MVP checkpoints, and verified release builds only. Must always compile cleanly.
-- **`develop`**: Primary integration branch for ongoing development.
+- **`develop`**: Primary integration branch for ongoing development. Once a versioned roadmap phase reaches its desired outcome and stability on `develop` (building cleanly and passing `--verify-init`), merge it into `main` and tag the release.
 - **`feat/<topic>`** (optional for multi-step features): Branched off `develop` and merged back into `develop` once verified.
 
 ---
