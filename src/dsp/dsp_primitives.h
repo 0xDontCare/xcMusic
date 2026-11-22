@@ -44,6 +44,7 @@ void xcm_biquad_reset(xcm_biquad_t *bq);
 void xcm_biquad_set_peaking_eq(xcm_biquad_t *bq, float sample_rate, float freq_hz, float q, float gain_db);
 void xcm_biquad_set_lowpass_bw2(xcm_biquad_t *bq, float sample_rate, float freq_hz);
 void xcm_biquad_set_highpass_bw2(xcm_biquad_t *bq, float sample_rate, float freq_hz);
+void xcm_biquad_set_highpass_q(xcm_biquad_t *bq, float sample_rate, float freq_hz, float q);
 void xcm_biquad_process_stereo(xcm_biquad_t *bq, float *interleaved_lr, size_t frames);
 
 /**
@@ -75,12 +76,39 @@ typedef struct {
 } xcm_lr4_crossover_t;
 
 void xcm_lr4_init(xcm_lr4_crossover_t *xo, float sample_rate);
+void xcm_lr4_reset(xcm_lr4_crossover_t *xo);
 void xcm_lr4_process_stereo(xcm_lr4_crossover_t *xo,
                             float *interleaved_lr,
                             size_t frames,
                             float gain_low,
                             float gain_mid,
                             float gain_high);
+
+/**
+ * Beat-Synced Stereo Dub Echo Freeze-Out Processor (AutoDJ Spec Section 6.1 T4).
+ * Implements a 3/4-beat feedback delay line with a sweeping 2nd-order resonant
+ * High-Pass Filter (60 Hz -> 1.5 kHz, Q = 1.4) and soft saturation inside the loop.
+ */
+typedef struct {
+    float       *delay_buf;       // Interleaved stereo circular buffer
+    size_t       capacity_frames; // Max delay capacity in stereo frames
+    size_t       write_pos;
+    float        sample_rate;
+    float        current_hpf_hz;
+    xcm_biquad_t fb_hpf;
+} xcm_dub_echo_t;
+
+bool xcm_dub_echo_init(xcm_dub_echo_t *echo, float sample_rate, size_t max_delay_frames);
+void xcm_dub_echo_free(xcm_dub_echo_t *echo);
+void xcm_dub_echo_reset(xcm_dub_echo_t *echo);
+void xcm_dub_echo_process_stereo(xcm_dub_echo_t *echo,
+                                 float *interleaved_lr,
+                                 size_t frames,
+                                 float delay_sec,
+                                 float feedback,
+                                 float hpf_cutoff_hz,
+                                 float dry_gain,
+                                 float wet_gain);
 
 /**
  * Logarithmic volume (0..100%) + Constant-Power Pan/Balance (-1.0 L .. +1.0 R).

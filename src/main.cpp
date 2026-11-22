@@ -1,5 +1,7 @@
 #include "audio/audio_engine.hpp"
 #include "autodj/autodj_types.h"
+#include "autodj/indexer.hpp"
+#include "autodj/planner.hpp"
 #include "db/database.hpp"
 #include "db/library_scanner.hpp"
 #include "mpris/mpris_service.h"
@@ -11,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <unordered_set>
 #include <fftw3.h>
 #include <rubberband/RubberBandStretcher.h>
 #include <taglib/fileref.h>
@@ -18,7 +21,11 @@
 
 namespace {
 
-bool write_test_wav_file(const std::string& path, int sample_rate, int duration_ms) {
+bool write_test_wav_file(const std::string& path,
+                         int sample_rate,
+                         int duration_ms,
+                         float target_bpm = 120.0f,
+                         bool minor_key = true) {
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
 
@@ -48,11 +55,54 @@ bool write_test_wav_file(const std::string& path, int sample_rate, int duration_
     ofs.write("data", 4);
     ofs.write(reinterpret_cast<const char*>(&data_bytes), 4);
 
+    constexpr float kTwoPi = 6.2831853071795864769f;
+    const float beat_period_sec = 60.0f / std::max(60.0f, target_bpm);
+    const float total_sec       = static_cast<float>(duration_ms) / 1000.0f;
+
+    // A minor (A3=220, C4=261.63, E4=329.63 -> 8A) vs C major (C4=261.63, E4=329.63, G4=392.00 -> 8B)
+    const float f_root  = minor_key ? 220.00f : 261.63f;
+    const float f_third = minor_key ? 261.63f : 329.63f;
+    const float f_fifth = minor_key ? 329.63f : 392.00f;
+
     for (int i = 0; i < num_frames; ++i) {
         float t = static_cast<float>(i) / static_cast<float>(sample_rate);
-        int16_t sample = static_cast<int16_t>(std::sin(2.0f * 3.14159265f * 440.0f * t) * 12000.0f);
-        ofs.write(reinterpret_cast<const char*>(&sample), 2);
-        ofs.write(reinterpret_cast<const char*>(&sample), 2);
+        float rel_pos = t / std::max(0.1f, total_sec);
+
+        int   beat_idx   = static_cast<int>(t / beat_period_sec);
+        float beat_phase = std::fmod(t, beat_period_sec);
+        bool  is_downbeat = ((beat_idx % 4) == 0);
+
+        // Kick + percussive click at each beat onset (stronger on Bar Beat 1 for 4-phase downbeat lock)
+        float kick_env = std::exp(-beat_phase * 28.0f) * (is_downbeat ? 1.0f : 0.65f);
+        float kick_sig = std::sin(kTwoPi * (65.0f + 55.0f * kick_env) * beat_phase) * kick_env;
+        float click_env = std::exp(-beat_phase * 140.0f) * (is_downbeat ? 0.55f : 0.35f);
+        float click_sig = std::sin(kTwoPi * 2200.0f * beat_phase) * click_env;
+
+        // Harmonic triad pad + structural envelope (Intro -> Body/Drop -> Outro)
+        float sec_gain = (rel_pos < 0.25f) ? 0.45f : ((rel_pos < 0.72f) ? 1.0f : 0.40f);
+        float harm = 0.50f * std::sin(kTwoPi * f_root * t) +
+                     0.30f * std::sin(kTwoPi * f_third * t) +
+                     0.25f * std::sin(kTwoPi * f_fifth * t) +
+                     0.15f * std::sin(kTwoPi * (f_root * 2.0f) * t);
+
+        // Center-panned harmonic vocal-band (520 Hz + 1040 Hz) during middle Body section
+        float vocal_mid = 0.0f;
+        float side_diff = 0.0f;
+        if (rel_pos >= 0.28f && rel_pos <= 0.68f) {
+            vocal_mid = 0.35f * std::sin(kTwoPi * (f_root * 2.0f) * t) +
+                        0.20f * std::sin(kTwoPi * (f_fifth * 2.0f) * t);
+        } else {
+            side_diff = 0.20f * std::sin(kTwoPi * (f_third * 2.0f) * t);
+        }
+
+        float mid_val = (0.48f * kick_sig + 0.18f * click_sig + 0.34f * sec_gain * harm + vocal_mid);
+        float l_val   = std::clamp(mid_val + side_diff, -0.98f, 0.98f);
+        float r_val   = std::clamp(mid_val - side_diff, -0.98f, 0.98f);
+
+        int16_t sample_l = static_cast<int16_t>(l_val * 24000.0f);
+        int16_t sample_r = static_cast<int16_t>(r_val * 24000.0f);
+        ofs.write(reinterpret_cast<const char*>(&sample_l), 2);
+        ofs.write(reinterpret_cast<const char*>(&sample_r), 2);
     }
     return ofs.good();
 }
@@ -76,9 +126,9 @@ int run_headless_verification() {
     std::string wav2 = (tmp_dir / "02_Test_Track_Beta.wav").string();
     std::string wav3 = (tmp_dir / "03_Test_Track_Gamma.wav").string();
     std::string fake_mp3 = (tmp_dir / "99_Corrupted_Fake.mp3").string();
-    write_test_wav_file(wav1, 44100, 1200);
-    write_test_wav_file(wav2, 44100, 1500);
-    write_test_wav_file(wav3, 44100, 1300);
+    write_test_wav_file(wav1, 44100, 8000, 120.0f, true);  // 8s, 120 BPM, A minor (8A)
+    write_test_wav_file(wav2, 44100, 8500, 124.0f, false); // 8.5s, 124 BPM, C major (8B)
+    write_test_wav_file(wav3, 48000, 8000, 126.0f, true);  // 8s @ 48 kHz (tests 44.1 kHz resampler), 126 BPM
 
     // Write a non-audio text file disguised with a .mp3 extension to verify magic-byte rejection
     {
@@ -150,6 +200,124 @@ int run_headless_verification() {
     std::printf("  [OK] Phase 3 SQLite3 WAL + TagLib Scanner (%zu valid tracks indexed, %zu fake file rejected, 1 playlist, .m3u8 I/O)\n",
                 db_tracks.size(), scanner.files_rejected());
 
+    // 1B. Verify Phase 5 (Milestone 5.1 — Offline MIR Indexer & Milestone 5.2 — Graph Pathfinder)
+    xcm::MirIndexer mir_indexer;
+    size_t mir_analyzed = mir_indexer.analyze_pending_sync(db, true);
+    auto mir_records = db.load_all_mir_analyses();
+    if (mir_analyzed != 3 || mir_records.size() != 3 || mir_indexer.realtime_speed_factor() < 20.0) {
+        std::fprintf(stderr, "[FAIL] Phase 5 Milestone 5.1 MIR Indexer failed (analyzed=%zu, records=%zu, speed=%.1fx RT).\n",
+                     mir_analyzed, mir_records.size(), mir_indexer.realtime_speed_factor());
+        return 1;
+    }
+
+    for (const auto& mrec : mir_records) {
+        if (mrec.status != 1 || mrec.beat_timestamps.size() < 8 ||
+            mrec.beat_timestamps.size() != mrec.is_downbeat.size() ||
+            mrec.cues.size() < 2 || mrec.camelot_key >= 24 ||
+            mrec.nominal_bpm < 85.0f || mrec.nominal_bpm > 176.0f) {
+            std::fprintf(stderr, "[FAIL] Phase 5 Milestone 5.1 invalid MIR descriptor for track 0x%llx (bpm=%.1f, beats=%zu, cues=%zu).\n",
+                         static_cast<unsigned long long>(mrec.track_id),
+                         mrec.nominal_bpm, mrec.beat_timestamps.size(), mrec.cues.size());
+            return 1;
+        }
+        // Verify downbeat alignment on extracted cues
+        for (const auto& cue : mrec.cues) {
+            if (cue.beat_index >= mrec.is_downbeat.size() || mrec.is_downbeat[cue.beat_index] == 0) {
+                std::fprintf(stderr, "[FAIL] Phase 5 Milestone 5.1 cue at beat %u is not aligned to a downbeat.\n",
+                             cue.beat_index);
+                return 1;
+            }
+        }
+    }
+
+    // Verify 48kHz -> 44.1kHz stereo resampler directly
+    {
+        std::vector<float> src_48k(48000 * 2, 0.25f);
+        std::vector<float> dst_44k;
+        xcm::MirIndexer::resample_stereo_to_44k1(src_48k.data(), 48000, 48000, dst_44k);
+        if (dst_44k.size() != 44100 * 2) {
+            std::fprintf(stderr, "[FAIL] Phase 5 48kHz -> 44.1kHz stereo resampler frame count mismatch (%zu).\n",
+                         dst_44k.size() / 2);
+            return 1;
+        }
+    }
+
+    std::printf("  [OK] Phase 5.1 AutoDJ Offline MIR Indexer (%zu tracks, STFT/ODF/Ellis DP/Foote SSM/Vocal/Krumhansl, %.0fx real-time/core)\n",
+                mir_analyzed, mir_indexer.realtime_speed_factor());
+
+    // Milestone 5.2: Verify Pairwise Cost Matrix, Camelot Torus, Tabu FIFO Eviction & 500-Song / 100-Step Beam Search
+    {
+        int8_t shift = 0;
+        if (std::fabs(xcm::AutoDjPlanner::compute_harmonic_distance(7, 7, 120.0f, 120.0f, &shift) - 0.0f) > 1e-4f ||
+            std::fabs(xcm::AutoDjPlanner::compute_harmonic_distance(7, 8, 120.0f, 120.0f, &shift) - 0.15f) > 1e-4f ||
+            std::fabs(xcm::AutoDjPlanner::compute_harmonic_distance(7, 19, 120.0f, 120.0f, &shift) - 0.15f) > 1e-4f ||
+            std::fabs(xcm::AutoDjPlanner::compute_harmonic_distance(7, 2, 120.0f, 120.0f, &shift) - 0.35f) > 1e-4f ||
+            shift == 0 ||
+            std::fabs(xcm::AutoDjPlanner::compute_harmonic_distance(7, 1, 120.0f, 120.0f, &shift) - 1.5f) > 1e-4f) {
+            std::fprintf(stderr, "[FAIL] Phase 5.2 Camelot torus harmonic distance verification failed.\n");
+            return 1;
+        }
+
+        // Build a synthetic 500-song library in memory per _temp/AutoDJ_Spec.md Section 8 Milestone 3
+        std::vector<xcm::PlannerTrackNode> sim_pool;
+        sim_pool.reserve(500);
+        for (uint64_t i = 0; i < 500; ++i) {
+            xcm::PlannerTrackNode n;
+            n.track_id           = 10000ULL + i;
+            n.title              = "SimTrack_" + std::to_string(i);
+            n.artist             = "SimArtist_" + std::to_string(i % 45);
+            n.album              = "SimAlbum_" + std::to_string(i % 80);
+            n.artist_hash        = static_cast<uint32_t>(100U + (i % 45));
+            n.album_hash         = static_cast<uint32_t>(500U + (i % 80));
+            n.duration_sec       = 210.0;
+            n.nominal_bpm        = 118.0f + static_cast<float>(i % 16) * 0.8f;
+            n.global_camelot_key = static_cast<uint8_t>(i % 24);
+            n.global_energy      = 0.18f + 0.72f * static_cast<float>((i * 37) % 100) / 100.0f;
+            n.vocal_activity     = 0.10f + 0.50f * static_cast<float>((i * 13) % 100) / 100.0f;
+            n.mir_status         = 1;
+            xcm::AutoDjPlanner::ensure_fallback_cues(n);
+            sim_pool.push_back(std::move(n));
+        }
+
+        xcm::AutoDjPlanner sim_planner;
+        sim_planner.set_track_pool(std::move(sim_pool));
+
+        std::unordered_set<uint64_t> visited_100;
+        uint64_t cur_tid = 10000ULL;
+        visited_100.insert(cur_tid);
+
+        for (int step = 0; step < 100; ++step) {
+            auto plan_res = sim_planner.plan_next_transition(cur_tid, true, false);
+            if (!plan_res.valid ||
+                plan_res.command.incoming_track_id == 0 ||
+                plan_res.selected_beam_path.size() < 4 ||
+                visited_100.count(plan_res.command.incoming_track_id) > 0) {
+                std::fprintf(stderr, "[FAIL] Phase 5.2 500-song Beam Search simulation failed or repeated track at step %d.\n",
+                             step);
+                return 1;
+            }
+            cur_tid = plan_res.command.incoming_track_id;
+            visited_100.insert(cur_tid);
+        }
+
+        // Also verify 90% Tabu saturation FIFO eviction (25% oldest evicted) on a 10-track pool over 25 transitions
+        std::vector<xcm::PlannerTrackNode> small_pool(
+            sim_planner.nodes().begin(), sim_planner.nodes().begin() + 10);
+        sim_planner.set_track_pool(std::move(small_pool));
+        sim_planner.reset_session();
+        cur_tid = 10000ULL;
+        for (int step = 0; step < 25; ++step) {
+            auto plan_res = sim_planner.plan_next_transition(cur_tid, true, true);
+            if (!plan_res.valid || plan_res.command.incoming_track_id == cur_tid || sim_planner.tabu_size() >= 10) {
+                std::fprintf(stderr, "[FAIL] Phase 5.2 90%% Tabu saturation FIFO eviction failed at step %d (tabu_size=%zu).\n",
+                             step, sim_planner.tabu_size());
+                return 1;
+            }
+            cur_tid = plan_res.command.incoming_track_id;
+        }
+    }
+    std::printf("  [OK] Phase 5.2 AutoDJ Graph Pathfinder (Depth-3 Width-8 Beam Search, 500-song -> 100-track zero-repeat sim, Tabu FIFO)\n");
+
     // 2. Verify Audio Engine DSP SPSC ring buffers, Dual-Deck LR4 Crossovers, 10-band EQ, Micro Fade & FFTW3f Analyzer
     xcm::AudioEngine audio;
     if (!audio.init_dsp_buffers(44100.0f)) {
@@ -188,6 +356,183 @@ int run_headless_verification() {
     }
     std::printf("  [OK] Phase 2 AudioEngine (Modular ICodecBackend, Micro Fade-In/Out, LR4 Crossover, 10-Band EQ, %zu PCM frames)\n",
                 total_rendered);
+
+    // 2.5 Verify Phase 6 AutoDJ Real-Time Dual-Deck Mixing Engine (LR4, RubberBand, BeatLooper 5ms Splice, Dub Echo, T1-T4)
+    {
+        // (a) Verify Click-Free BeatLooper 5 ms (220-sample @ 44.1 kHz) raised-cosine splice continuity
+        constexpr size_t kTestFrames = 22050;
+        std::vector<float> test_wave(kTestFrames * 2, 0.0f);
+        for (size_t i = 0; i < kTestFrames; ++i) {
+            double t = static_cast<double>(i) / 44100.0;
+            float s = static_cast<float>(0.6 * std::sin(2.0 * 3.14159265358979323846 * 220.0 * t) +
+                                         0.25 * std::cos(2.0 * 3.14159265358979323846 * 550.0 * t));
+            test_wave[2 * i]     = s;
+            test_wave[2 * i + 1] = 0.85f * s;
+        }
+        xcm::BeatLooper looper;
+        if (!looper.capture_from_stereo_buffer(test_wave.data(), kTestFrames, 44100.0f, 1000, 8192) ||
+            looper.splice_frames() != 220) {
+            std::fprintf(stderr, "[FAIL] Phase 6 BeatLooper 5ms (220-sample) capture failed.\n");
+            return 1;
+        }
+        const size_t read_total = looper.loop_frames() * 2 + 512;
+        std::vector<float> looped_out(read_total * 2, 0.0f);
+        looper.read_loop_frames(looped_out.data(), read_total);
+        if (looper.iteration_count() < 2) {
+            std::fprintf(stderr, "[FAIL] Phase 6 BeatLooper did not advance iteration count across wrap.\n");
+            return 1;
+        }
+        // Check sample-to-sample step across the wrap boundary (at index looper.loop_frames())
+        size_t wrap_idx = looper.loop_frames();
+        float wrap_step_l = std::fabs(looped_out[2 * wrap_idx] - looped_out[2 * (wrap_idx - 1)]);
+        if (wrap_step_l > 0.12f) {
+            std::fprintf(stderr, "[FAIL] Phase 6 BeatLooper wrap boundary discontinuity too large (%.4f).\n", wrap_step_l);
+            return 1;
+        }
+
+        // (b) Verify Beat-Synced Dub Echo Freeze-Out (3/4 beat delay + sweeping HPF 60Hz -> 1.2kHz)
+        xcm_dub_echo_t dub_echo{};
+        if (!xcm_dub_echo_init(&dub_echo, 44100.0f, 65536)) {
+            std::fprintf(stderr, "[FAIL] Phase 6 xcm_dub_echo_init failed.\n");
+            return 1;
+        }
+        std::vector<float> echo_buf(4096 * 2, 0.0f);
+        for (size_t i = 0; i < 2048; ++i) {
+            echo_buf[2 * i]     = test_wave[2 * i];
+            echo_buf[2 * i + 1] = test_wave[2 * i + 1];
+        }
+        // Feed dry signal for 2048 frames (delay = 0.04s = 1764 frames)
+        xcm_dub_echo_process_stereo(&dub_echo, echo_buf.data(), 2048, 0.04f, 0.68f, 180.0f, 1.0f, 0.75f);
+        // Mute dry signal (dry_gain = 0.0f) and verify wet feedback echo tail rings out cleanly
+        xcm_dub_echo_process_stereo(&dub_echo, &echo_buf[2048 * 2], 2048, 0.04f, 0.68f, 950.0f, 0.0f, 0.85f);
+        float tail_energy = 0.0f;
+        float max_peak    = 0.0f;
+        for (size_t i = 2048 * 2; i < 4096 * 2; ++i) {
+            float v = std::fabs(echo_buf[i]);
+            tail_energy += v * v;
+            max_peak = std::max(max_peak, v);
+        }
+        xcm_dub_echo_free(&dub_echo);
+        if (tail_energy < 1e-3f || max_peak > 1.05f) {
+            std::fprintf(stderr, "[FAIL] Phase 6 Dub Echo Freeze-Out tail energy/saturation check failed (E=%.5f, peak=%.3f).\n",
+                         tail_energy, max_peak);
+            return 1;
+        }
+
+        // (c) Verify T1-T4 template envelopes & live Dual-Deck transition + promotion in AudioEngine
+        float ga_l = 0.0f, ga_m = 0.0f, ga_h = 0.0f;
+        float gb_l = 0.0f, gb_m = 0.0f, gb_h = 0.0f;
+        float hpf_fc = 0.0f, edry = 0.0f, ewet = 0.0f, efb = 0.0f;
+        xcm::AutoDjMixer::compute_template_envelope(
+            TRANS_T1_PHRASE_BLEND_BASS_SWAP, 0.50f, 32,
+            ga_l, ga_m, ga_h, gb_l, gb_m, gb_h, hpf_fc, edry, ewet, efb
+        );
+        if (std::fabs(ga_l - 0.5f) > 0.05f || std::fabs(gb_l - 0.5f) > 0.05f ||
+            std::fabs(ga_m - 0.7071f) > 0.02f || std::fabs(gb_m - 0.7071f) > 0.02f) {
+            std::fprintf(stderr, "[FAIL] Phase 6 T1 midpoint Bass-Swap & equal-power envelope check failed.\n");
+            return 1;
+        }
+
+        xcm::AutoDjMixer::compute_template_envelope(
+            TRANS_T2_INTRO_BEAT_LOOP_ROLL, 0.0f, 32,
+            ga_l, ga_m, ga_h, gb_l, gb_m, gb_h, hpf_fc, edry, ewet, efb
+        );
+        if (std::fabs(hpf_fc - 800.0f) > 1.0f) {
+            std::fprintf(stderr, "[FAIL] Phase 6 T2 initial HPF cutoff check failed (%.1f Hz).\n", hpf_fc);
+            return 1;
+        }
+
+        xcm::AutoDjMixer::compute_template_envelope(
+            TRANS_T4_DUB_ECHO_FREEZE_OUT, 0.75f, 8,
+            ga_l, ga_m, ga_h, gb_l, gb_m, gb_h, hpf_fc, edry, ewet, efb
+        );
+        if (edry > 1e-4f || ewet <= 0.1f || gb_l < 0.95f) {
+            std::fprintf(stderr, "[FAIL] Phase 6 T4 Dub Echo post-downbeat dry mute / drop check failed.\n");
+            return 1;
+        }
+
+        // Run a live scheduled T3 Harmonic Pitch Bridge transition in AudioEngine and verify Deck B -> Deck A promotion
+        audio.load_track(wav2, 200.0f, 8, 1.5, true);
+        audio.load_deck_b(wav1, 196.0f, 1, 1.2);
+        TransitionCommand t3_cmd{};
+        t3_cmd.template_id        = TRANS_T3_HARMONIC_PITCH_BRIDGE;
+        t3_cmd.overlap_bars       = 1;
+        t3_cmd.semitone_shift     = 1; // +100 cents pitch bridge
+        t3_cmd.out_cue.timestamp_sec = 0.05;
+        t3_cmd.in_cue.timestamp_sec  = 0.0;
+        audio.set_autodj_enabled(true);
+        audio.schedule_autodj_transition(t3_cmd, true);
+
+        bool promoted = false;
+        for (int step = 0; step < 120; ++step) {
+            audio.render_dsp_block(512);
+            if (audio.consume_autodj_transition_completed()) {
+                promoted = true;
+                break;
+            }
+        }
+        if (!promoted || !audio.autodj_telemetry().post_glide_active) {
+            std::fprintf(stderr, "[FAIL] Phase 6 automated T3 transition promotion or 4-bar post-glide failed.\n");
+            return 1;
+        }
+        audio.set_autodj_enabled(false);
+        audio.load_track(wav1, 124.0f, 8, 1.2, true);
+
+        // (d) Verify real lossless FLAC tracks from /home/extreme/Music (or scratch sample) if available
+        std::vector<std::string> real_flac_files;
+        const std::vector<std::string> real_music_dirs = {
+            "/home/extreme/Music",
+            "/home/extreme/.gemini/antigravity/brain/cdcd064d-1ddd-4ace-b45e-93cd58721234/scratch/music_sample"
+        };
+        for (const auto& mdir : real_music_dirs) {
+            if (!fs::exists(mdir, ec) || !fs::is_directory(mdir, ec)) continue;
+            for (const auto& entry : fs::recursive_directory_iterator(mdir, fs::directory_options::skip_permission_denied, ec)) {
+                if (entry.is_regular_file(ec) && entry.path().extension() == ".flac") {
+                    real_flac_files.push_back(entry.path().string());
+                    if (real_flac_files.size() >= 4) break;
+                }
+            }
+            if (real_flac_files.size() >= 4) break;
+        }
+
+        if (real_flac_files.size() >= 2) {
+            xcm::DatabaseManager real_db;
+            real_db.open(":memory:");
+            for (const auto& fp : real_flac_files) {
+                xcm::DbTrackRecord rec;
+                if (xcm::LibraryScanner::scan_single_file(fp, rec)) {
+                    real_db.upsert_track(rec);
+                }
+            }
+            xcm::MirIndexer real_mir;
+            size_t n_real = real_mir.analyze_pending_sync(real_db, true);
+            xcm::AutoDjPlanner real_planner;
+            real_planner.rebuild_graph_from_db(real_db);
+            auto real_tracks = real_db.load_all_tracks();
+            if (n_real < 2 || real_planner.nodes().size() < 2) {
+                std::fprintf(stderr, "[FAIL] Real FLAC library MIR indexing or graph building failed.\n");
+                return 1;
+            }
+            auto real_plan = real_planner.plan_next_transition(real_tracks[0].track_id, true, true);
+            const auto* na = real_planner.find_node(real_plan.command.outgoing_track_id);
+            const auto* nb = real_planner.find_node(real_plan.command.incoming_track_id);
+            if (!real_plan.valid || !na || !nb ||
+                (na->duration_sec - real_plan.command.out_cue.timestamp_sec) < 18.0 ||
+                real_plan.command.in_cue.timestamp_sec > 45.0) {
+                std::fprintf(stderr, "[FAIL] Real FLAC transition cue validation failed (rem_a=%.1fs, in_b=%.1fs).\n",
+                             na ? (na->duration_sec - real_plan.command.out_cue.timestamp_sec) : 0.0,
+                             real_plan.command.in_cue.timestamp_sec);
+                return 1;
+            }
+            std::printf("  [OK] Real Lossless FLAC Verification (%zu tracks: %s [%.1f BPM, %s] -> %s [%.1f BPM, %s], %s %uB)\n",
+                        n_real,
+                        na->title.c_str(), na->nominal_bpm, xcm::UiState::camelot_key_name(na->global_camelot_key),
+                        nb->title.c_str(), nb->nominal_bpm, xcm::UiState::camelot_key_name(nb->global_camelot_key),
+                        xcm::AutoDjPlanner::template_short_name(real_plan.command.template_id),
+                        real_plan.command.overlap_bars);
+        }
+    }
+    std::printf("  [OK] Phase 6 AutoDJ Mixing Engine (LR4 Crossover, RubberBand Sync, 5ms BeatLooper, Dub Echo, T1-T4)\n");
 
     // 3. Verify FFTW3f STFT plan creation (N = 2048 per AutoDJ_Spec.md Section 4)
     constexpr int kStftSize = 2048;
@@ -403,12 +748,77 @@ int run_headless_verification() {
     return 0;
 }
 
+int run_library_diagnostics(const std::string& folder_path) {
+    xcm::DatabaseManager db;
+    if (!db.open(":memory:")) return 1;
+    xcm::LibraryScanner scanner;
+    scanner.scan_directories_sync(db, {folder_path});
+    xcm::MirIndexer indexer;
+    indexer.analyze_pending_sync(db, true);
+
+    auto tracks = db.load_all_tracks();
+    auto analyses = db.load_all_mir_analyses();
+    std::printf("=== MIR Diagnostics for %zu tracks ===\n", tracks.size());
+    for (const auto& t : tracks) {
+        const xcm::MirTrackAnalysis* ma = nullptr;
+        for (const auto& a : analyses) {
+            if (a.track_id == t.track_id) { ma = &a; break; }
+        }
+        std::printf("Track: [%s] %s - %s (%.1fs)\n",
+                    t.album.c_str(), t.artist.c_str(), t.title.c_str(), t.duration_sec);
+        std::printf("  BPM: %.1f | Key: %s (%u) | Energy: %.3f | Vocal: %.3f | Beats: %u | Cues: %zu\n",
+                    t.nominal_bpm, xcm::UiState::camelot_key_name(t.camelot_key), t.camelot_key,
+                    t.global_energy, t.vocal_activity, t.num_beats, ma ? ma->cues.size() : 0);
+        if (ma) {
+            for (size_t c = 0; c < ma->cues.size(); ++c) {
+                const auto& cue = ma->cues[c];
+                std::printf("    Cue %2zu: %-5s @ %6.2fs (rel=%.2f, rem=%.1fs) | %2uB | Key=%s | Voc=%.2f | RMS(L/M/H)=%.3f/%.3f/%.3f\n",
+                            c, xcm::AutoDjPlanner::section_type_name(cue.type),
+                            cue.timestamp_sec,
+                            cue.timestamp_sec / std::max(1.0, t.duration_sec),
+                            t.duration_sec - cue.timestamp_sec,
+                            cue.phrase_length_bars,
+                            xcm::UiState::camelot_key_name(cue.camelot_key),
+                            cue.vocal_activity,
+                            cue.rms_low, cue.rms_mid, cue.rms_high);
+            }
+        }
+    }
+
+    xcm::AutoDjPlanner planner;
+    planner.rebuild_graph_from_db(db);
+    if (!tracks.empty()) {
+        std::printf("\n=== Sample Transition Sequence ===\n");
+        uint64_t cur_id = tracks[0].track_id;
+        for (size_t step = 0; step < std::min<size_t>(10, tracks.size()); ++step) {
+            auto plan = planner.plan_next_transition(cur_id, true, true);
+            if (!plan.valid) break;
+            const auto* na = planner.find_node(plan.command.outgoing_track_id);
+            const auto* nb = planner.find_node(plan.command.incoming_track_id);
+            std::printf("Step %zu: %s (%.1f BPM, out=%.1fs / %.1fs, rem=%.1fs) -> %s (%.1f BPM, in=%.1fs) | %s (%uB, shift=%+d, J=%.3f)\n",
+                        step + 1,
+                        na ? na->title.c_str() : "?", na ? na->nominal_bpm : 0.0f,
+                        plan.command.out_cue.timestamp_sec, na ? na->duration_sec : 0.0,
+                        (na ? na->duration_sec : 0.0) - plan.command.out_cue.timestamp_sec,
+                        nb ? nb->title.c_str() : "?", nb ? nb->nominal_bpm : 0.0f,
+                        plan.command.in_cue.timestamp_sec,
+                        xcm::AutoDjPlanner::template_short_name(plan.command.template_id),
+                        plan.command.overlap_bars, plan.command.semitone_shift, plan.command.edge_cost);
+            cur_id = plan.command.incoming_track_id;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--verify-init") == 0) {
             return run_headless_verification();
+        }
+        if (std::strcmp(argv[i], "--diagnose-library") == 0 && i + 1 < argc) {
+            return run_library_diagnostics(argv[i + 1]);
         }
     }
 

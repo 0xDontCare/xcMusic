@@ -1,5 +1,7 @@
 #pragma once
 
+#include "autodj/autodj_types.h"
+
 #include <cstdint>
 #include <mutex>
 #include <sqlite3.h>
@@ -7,6 +9,18 @@
 #include <vector>
 
 namespace xcm {
+
+struct MirTrackAnalysis {
+    uint64_t              track_id       = 0;
+    int                   status         = 0; // 0=PENDING, 1=DONE, 2=FAILED
+    float                 nominal_bpm    = 120.0f;
+    uint8_t               camelot_key    = 7; // 0..23
+    float                 global_energy  = 0.70f;
+    float                 vocal_activity = 0.25f;
+    std::vector<double>   beat_timestamps;    // Length = num_beats
+    std::vector<uint8_t>  is_downbeat;        // Length = num_beats (1 if Bar Beat 1)
+    std::vector<CuePoint> cues;               // Up to 16 candidate entry/exit keypoints
+};
 
 struct DbTrackRecord {
     uint64_t    track_id       = 0;
@@ -30,12 +44,13 @@ struct DbTrackRecord {
     int         play_count     = 0;
     int64_t     last_played_at = 0;
 
-    // AutoDJ analysis descriptors (joined from autodj_analysis)
+    // AutoDJ analysis descriptors (joined from autodj_analysis & autodj_cues)
     int         mir_status     = 0; // 0=PENDING, 1=DONE, 2=FAILED
     float       nominal_bpm    = 120.0f;
     uint8_t     camelot_key    = 7; // 0..23
     float       global_energy  = 0.70f;
     float       vocal_activity = 0.25f;
+    uint32_t    num_beats      = 0;
 };
 
 struct DbFolderRecord {
@@ -126,6 +141,15 @@ public:
     bool update_track_rating(uint64_t track_id, int rating);
     int  prune_missing_tracks();
     bool clear_all_tracks();
+
+    // AutoDJ MIR Analysis & Structural Cues Persistence (Phase 5)
+    std::vector<DbTrackRecord> load_pending_mir_tracks(bool include_failed = false);
+    bool save_mir_analysis(const MirTrackAnalysis& analysis);
+    bool save_mir_analysis_batch(const std::vector<MirTrackAnalysis>& batch);
+    bool mark_mir_analysis_failed(uint64_t track_id);
+    bool reset_all_mir_status();
+    bool load_mir_analysis(uint64_t track_id, MirTrackAnalysis& out_analysis);
+    std::vector<MirTrackAnalysis> load_all_mir_analyses();
 
     // Play History
     bool record_play_history(uint64_t track_id, bool autodj_session);

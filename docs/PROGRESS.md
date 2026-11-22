@@ -5,13 +5,86 @@
 ---
 
 ## Current Project State
-- **Current Phase**: Phase 4.5 Completed (`v0.2.1` — Player Refinements & Polish merged to `main`) $\rightarrow$ Ready for **Phase 5 (AutoDJ Offline MIR Indexer & Graph Pathfinder)**.
-- **Active Branch**: `develop` (synced with `main` at `v0.2.1`).
-- **Build Status**: Compiles cleanly in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, magic-byte signature validation & unplayable file rejection, cumulative multi-level track sorting, shuffle history navigation, micro fade-in/out DSP, MPRIS2 `mpris:artUrl` + System Tray loopback, UI scaling, and Dear ImGui layout checks.
+- **Current Phase**: **Phase 6 (`v0.3.0`) Completed & Released** — Phases `0` through `6` are verified and merged to `main` (`v0.3.0`). Next up: **Phase 7 (`v0.4.0`) — Extended Metadata Engine, Local Media Querying & Tag Editor**.
+- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.3.0`).
+- **Build Status**: Compiles cleanly in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner, magic-byte signature validation & unplayable file rejection, Phase 5.1 Offline MIR Indexer, Phase 5.2 Depth-3 Width-8 Beam Search Graph Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine (`LR4` crossover, `RubberBand` beat-synced stretcher/pitch-shifter with PLL beat-phase lock, $5\text{ ms}$ raised-cosine `BeatLooper`, `Dub Echo Freeze-Out`, `T1`–`T4` automated transitions & Deck B $\to$ Deck A promotion), MPRIS2 + System Tray loopback, UI scaling, and Dear ImGui layout checks.
 
 ---
 
 ## Session Log
+
+### Session 10 — 2026-11-23: Release `v0.3.0` Checkpoint & Merge to `main`
+- **Completed**:
+  1. **Version Bump (`src/core/version.hpp`, `docs/ROADMAP.md`, `docs/PROGRESS.md`)**:
+     - Bumped `XCMUSIC_VERSION_*` to `v0.3.0` (`0.3.0`, build date `2026-11-23`).
+     - Marked **Phase 6 (`v0.3.0`)** checkpoint complete in `docs/ROADMAP.md`, built cleanly in `Release` and `Debug` modes, and passed `./build/xcMusic --verify-init`.
+     - Merged `develop` into `main` and created release tag `v0.3.0`.
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 7 (`v0.4.0` — Extended Metadata Engine, Local Media Querying & Tag Editor)** on `develop`:
+     - Extend SQLite `tracks` schema & `LibraryScanner` `TagLib::PropertyMap` extraction (`album_artist`, `composer`, `publisher`, `comment`, `codec_type`, ReplayGain gains, `tag_bpm`, `date_added`, `last_updated_at`) plus DB metadata overrides and authoritative `tag_bpm` precedence.
+     - Wire `ReplayGain` playback normalization in `AudioEngine`.
+     - Build the tabbed Metadata Editor modal (`Save to Database`, `Write to File`, `Save Both`, `Copy MIR nominal_bpm to BPM Tag`) and upgrade Local Media tables (`Artists`, `Albums`, 27+ reorderable `Tracks` columns, focused `?field="..."` query search).
+
+### Session 9 — 2026-11-16 / 2026-11-18: AutoDJ MIR Accuracy, Beat-Phase Lock, Stutter-Free Post-Glide & `T1`–`T4` Balance
+- **Completed**:
+  1. **MIR Tempo, Subharmonic Disambiguation & High-Precision Multi-Bar Comb Refinement (`src/autodj/indexer.cpp`)**:
+     - Normalized kick ($30\text{–}200\text{ Hz}$, 9 bins) and snare ($1.5\text{–}4\text{ kHz}$, 117 bins) ODF bands by bin count before weighting ($0.65$ kick $+ 0.35$ snare) so kick drum pulses are not drowned out by high-frequency synth/guitar syncopation.
+     - Applied 3-tap Hann smoothing (`[0.25, 0.50, 0.25]`) to zero-mean ODF before autocorrelation and implemented 4/4 metrical bar comb scoring ($1\tau, 2\tau, 3\tau, 4\tau, \tau/2$) with $3/2$, $4/3$, and $6/5$ dotted-subharmonic disambiguation and $[88, 176]\text{ BPM}$ folding.
+     - Added **High-Precision Long-Lag Multi-Bar Comb Refinement** ($m \in \{1, 2, 4, 8, 16, 32\}$ beats at $0.05\text{ BPM}$ resolution with studio integer/half-BPM snapping within $\pm 0.12\text{ BPM}$) to eliminate the $\pm 0.25\text{ BPM}$ coarse lag quantization error that caused drums to drift over 16-bar transitions.
+     - Increased Ellis DP rigidity ($\lambda_{\text{dp}} = 24.0$) and regularized `beat_timestamps` against the global circular-mean onset phase $\theta^* \in [0, \tau_{\text{bpm}})$ ($80\%$ studio grid $+ 20\%$ local onset snap).
+  2. **Parabolic-Interpolated Spectral Peak HPCP Chromagram (`src/autodj/indexer.cpp`)**:
+     - Replaced raw linear FFT bin summing (which biased tracks toward $f_{\text{bin}} = 21.53\text{ Hz} \approx \text{F0}$ harmonics `F-A-C` = `7B`/`8A`) with local spectral peak picking, parabolic sub-bin frequency interpolation, $1/f$ spectral tilt equalization, and $(1 - \text{SFM}_M)^2$ tonal frame weighting.
+  3. **Audible-Region Cue Selection & Balanced `T1`–`T4` Decision Matrix (`src/autodj/indexer.cpp`, `src/autodj/planner.cpp`)**:
+     - Excluded silent pre-gaps and final fade-out tails (`RMS < 16%` of average beat energy) and reserved a minimum $\ge 12\text{-bar}$ / $\ge 22\text{ s}$ audible margin before the end of full-length tracks so transitions never start in silence or hit `EOF` mid-crossfade.
+     - Constrained `In-Cues` to the first $20\%$ ($\le 42\text{ s}$) of incoming tracks and scaled `overlap_bars` at fast tempos ($\ge 138\text{ BPM}$: `16 bars` for `T1`–`T3`, `8 bars` for `T4`; $< 138\text{ BPM}$: `8 bars` for `T1`–`T3`, `4 bars` for `T4`).
+     - Expanded `T3: Harmonic Pitch Bridge` circle-of-fifths transposition matching ($\Delta k \in \{4, 5, 7, 8\} \pmod{12}$ plus global Camelot key fallback) and balanced `T4: Dub Echo Freeze-Out`, `T2: Intro Beat-Loop Roll-In`, and `T1: Phrase Blend + Bass Swap` so all four templates occur naturally across sets.
+  4. **Stutter-Free Transitions, Post-Glide Drain & Continuous Beat-Phase PLL Servo (`src/autodj/mixer.*`, `src/audio/audio_engine.*`, `src/db/database.cpp`)**:
+     - Removed `OptionPitchHighConsistency` per-block resampler rebuilds, added a $0.06\%$ ratio deadband filter, and stopped bypassing `RubberBandStretcher` mid-stream when crossing $1.0\times$.
+     - Implemented `AutoDjMixer::prime_stretcher` (`getPreferredStartPad()` + trimming `getStartDelay()` initial latency frames) and `engage_transition_phase_locked` (aligning Deck B's entry timestamp or `BeatLooper` cursor to Deck A's exact fractional bar phase $\Delta \Phi_A \in [0, 4)$, plus phase-continuous `T2` loop release at $p = 0.75$).
+     - Implemented a **Continuous Beat-Phase PLL Servo** ($e_{\phi} = \text{wrap}(\Phi_A(t_A) - \Phi_B(t_B)) \in [-0.5, 0.5]$) around the nominal BPM ratio $R_{\text{base}} = \text{BPM}_A / \text{BPM}_B$, plus staggered high-band ($> 3.5\text{ kHz}$) hi-hat crossovers to keep drums locked and clear during `T1`–`T3`.
+     - Added seamless post-transition `RubberBand` flushing (`process(..., 0, true)` + `post_glide_draining_`) when the 4-bar recovery glide reaches $1.0\times$, decoupled `AudioEngine::autodj_telemetry()` from `deck_mutex_` via `telemetry_mutex_`, opened Deck B files outside `deck_mutex_`, increased `master_ring_` target headroom from `2048` to `8192` frames (`~185 ms`), and bumped SQLite `mir_version` to `3`.
+
+### Session 8 — 2026-11-15: Phase 6 — AutoDJ Real-Time Dual-Deck Mixing Engine
+- **Completed**:
+  1. **DSP Primitives for Variable-Q Sweeping HPF & Beat-Synced Dub Echo Freeze-Out (`src/dsp/dsp_primitives.h`, `src/dsp/dsp_primitives.c`)**:
+     - Added `xcm_biquad_set_highpass_q` and `xcm_lr4_reset` to support smooth variable-$Q$ High-Pass Filter sweeps and clean per-deck 3-Band Linkwitz-Riley (`LR4`, $24\text{ dB/oct}$ at $200\text{ Hz}$ and $3500\text{ Hz}$) state resets.
+     - Implemented `xcm_dub_echo_t` (`xcm_dub_echo_init`, `xcm_dub_echo_reset`, `xcm_dub_echo_free`, `xcm_dub_echo_process_stereo`) providing a fractional stereo circular delay line ($3/4$ beat tap) with an in-loop resonant 2nd-order High-Pass Filter ($60\text{ Hz} \to 1.2\text{ kHz}, Q=1.4$) and `tanhf` feedback soft-clipper.
+  2. **Master Fractional Beat Clock, Click-Free `BeatLooper` & `AutoDjMixer` (`src/autodj/mixer.hpp`, `src/autodj/mixer.cpp`)**:
+     - Implemented `BeatGridClock` evaluating fractional beat phase $\Phi(t)$, instantaneous beat period $\Delta t(k) = t_{\text{beat}}(k+1) - t_{\text{beat}}(k)$, and 4/4 downbeat-anchored bar phase (`0..3`).
+     - Implemented `BeatLooper` (`capture_from_decoder`, `capture_from_stereo_buffer`, `read_loop_frames`) with stereo zero-crossing boundary snapping and a baked $5\text{ ms}$ ($220$-sample at $44.1\text{ kHz}$) raised-cosine micro-crossfade splice between the tail samples following $s_{\text{end}}$ and the loop head $s_{\text{start}}$.
+     - Integrated `RubberBand::RubberBandStretcher` (`OptionProcessRealTime | OptionTransientsCrisp | OptionPhaseLaminar | OptionPitchHighConsistency`) synced to the instantaneous beat period ratio $R_{\text{time}}(k) = \Delta t_B(k) / \Delta t_A(k)$, plus a 4-bar ($16$-beat) post-transition recovery glide on Deck A after promotion (`±100 cents -> 0 cents` and `stretch -> 1.0x`).
+     - Implemented all four automated transition recipes (`T1: Phrase Blend + Bass Swap`, `T2: Intro Beat-Loop Roll-In` with $800\text{ Hz} \to 20\text{ Hz}$ HPF sweep, `T3: Harmonic Pitch Bridge` with $\pm 100$ cents shift, and `T4: Dub Echo Freeze-Out` with dry mute at $p = 0.5$ and unstretched drop).
+  3. **Seamless Dual-Deck Promotion & 50% Playback Window Pre-Fetcher (`src/audio/decoder.hpp`, `src/audio/audio_engine.*`, `src/ui/ui_state.*`, `src/ui/app_window.cpp`)**:
+     - Enabled move semantics on `TrackDecoder` so when an automated transition reaches $p = 1.0$, `AudioEngine::render_dsp_block` promotes `deck_b_` directly into `deck_a_` (`deck_a_ = std::move(deck_b_)`) at its exact post-transition sample position without re-opening or re-seeking the file.
+     - Wired the 50% playback window pre-fetcher in `UiState::tick` (`autodj_prefetch_triggered`) and live Dual-Deck telemetry (`AutoDjTelemetry`), 4/4 beat-phase LEDs, MIR beat-grid/downbeat tick visualizer, active `T2` loop region highlight, and live LR4 3-band gains into `AppWindow::render_autodj_tab`.
+  4. **Headless Verification (`src/main.cpp`)**:
+     - Added Phase 6 verification checks to `--verify-init` covering `BeatLooper` 220-sample splice continuity across wrap boundaries, `xcm_dub_echo_t` tail energy/saturation after dry mute, `T1`–`T4` envelopes, and live `T3` transition promotion + 4-bar post-glide in `AudioEngine`.
+
+- **Immediate Next Steps for Next Session**:
+  1. Merge `develop` into `main` for the `v0.3.0` milestone release checkpoint when ready, or proceed with user-requested enhancements/testing.
+
+### Session 7 — 2026-11-15: Phase 5 — AutoDJ Offline MIR Indexer & Graph Pathfinder
+- **Completed**:
+  1. **SQLite WAL Persistence for MIR Analysis & Cues (`src/db/database.hpp`, `src/db/database.cpp`)**:
+     - Added `MirTrackAnalysis` and `DatabaseManager` persistence methods (`load_pending_mir_tracks`, `save_mir_analysis`, `save_mir_analysis_batch`, `mark_mir_analysis_failed`, `reset_all_mir_status`, `load_mir_analysis`, `load_all_mir_analyses`) storing `TrackFeatures` (`bpm`, `camelot_key`, `energy_lufs`, `danceability`, packed `beats_blob` of `double[]` + `uint8_t[]`) in `autodj_analysis` and up to 16 `CuePoint` structs (`timestamp_sec`, `beat_index`, `section_type`, `vocal_activity`, `energy_rms`, `local_key`, packed `float[13]` `mfcc_blob`) in `autodj_cues`.
+     - Updated `DatabaseManager::load_all_tracks` to hydrate `num_beats` and average `vocal_prob` directly from `autodj_analysis` and `autodj_cues`.
+  2. **Milestone 5.1 — Classical DSP Offline MIR Indexer (`src/autodj/indexer.hpp`, `src/autodj/indexer.cpp`)**:
+     - Implemented $44.1\text{ kHz}$ stereo linear resampler (`MirIndexer::resample_stereo_to_44k1`) and thread-local `fftw3f` Hann-windowed STFT ($N=2048, H=512$) separating Mid $M = (L+R)/2$ and Side $S = (L-R)/2$ channels.
+     - Implemented two-band log-spectral flux Onset Detection Function ($B_{\text{low}} = [30, 200]\text{ Hz}$ kick + $B_{\text{high}} = [1500, 4000]\text{ Hz}$ snare with $w_{\text{low}} = 0.65, w_{\text{high}} = 0.35$), autocorrelation tempo estimator over $[65, 185]\text{ BPM}$ folded into $[85, 170]\text{ BPM}$, Ellis Dynamic Programming beat tracker ($\lambda = 120.0$), and 4-phase downbeat alignment ($\phi^* \in \{0, 1, 2, 3\}$).
+     - Implemented 25-D beat-synchronous feature extraction ($12\text{-Chroma} \oplus 13\text{-MFCC}$ via 40-band Mel filterbank + DCT-II), Self-Similarity Matrix, and Foote's $64 \times 64$ radially Gaussian-tapered ($\sigma = 16\text{ beats}$) checkerboard novelty detector classifying up to 16 phrase-aligned structural cues (`SEC_INTRO`, `SEC_BODY`, `SEC_DROP`, `SEC_OUTRO`).
+     - Implemented Classical Mid/Side power ratio ($R_{MS}$) + Spectral Flatness / Wiener entropy ($SFM_M$) Vocal Activity Detector in $B_v = [300, 3400]\text{ Hz}$, Krumhansl-Kessler 24-key Pearson correlation classifier mapped to Camelot wheel (`0..23`), and a multi-threaded background worker pool (`start_async_indexing`) achieving $\approx 416\times$ real-time per core in Release builds ($\approx 99\times$ in Debug).
+  3. **Milestone 5.2 — Graph Pathfinder & Lookahead Beam Search (`src/autodj/planner.hpp`, `src/autodj/planner.cpp`)**:
+     - Implemented pairwise cue transition cost function combining log-tempo distance $d_{\text{bpm}}$ ($\Delta_{\max} = 0.08$, $\infty$ beyond $\pm 8\%$), Camelot wheel torus harmonic distance $d_{\text{key}}$ (including $\pm 1$ semitone pitch bridge $\Delta k = \pm 7 \pmod{12}$ at cost $0.35$), vocal clash penalty $d_{\text{voc}} = (V_{\text{out}} \cdot V_{\text{in}})^2 \times 10.0$, inverse-variance weighted MFCC distance $d_{\text{timbre}}$, and 10-track sinusoidal energy wave $E_{\text{target}}(t) = 0.5 + 0.35 \sin(2\pi t / 10)$.
+     - Implemented Session Tabu set (`played_tabu_` with automatic 25% oldest FIFO eviction at $\ge 90\%$ pool saturation) and Artist ($K_a = 4$, $+5.0$ penalty) / Album ($K_b = 3$, $+3.0$ penalty) cooldown ring buffers.
+     - Implemented Depth-3, Width-8 Lookahead Beam Search ($\gamma = 0.8$) with dead-end penalty $P_{\text{deadend}}(v_D) = \max(0, 4 - \text{deg}_{\text{viable}}(v_D)) \times 2.5$ ($\text{Cost} < 1.5$), Boltzmann soft-min sampling ($\tau = 0.12$), and deterministic Transition Strategy Selector (`T1`–`T4`).
+  4. **UI Integration & Verification (`src/ui/ui_state.*`, `src/ui/app_window.cpp`, `src/main.cpp`)**:
+     - Wired `MirIndexer` and `AutoDjPlanner` into `UiState`, `[AutoDJ]` workspace tab (live MIR indexing progress bar, `[Re-Analyze All]`, real Deck A/B structural cue markers, real Depth-3 Beam Search trajectory preview, and `[Step / Commit Next Transition]`), and `[Browser / File Info]` inspector (extracted `CuePoint` table).
+     - Added comprehensive Phase 5.1 & 5.2 verification tests in `src/main.cpp` (`--verify-init`), including a 500-song / 100-step zero-repeat Beam Search simulation.
+
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 6 (AutoDJ Real-Time Dual-Deck Mixing Engine)**:
+     - Implement per-deck 3-Band Linkwitz-Riley (`LR4`, $24\text{ dB/oct}$ at $200\text{ Hz}$ and $3500\text{ Hz}$) crossover filters and integrate `librubberband` real-time time-stretcher/pitch-shifter synced to the master fractional beat clock $\Phi(t)$.
+     - Implement click-free Beat-Looper ($5\text{ ms}$ raised-cosine crossfade splice), beat-synced Dub Echo Freeze-Out delay + sweeping 2nd-order Butterworth HPF (`60 Hz` $\rightarrow$ `2.5 kHz`, $Q = 1.4$), and automated execution of transition templates `T1`–`T4` in `AudioEngine`.
 
 ### Session 6 — 2026-11-15: Phase 4.5 (Patch `v0.2.1`) — Player Refinements & Polish (`_temp/notes.txt`)
 - **Completed**:

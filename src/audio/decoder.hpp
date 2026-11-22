@@ -62,6 +62,8 @@ public:
 
     TrackDecoder(const TrackDecoder&) = delete;
     TrackDecoder& operator=(const TrackDecoder&) = delete;
+    TrackDecoder(TrackDecoder&&) noexcept = default;
+    TrackDecoder& operator=(TrackDecoder&&) noexcept = default;
 
     /**
      * Inspects the file header's magic bytes / container signature (skipping ID3v2 tags)

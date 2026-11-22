@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/decoder.hpp"
+#include "autodj/mixer.hpp"
 #include "dsp/dsp_primitives.h"
 #include "dsp/fft_analyzer.hpp"
 
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 struct ma_device;
 
@@ -44,6 +46,41 @@ public:
                      float nominal_bpm = 126.0f,
                      uint8_t camelot_key = 8,
                      double duration_hint_sec = 240.0);
+
+    /**
+     * Configures the extracted MIR beat grids on Deck A and Deck B for the Master Beat Clock.
+     */
+    void set_deck_a_beat_grid(float nominal_bpm,
+                              const std::vector<double>& beats,
+                              const std::vector<uint8_t>& downbeats);
+
+    void set_deck_b_beat_grid(float nominal_bpm,
+                              const std::vector<double>& beats,
+                              const std::vector<uint8_t>& downbeats);
+
+    /**
+     * Schedules an automated AutoDJ transition (T1-T4) or triggers it immediately.
+     */
+    void set_autodj_enabled(bool enabled) noexcept {
+        autodj_enabled_.store(enabled, std::memory_order_relaxed);
+    }
+    bool is_autodj_enabled() const noexcept {
+        return autodj_enabled_.load(std::memory_order_relaxed);
+    }
+
+    void schedule_autodj_transition(const TransitionCommand& cmd, bool engage_immediately = false);
+    void trigger_autodj_transition_now(TransitionTemplateId fallback_tpl = TRANS_T1_PHRASE_BLEND_BASS_SWAP);
+    void set_autodj_manual_override(TransitionTemplateId tpl, float progress_0_to_1, bool active);
+
+    /**
+     * Returns true once when an automated AutoDJ transition reaches p = 1.0 and promotes
+     * Deck B directly into Deck A.
+     */
+    bool consume_autodj_transition_completed() noexcept {
+        return autodj_transition_completed_.exchange(false, std::memory_order_acq_rel);
+    }
+
+    AutoDjTelemetry autodj_telemetry() const;
 
     /**
      * Toggles playback state with a smooth ~22 ms fade-in / fade-out envelope.
@@ -98,9 +135,12 @@ private:
     xcm_eq10_t            master_eq_{};
     xcm_lr4_crossover_t   deck_a_xo_{};
     xcm_lr4_crossover_t   deck_b_xo_{};
+    AutoDjMixer           autodj_mixer_{};
     FftAnalyzer           fft_analyzer_{};
 
     mutable std::mutex    deck_mutex_;
+    mutable std::mutex    telemetry_mutex_;
+    AutoDjTelemetry       cached_telemetry_{};
     TrackDecoder          deck_a_;
     TrackDecoder          deck_b_;
     std::string           last_error_;
@@ -118,6 +158,8 @@ private:
     std::atomic<float>    pan_balance_{0.0f};
     std::atomic<float>    crossfade_pos_{0.0f};
     std::atomic<bool>     crossfade_active_{false};
+    std::atomic<bool>     autodj_enabled_{false};
+    std::atomic<bool>     autodj_transition_completed_{false};
     std::atomic<double>   playback_pos_sec_{0.0};
     std::atomic<double>   track_duration_sec_{0.0};
     std::atomic<bool>     track_finished_{false};

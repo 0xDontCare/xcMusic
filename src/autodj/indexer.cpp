@@ -1,0 +1,1368 @@
+#include "autodj/indexer.hpp"
+#include "audio/decoder.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fftw3.h>
+#include <mutex>
+#include <numeric>
+
+namespace xcm {
+
+namespace {
+
+constexpr int    kSampleRate   = 44100;
+constexpr int    kStftSize     = 2048;
+constexpr int    kHopSize      = 512;
+constexpr int    kNumBins      = kStftSize / 2 + 1; // 1025
+constexpr float  kBinHz        = static_cast<float>(kSampleRate) / static_cast<float>(kStftSize); // ~21.5332 Hz
+constexpr double kFrameRateHz  = static_cast<double>(kSampleRate) / static_cast<double>(kHopSize); // ~86.1328 Hz
+constexpr int    kNumMelBands  = 26;
+constexpr int    kNumMfcc      = 13;
+constexpr int    kNumChroma    = 12;
+constexpr int    kBeatFeatDim  = kNumChroma + kNumMfcc; // 25
+constexpr int    kKernelSize   = 64;
+constexpr int    kKernelHalf   = kKernelSize / 2; // 32
+
+// Sub-band bin ranges (at 21.5332 Hz / bin):
+// Kick: 30 - 200 Hz -> bins [1..9]
+// Low-band downbeat: 30 - 120 Hz -> bins [1..6]
+// Snare/percussion: 1500 - 4000 Hz -> bins [70..186]
+// Vocal bandpass B_v: 300 - 3400 Hz -> bins [14..158]
+// RMS Low: 20 - 250 Hz -> bins [1..12]
+// RMS Mid: 250 - 4000 Hz -> bins [12..186]
+// RMS High: 4000 - 20000 Hz -> bins [186..929]
+constexpr int kKickBinLo  = 1;
+constexpr int kKickBinHi  = 9;
+constexpr int kLowDbBinLo = 1;
+constexpr int kLowDbBinHi = 6;
+constexpr int kSnareBinLo = 70;
+constexpr int kSnareBinHi = 186;
+constexpr int kVocalBinLo = 14;
+constexpr int kVocalBinHi = 158;
+constexpr int kRmsLowHi   = 12;
+constexpr int kRmsMidHi   = 186;
+constexpr int kRmsHighHi  = 929;
+
+std::mutex g_fftw_plan_mutex;
+
+struct ThreadFftwContext {
+    float*         in_real  = nullptr;
+    fftwf_complex* out_cplx = nullptr;
+    fftwf_plan     plan     = nullptr;
+
+    ThreadFftwContext() {
+        std::lock_guard<std::mutex> lock(g_fftw_plan_mutex);
+        in_real  = fftwf_alloc_real(kStftSize);
+        out_cplx = fftwf_alloc_complex(kNumBins);
+        plan     = fftwf_plan_dft_r2c_1d(kStftSize, in_real, out_cplx, FFTW_ESTIMATE);
+    }
+
+    ~ThreadFftwContext() {
+        std::lock_guard<std::mutex> lock(g_fftw_plan_mutex);
+        if (plan)     fftwf_destroy_plan(plan);
+        if (out_cplx) fftwf_free(out_cplx);
+        if (in_real)  fftwf_free(in_real);
+    }
+};
+
+float hz_to_mel(float hz) noexcept {
+    return 2595.0f * std::log10(1.0f + hz / 700.0f);
+}
+
+float mel_to_hz(float mel) noexcept {
+    return 700.0f * (std::pow(10.0f, mel / 2595.0f) - 1.0f);
+}
+
+struct MelFilter {
+    int                start_bin = 0;
+    std::vector<float> weights;
+};
+
+struct MirDspTables {
+    std::array<float, kStftSize>                      hann_window{};
+    std::array<int, kNumBins>                         bin_to_chroma{};
+    std::array<float, kNumBins>                       bin_chroma_weight{};
+    std::array<MelFilter, kNumMelBands>               mel_filters{};
+    std::array<std::array<float, kNumMelBands>, kNumMfcc> dct_matrix{};
+    std::array<std::array<float, kKernelSize>, kKernelSize> foote_kernel{};
+    std::array<std::array<float, 12>, 24>             camelot_profiles{};
+
+    static const MirDspTables& instance() {
+        static const MirDspTables tables;
+        return tables;
+    }
+
+private:
+    MirDspTables() {
+        constexpr float kPi = 3.14159265358979323846f;
+
+        // 1. Hann window (N = 2048)
+        for (int n = 0; n < kStftSize; ++n) {
+            hann_window[n] = 0.5f * (1.0f - std::cos((2.0f * kPi * static_cast<float>(n)) /
+                                                     static_cast<float>(kStftSize - 1)));
+        }
+
+        // 2. STFT bin -> 12-pitch-class Chroma mapping (C=0, C#=1, ..., A=9, A#=10, B=11)
+        // Reference: C2 = 65.40639 Hz -> pitch class 0
+        bin_to_chroma.fill(-1);
+        bin_chroma_weight.fill(0.0f);
+        for (int k = 3; k <= 120; ++k) {
+            float freq = static_cast<float>(k) * kBinHz;
+            if (freq < 60.0f || freq > 2400.0f) continue;
+            // midi note: 69 = A4 (440 Hz), pitch class = midi % 12 (where 60 = C4 -> 0)
+            float midi = 69.0f + 12.0f * std::log2(freq / 440.0f);
+            int nearest_midi = static_cast<int>(std::round(midi));
+            int pc = ((nearest_midi % 12) + 12) % 12;
+            bin_to_chroma[k] = pc;
+            // Slight Gaussian roll-off around middle octaves for harmonic stability
+            float dev = std::fabs(midi - static_cast<float>(nearest_midi));
+            bin_chroma_weight[k] = std::exp(-2.5f * dev * dev);
+        }
+
+        // 3. 26-band triangular Mel filterbank (40 Hz .. 16000 Hz) + 13x26 DCT-II matrix
+        const float mel_min = hz_to_mel(40.0f);
+        const float mel_max = hz_to_mel(16000.0f);
+        std::array<int, kNumMelBands + 2> mel_bins{};
+        for (int m = 0; m < kNumMelBands + 2; ++m) {
+            float mel = mel_min + (mel_max - mel_min) * static_cast<float>(m) /
+                                      static_cast<float>(kNumMelBands + 1);
+            float hz  = mel_to_hz(mel);
+            int bin   = static_cast<int>(std::floor((kStftSize + 1) * hz / static_cast<float>(kSampleRate)));
+            mel_bins[m] = std::clamp(bin, 1, kNumBins - 1);
+        }
+
+        for (int m = 0; m < kNumMelBands; ++m) {
+            int b_left   = mel_bins[m];
+            int b_center = std::max(b_left + 1, mel_bins[m + 1]);
+            int b_right  = std::max(b_center + 1, mel_bins[m + 2]);
+            b_right      = std::min(b_right, kNumBins - 1);
+
+            mel_filters[m].start_bin = b_left;
+            mel_filters[m].weights.resize(static_cast<size_t>(b_right - b_left + 1), 0.0f);
+            for (int k = b_left; k <= b_center && k <= b_right; ++k) {
+                mel_filters[m].weights[static_cast<size_t>(k - b_left)] =
+                    static_cast<float>(k - b_left) / static_cast<float>(std::max(1, b_center - b_left));
+            }
+            for (int k = b_center; k <= b_right; ++k) {
+                mel_filters[m].weights[static_cast<size_t>(k - b_left)] =
+                    static_cast<float>(b_right - k) / static_cast<float>(std::max(1, b_right - b_center));
+            }
+        }
+
+        const float dct_scale = std::sqrt(2.0f / static_cast<float>(kNumMelBands));
+        for (int c = 0; c < kNumMfcc; ++c) {
+            for (int m = 0; m < kNumMelBands; ++m) {
+                dct_matrix[c][m] = dct_scale * std::cos(
+                    (kPi * static_cast<float>(c) * (static_cast<float>(m) + 0.5f)) /
+                    static_cast<float>(kNumMelBands)
+                );
+            }
+        }
+
+        // 4. Foote's 64x64 radially Gaussian-tapered checkerboard kernel (16 bars)
+        // u, v in [-32, 31]
+        constexpr float kSigma = 16.0f;
+        float kernel_norm = 0.0f;
+        for (int u = -kKernelHalf; u < kKernelHalf; ++u) {
+            for (int v = -kKernelHalf; v < kKernelHalf; ++v) {
+                float fu = static_cast<float>(u) + 0.5f;
+                float fv = static_cast<float>(v) + 0.5f;
+                float gauss = std::exp(-(fu * fu + fv * fv) / (2.0f * kSigma * kSigma));
+                float sign  = ((u < 0 && v < 0) || (u >= 0 && v >= 0)) ? 1.0f : -1.0f;
+                foote_kernel[u + kKernelHalf][v + kKernelHalf] = sign * gauss;
+                kernel_norm += gauss;
+            }
+        }
+        if (kernel_norm > 0.0f) {
+            for (int u = 0; u < kKernelSize; ++u) {
+                for (int v = 0; v < kKernelSize; ++v) {
+                    foote_kernel[u][v] /= kernel_norm;
+                }
+            }
+        }
+
+        // 5. Krumhansl-Kessler 24-key profiles mapped directly to Camelot wheel indices 0..23
+        // Pitch classes: 0=C, 1=C#, 2=D, 3=Eb, 4=E, 5=F, 6=F#, 7=G, 8=Ab, 9=A, 10=Bb, 11=B
+        static constexpr float kKrumhanslMajor[12] = {
+            6.35f, 2.23f, 3.48f, 2.33f, 4.38f, 4.09f,
+            2.52f, 5.19f, 2.39f, 3.66f, 2.29f, 2.88f
+        };
+        static constexpr float kKrumhanslMinor[12] = {
+            6.33f, 2.68f, 3.52f, 5.38f, 2.60f, 3.53f,
+            2.54f, 4.75f, 3.98f, 2.69f, 3.34f, 3.17f
+        };
+
+        // Root pitch class for each Camelot index:
+        // 0..11 (1A..12A Minor): Abm(8), Ebm(3), Bbm(10), Fm(5), Cm(0), Gm(7), Dm(2), Am(9), Em(4), Bm(11), F#m(6), C#m(1)
+        // 12..23 (1B..12B Major): B(11), F#(6), Db(1), Ab(8), Eb(3), Bb(10), F(5), C(0), G(7), D(2), A(9), E(4)
+        static constexpr int kCamelotMinorRoots[12] = {8, 3, 10, 5, 0, 7, 2, 9, 4, 11, 6, 1};
+        static constexpr int kCamelotMajorRoots[12] = {11, 6, 1, 8, 3, 10, 5, 0, 7, 2, 9, 4};
+
+        auto build_zero_mean_unit_profile = [](const float base[12], int root_pc, std::array<float, 12>& out) {
+            float mean = 0.0f;
+            for (int p = 0; p < 12; ++p) {
+                // Profile shifted so tonic is at root_pc
+                out[p] = base[(p - root_pc + 12) % 12];
+                mean += out[p];
+            }
+            mean /= 12.0f;
+            float norm_sq = 0.0f;
+            for (int p = 0; p < 12; ++p) {
+                out[p] -= mean;
+                norm_sq += out[p] * out[p];
+            }
+            float inv_norm = (norm_sq > 1e-12f) ? (1.0f / std::sqrt(norm_sq)) : 1.0f;
+            for (int p = 0; p < 12; ++p) {
+                out[p] *= inv_norm;
+            }
+        };
+
+        for (int i = 0; i < 12; ++i) {
+            build_zero_mean_unit_profile(kKrumhanslMinor, kCamelotMinorRoots[i], camelot_profiles[i]);
+            build_zero_mean_unit_profile(kKrumhanslMajor, kCamelotMajorRoots[i], camelot_profiles[12 + i]);
+        }
+    }
+};
+
+void normalize_l2(float* vec, int dim) noexcept {
+    float sum_sq = 0.0f;
+    for (int i = 0; i < dim; ++i) {
+        sum_sq += vec[i] * vec[i];
+    }
+    if (sum_sq > 1e-12f) {
+        float inv = 1.0f / std::sqrt(sum_sq);
+        for (int i = 0; i < dim; ++i) {
+            vec[i] *= inv;
+        }
+    }
+}
+
+} // namespace
+
+MirIndexer::~MirIndexer() {
+    stop();
+}
+
+void MirIndexer::stop() {
+    cancel_requested_.store(true, std::memory_order_release);
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
+    indexing_.store(false, std::memory_order_release);
+}
+
+void MirIndexer::resample_stereo_to_44k1(const float* src_lr,
+                                         size_t src_frames,
+                                         uint32_t src_sample_rate,
+                                         std::vector<float>& out_44k1_lr) {
+    if (!src_lr || src_frames == 0) {
+        out_44k1_lr.clear();
+        return;
+    }
+    if (src_sample_rate == kSampleRate || src_sample_rate == 0) {
+        out_44k1_lr.assign(src_lr, src_lr + src_frames * 2);
+        return;
+    }
+
+    const double ratio = static_cast<double>(src_sample_rate) / static_cast<double>(kSampleRate);
+    const size_t dst_frames = std::max<size_t>(
+        1, static_cast<size_t>(std::llround((static_cast<double>(src_frames) * static_cast<double>(kSampleRate)) /
+                                            static_cast<double>(src_sample_rate))));
+    out_44k1_lr.resize(dst_frames * 2);
+
+    for (size_t i = 0; i < dst_frames; ++i) {
+        double src_pos = static_cast<double>(i) * ratio;
+        size_t idx0 = static_cast<size_t>(src_pos);
+        if (idx0 >= src_frames - 1) {
+            idx0 = src_frames - 1;
+            out_44k1_lr[2 * i]     = src_lr[2 * idx0];
+            out_44k1_lr[2 * i + 1] = src_lr[2 * idx0 + 1];
+        } else {
+            float frac = static_cast<float>(src_pos - static_cast<double>(idx0));
+            out_44k1_lr[2 * i]     = src_lr[2 * idx0]     * (1.0f - frac) + src_lr[2 * (idx0 + 1)]     * frac;
+            out_44k1_lr[2 * i + 1] = src_lr[2 * idx0 + 1] * (1.0f - frac) + src_lr[2 * (idx0 + 1) + 1] * frac;
+        }
+    }
+}
+
+uint8_t MirIndexer::classify_krumhansl_camelot_key(const float chroma[12]) {
+    const auto& tables = MirDspTables::instance();
+
+    float mean = 0.0f;
+    for (int p = 0; p < 12; ++p) {
+        mean += chroma[p];
+    }
+    mean /= 12.0f;
+
+    float centered[12];
+    float norm_sq = 0.0f;
+    for (int p = 0; p < 12; ++p) {
+        centered[p] = chroma[p] - mean;
+        norm_sq += centered[p] * centered[p];
+    }
+    if (norm_sq < 1e-12f) {
+        return 7; // Default 8A (A minor) for silent/unpitched input
+    }
+    float inv_norm = 1.0f / std::sqrt(norm_sq);
+    for (int p = 0; p < 12; ++p) {
+        centered[p] *= inv_norm;
+    }
+
+    uint8_t best_camelot = 7;
+    float   best_corr    = -2.0f;
+    for (uint8_t ck = 0; ck < 24; ++ck) {
+        float corr = 0.0f;
+        for (int p = 0; p < 12; ++p) {
+            corr += centered[p] * tables.camelot_profiles[ck][p];
+        }
+        if (corr > best_corr) {
+            best_corr    = corr;
+            best_camelot = ck;
+        }
+    }
+    return best_camelot;
+}
+
+bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
+                                         const float* stereo_lr,
+                                         size_t num_frames,
+                                         MirTrackAnalysis& out_analysis) {
+    out_analysis = MirTrackAnalysis{};
+    out_analysis.track_id = track_id;
+
+    if (!stereo_lr || num_frames < static_cast<size_t>(kStftSize)) {
+        out_analysis.status = 2; // FAILED
+        return false;
+    }
+
+    const auto& tables = MirDspTables::instance();
+    static thread_local ThreadFftwContext fft_ctx;
+    if (!fft_ctx.plan) {
+        out_analysis.status = 2;
+        return false;
+    }
+
+    const size_t num_stft_frames = 1 + (num_frames - kStftSize) / kHopSize;
+    if (num_stft_frames < 4) {
+        out_analysis.status = 2;
+        return false;
+    }
+
+    // Separate Mid and Side signals for fast contiguous STFT windowing
+    std::vector<float> mid_pcm(num_frames);
+    std::vector<float> side_pcm(num_frames);
+    double global_rms_accum = 0.0;
+    for (size_t i = 0; i < num_frames; ++i) {
+        float l = stereo_lr[2 * i];
+        float r = stereo_lr[2 * i + 1];
+        float m = 0.5f * (l + r);
+        float s = 0.5f * (l - r);
+        mid_pcm[i]  = m;
+        side_pcm[i] = s;
+        global_rms_accum += static_cast<double>(l * l + r * r) * 0.5;
+    }
+
+    const float raw_rms = static_cast<float>(std::sqrt(global_rms_accum / static_cast<double>(num_frames)));
+    // Map raw RMS to normalized [0.0, 1.0] global_energy (-36 dBFS -> 0.0, -4 dBFS -> 1.0)
+    const float rms_db = 20.0f * std::log10(std::max(1e-5f, raw_rms));
+    out_analysis.global_energy = std::clamp((rms_db + 36.0f) / 32.0f, 0.05f, 1.0f);
+
+    // Per-STFT-frame features
+    std::vector<float> odf(num_stft_frames, 0.0f);
+    std::vector<float> odf_low(num_stft_frames, 0.0f);
+    std::vector<std::array<float, kNumChroma>>   frame_chroma(num_stft_frames);
+    std::vector<std::array<float, kNumMelBands>> frame_log_mel(num_stft_frames);
+    std::vector<float> frame_rms_low(num_stft_frames, 0.0f);
+    std::vector<float> frame_rms_mid(num_stft_frames, 0.0f);
+    std::vector<float> frame_rms_high(num_stft_frames, 0.0f);
+    std::vector<float> frame_vocal_mid_power(num_stft_frames, 0.0f);
+    std::vector<float> frame_vocal_mid_sfm(num_stft_frames, 1.0f);
+
+    std::array<float, kNumBins> prev_log_mag{};
+    prev_log_mag.fill(0.0f);
+    std::array<float, kNumBins> mag{};
+    std::array<float, kNumBins> power{};
+
+    std::array<float, kNumChroma> global_chroma_accum{};
+    global_chroma_accum.fill(0.0f);
+
+    constexpr float kGamma = 10.0f;
+    constexpr float kEps   = 1e-10f;
+    constexpr int   kVocalBinCount = kVocalBinHi - kVocalBinLo + 1;
+
+    // -------------------------------------------------------------------------
+    // Pass A: Hann-Windowed STFT (N = 2048, H = 512) over Mid signal
+    // -------------------------------------------------------------------------
+    for (size_t f = 0; f < num_stft_frames; ++f) {
+        const float* frame_ptr = mid_pcm.data() + f * kHopSize;
+        for (int n = 0; n < kStftSize; ++n) {
+            fft_ctx.in_real[n] = frame_ptr[n] * tables.hann_window[n];
+        }
+
+        fftwf_execute(fft_ctx.plan);
+
+        for (int k = 0; k < kNumBins; ++k) {
+            float re = fft_ctx.out_cplx[k][0];
+            float im = fft_ctx.out_cplx[k][1];
+            float p  = re * re + im * im;
+            power[k] = p;
+            mag[k]   = std::sqrt(p);
+        }
+
+        // 4.1.1 Sub-Band Onset Detection Function (ODF):
+        // Normalize Kick (30-200 Hz, 9 bins) and Snare (1.5-4 kHz, 117 bins) by bin count
+        // and combine with w_low = 0.65, w_high = 0.35 per AutoDJ Spec Section 4.1.1
+        float flux_kick  = 0.0f;
+        float flux_low   = 0.0f;
+        float flux_snare = 0.0f;
+        for (int k = kKickBinLo; k <= kKickBinHi; ++k) {
+            float cur_log = std::log1p(kGamma * mag[k]);
+            float diff    = cur_log - prev_log_mag[k];
+            if (diff > 0.0f) {
+                flux_kick += diff;
+                if (k <= kLowDbBinHi) {
+                    flux_low += diff;
+                }
+            }
+            prev_log_mag[k] = cur_log;
+        }
+        for (int k = kSnareBinLo; k <= kSnareBinHi; ++k) {
+            float cur_log = std::log1p(kGamma * mag[k]);
+            float diff    = cur_log - prev_log_mag[k];
+            if (diff > 0.0f) {
+                flux_snare += diff;
+            }
+            prev_log_mag[k] = cur_log;
+        }
+        const float norm_kick  = flux_kick  / static_cast<float>(kKickBinHi - kKickBinLo + 1);
+        const float norm_snare = flux_snare / static_cast<float>(kSnareBinHi - kSnareBinLo + 1);
+        const float flux_perc  = 0.65f * norm_kick + 0.35f * norm_snare;
+        if (f > 0) {
+            odf[f]     = flux_perc;
+            odf_low[f] = flux_low / static_cast<float>(kLowDbBinHi - kLowDbBinLo + 1);
+        }
+
+        // 26-band log-Mel energies (for 13-dim MFCCs)
+        auto& lmel = frame_log_mel[f];
+        for (int m = 0; m < kNumMelBands; ++m) {
+            const auto& mf = tables.mel_filters[m];
+            float e = 0.0f;
+            for (size_t j = 0; j < mf.weights.size(); ++j) {
+                e += power[static_cast<size_t>(mf.start_bin) + j] * mf.weights[j];
+            }
+            lmel[m] = std::log(std::max(kEps, e));
+        }
+
+        // 3-Band RMS energy (20-250 Hz, 250-4000 Hz, 4000-20000 Hz)
+        float p_low = 0.0f, p_mid = 0.0f, p_high = 0.0f;
+        for (int k = 1; k <= kRmsLowHi; ++k) p_low += power[k];
+        for (int k = kRmsLowHi + 1; k <= kRmsMidHi; ++k) p_mid += power[k];
+        for (int k = kRmsMidHi + 1; k <= kRmsHighHi; ++k) p_high += power[k];
+        frame_rms_low[f]  = std::sqrt(p_low  / static_cast<float>(kRmsLowHi)) / static_cast<float>(kStftSize);
+        frame_rms_mid[f]  = std::sqrt(p_mid  / static_cast<float>(kRmsMidHi - kRmsLowHi)) / static_cast<float>(kStftSize);
+        frame_rms_high[f] = std::sqrt(p_high / static_cast<float>(kRmsHighHi - kRmsMidHi)) / static_cast<float>(kStftSize);
+
+        // Vocal Bandpass B_v = [300 Hz, 3400 Hz] Mid power & Spectral Flatness (Wiener entropy)
+        float v_power_sum = 0.0f;
+        float v_log_sum   = 0.0f;
+        for (int k = kVocalBinLo; k <= kVocalBinHi; ++k) {
+            float pk = power[k] + kEps;
+            v_power_sum += pk;
+            v_log_sum   += std::log(pk);
+        }
+        float arith_mean = v_power_sum / static_cast<float>(kVocalBinCount);
+        float geom_mean  = std::exp(v_log_sum / static_cast<float>(kVocalBinCount));
+        float sfm_m      = (arith_mean > kEps) ? std::clamp(geom_mean / arith_mean, 0.0f, 1.0f) : 1.0f;
+        frame_vocal_mid_power[f] = v_power_sum;
+        frame_vocal_mid_sfm[f]   = sfm_m;
+
+        // 12-bin Harmonic Pitch Class Profile (HPCP) via Parabolic Spectral Peak Interpolation:
+        // Avoids linear FFT bin-spacing bias (where k * 21.53 Hz = F0 harmonics biased every song to 7B/8A!)
+        auto& chr = frame_chroma[f];
+        chr.fill(0.0f);
+        const float tonal_weight = (1.0f - sfm_m) * (1.0f - sfm_m);
+        for (int k = 6; k <= 145; ++k) {
+            float m0 = mag[k - 1];
+            float m1 = mag[k];
+            float m2 = mag[k + 1];
+            if (m1 <= m0 || m1 < m2 || m1 < 1e-4f) {
+                continue;
+            }
+            // Local background floor over +/- 4 bins to reject broadband percussion noise
+            float local_bg = 0.25f * (mag[k - 3] + mag[k - 2] + mag[k + 2] + mag[k + 3]);
+            float prom = m1 - local_bg;
+            if (prom <= 0.0f) {
+                continue;
+            }
+
+            float denom = m0 - 2.0f * m1 + m2;
+            float delta = (std::fabs(denom) > 1e-7f)
+                              ? std::clamp(0.5f * (m0 - m2) / denom, -0.5f, 0.5f)
+                              : 0.0f;
+            float exact_hz = (static_cast<float>(k) + delta) * kBinHz;
+            if (exact_hz < 120.0f || exact_hz > 3100.0f) {
+                continue;
+            }
+
+            float midi = 69.0f + 12.0f * std::log2(exact_hz / 440.0f);
+            int nearest_midi = static_cast<int>(std::round(midi));
+            float cent_dev   = midi - static_cast<float>(nearest_midi); // in [-0.5, +0.5]
+            if (std::fabs(cent_dev) > 0.45f) {
+                continue;
+            }
+
+            int pc = ((nearest_midi % 12) + 12) % 12;
+            float cos_win  = std::cos(cent_dev * 3.14159265f);
+            //Equalize 1/f spectral roll-off so mid-octave chords & melodies balance bass roots
+            float freq_eq  = std::sqrt(exact_hz / 440.0f);
+            float peak_val = std::log1p(25.0f * prom * freq_eq) * (cos_win * cos_win);
+            chr[pc] += peak_val;
+            global_chroma_accum[pc] += peak_val * tonal_weight;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4.4 Global Harmonic Key Detection (Krumhansl-Kessler 24-Key Profiles)
+    // -------------------------------------------------------------------------
+    out_analysis.camelot_key = classify_krumhansl_camelot_key(global_chroma_accum.data());
+
+    // -------------------------------------------------------------------------
+    // 4.1.2 ODF Local Mean Normalization & 4/4 Metrical Comb Tempo Estimator
+    // -------------------------------------------------------------------------
+    std::vector<float> odf_norm(num_stft_frames, 0.0f);
+    std::vector<float> odf_zero_mean(num_stft_frames, 0.0f);
+    {
+        constexpr int kLocalHalfWin = 18; // ~0.42s local adaptive threshold window
+        float max_val = 0.0f;
+        double mean_accum = 0.0;
+        for (size_t i = 0; i < num_stft_frames; ++i) {
+            size_t lo = (i > kLocalHalfWin) ? (i - kLocalHalfWin) : 0;
+            size_t hi = std::min(num_stft_frames - 1, i + kLocalHalfWin);
+            float sum = 0.0f;
+            for (size_t j = lo; j <= hi; ++j) sum += odf[j];
+            float local_mean = sum / static_cast<float>(hi - lo + 1);
+            float v = std::max(0.0f, odf[i] - local_mean);
+            odf_norm[i] = v;
+            if (v > max_val) max_val = v;
+        }
+        if (max_val > 1e-6f) {
+            float inv_max = 1.0f / max_val;
+            for (float& v : odf_norm) {
+                v *= inv_max;
+                mean_accum += static_cast<double>(v);
+            }
+        }
+        const float global_mean = static_cast<float>(mean_accum / static_cast<double>(std::max<size_t>(1, num_stft_frames)));
+        // Apply 3-tap Hann smoothing [0.25, 0.50, 0.25] before autocorrelation so half-integer beat lags
+        // (e.g. tau = 32.5 frames @ 159 BPM or 33.5 frames @ 154.3 BPM) do not split their correlation
+        // energy 50/50 across adjacent integer bins!
+        for (size_t i = 0; i < num_stft_frames; ++i) {
+            float v0 = (i > 0) ? odf_norm[i - 1] : odf_norm[i];
+            float v1 = odf_norm[i];
+            float v2 = (i + 1 < num_stft_frames) ? odf_norm[i + 1] : odf_norm[i];
+            odf_zero_mean[i] = (0.25f * v0 + 0.50f * v1 + 0.25f * v2) - global_mean;
+        }
+    }
+
+    // Lag window corresponding to 65 - 190 BPM, with harmonics up to 4x bar lag:
+    const int tau_min = static_cast<int>(std::floor((60.0 * kFrameRateHz) / 190.0)); // 27
+    const int tau_max = static_cast<int>(std::ceil((60.0 * kFrameRateHz) / 65.0));   // 80
+    const int max_comb_lag = tau_max * 4 + 4;
+    std::vector<float> acf(static_cast<size_t>(max_comb_lag + 1), 0.0f);
+
+    const int min_acf_lag = std::max(4, tau_min / 2);
+    for (int tau = min_acf_lag; tau <= max_comb_lag; ++tau) {
+        if (static_cast<size_t>(tau) >= num_stft_frames) break;
+        double sum = 0.0;
+        const size_t count = num_stft_frames - static_cast<size_t>(tau);
+        for (size_t n = static_cast<size_t>(tau); n < num_stft_frames; ++n) {
+            sum += static_cast<double>(odf_zero_mean[n]) * static_cast<double>(odf_zero_mean[n - tau]);
+        }
+        acf[tau] = std::max(0.0f, static_cast<float>(sum / static_cast<double>(std::max<size_t>(1, count))));
+    }
+
+    // Evaluate 4/4 metrical comb score at lag tau (1 beat, 2 beats, 3 beats, 4 beats = 1 bar, and 1/2 beat eighth-note subdivision)
+    auto eval_comb_score = [&](int tau) noexcept -> float {
+        if (tau < min_acf_lag || tau > tau_max) return 0.0f;
+        auto peak_near = [&](int target_lag, int radius) noexcept -> float {
+            int lo = std::max(min_acf_lag, target_lag - radius);
+            int hi = std::min(max_comb_lag, target_lag + radius);
+            float best = 0.0f;
+            for (int l = lo; l <= hi; ++l) {
+                if (acf[l] > best) best = acf[l];
+            }
+            return best;
+        };
+        float c1    = peak_near(tau, 0);
+        float c2    = peak_near(tau * 2, 1);
+        float c3    = peak_near(tau * 3, 1);
+        float c4    = peak_near(tau * 4, 2);
+        float chalf = peak_near(tau / 2, 1);
+        return c1 + 0.50f * c2 + 0.15f * c3 + 0.35f * c4 + 0.25f * chalf;
+    };
+
+    int   best_tau   = 43; // ~120 BPM fallback
+    float best_score = -1.0f;
+    for (int tau = tau_min; tau <= tau_max; ++tau) {
+        float s = eval_comb_score(tau);
+        // Broad log-tempo perceptual prior centered at 136 BPM so both 120-135 house/rock
+        // and 150-168 eurobeat/metal compete fairly without biasing to 100-112 BPM subharmonics
+        float bpm_cand = static_cast<float>((60.0 * kFrameRateHz) / static_cast<double>(tau));
+        float log_diff = std::log2(bpm_cand / 136.0f);
+        float prior    = std::exp(-0.5f * (log_diff / 0.70f) * (log_diff / 0.70f));
+        float weighted = s * (0.85f + 0.15f * prior);
+        if (weighted > best_score) {
+            best_score = weighted;
+            best_tau   = tau;
+        }
+    }
+
+    // Disambiguate 3/2 (dotted-quarter, e.g. 102-112 BPM for 153-168 BPM),
+    // 4/3 (e.g. 112-124 BPM for 150-165 BPM), and 6/5 (e.g. 132 BPM for 158.5 BPM)
+    // subharmonic traps common in Eurobeat & fast Rock/Metal:
+    {
+        const int orig_tau = best_tau;
+        const float orig_comb = eval_comb_score(orig_tau);
+        const float orig_acf  = acf[orig_tau];
+        const double ratios[3] = {2.0 / 3.0, 3.0 / 4.0, 5.0 / 6.0};
+
+        int   best_fast_tau   = orig_tau;
+        float best_fast_score = 0.0f;
+        for (double r : ratios) {
+            int c_base = static_cast<int>(std::round(static_cast<double>(orig_tau) * r));
+            for (int d = -1; d <= 1; ++d) {
+                int ct = c_base + d;
+                if (ct >= tau_min && ct <= tau_max) {
+                    float c_score = eval_comb_score(ct);
+                    if (c_score >= 0.68f * orig_comb && acf[ct] >= 0.48f * orig_acf &&
+                        c_score > best_fast_score) {
+                        best_fast_score = c_score;
+                        best_fast_tau   = ct;
+                    }
+                }
+            }
+        }
+        best_tau = best_fast_tau;
+    }
+
+    // Parabolic sub-frame interpolation around best_tau
+    double refined_tau = static_cast<double>(best_tau);
+    if (best_tau > tau_min && best_tau < tau_max) {
+        float y0 = acf[best_tau - 1];
+        float y1 = acf[best_tau];
+        float y2 = acf[best_tau + 1];
+        float denom = y0 - 2.0f * y1 + y2;
+        if (std::fabs(denom) > 1e-6f) {
+            double delta = 0.5 * static_cast<double>(y0 - y2) / static_cast<double>(denom);
+            refined_tau += std::clamp(delta, -0.45, 0.45);
+        }
+    }
+
+    float estimated_bpm = static_cast<float>((60.0 * kFrameRateHz) / refined_tau);
+    // Fold octave ambiguities into primary range [88, 176] BPM
+    while (estimated_bpm < 88.0f)  estimated_bpm *= 2.0f;
+    while (estimated_bpm > 176.0f) estimated_bpm *= 0.5f;
+
+    // High-Precision Long-Lag Multi-Bar Comb Refinement (m in {1, 2, 4, 8, 16, 32} beats):
+    // Eliminates the +/- 0.25 BPM coarse STFT lag quantization error that causes beats
+    // to drift apart over 8- or 16-bar transitions!
+    if (num_stft_frames >= 512) {
+        auto eval_acf_at_float_lag = [&](double lag_f) noexcept -> float {
+            int l0 = static_cast<int>(std::floor(lag_f));
+            double frac = lag_f - static_cast<double>(l0);
+            if (l0 < 4 || static_cast<size_t>(l0 + 2) >= num_stft_frames) return 0.0f;
+            auto compute_single_lag = [&](int l) noexcept -> float {
+                if (l <= max_comb_lag) return acf[l];
+                double sum = 0.0;
+                const size_t cnt = num_stft_frames - static_cast<size_t>(l);
+                for (size_t n = static_cast<size_t>(l); n < num_stft_frames; n += 2) {
+                    sum += static_cast<double>(odf_zero_mean[n]) * static_cast<double>(odf_zero_mean[n - l]);
+                }
+                return std::max(0.0f, static_cast<float>((sum * 2.0) / static_cast<double>(std::max<size_t>(1, cnt))));
+            };
+            float a0 = compute_single_lag(l0);
+            float a1 = compute_single_lag(l0 + 1);
+            return static_cast<float>((1.0 - frac) * a0 + frac * a1);
+        };
+
+        float best_fine_bpm   = estimated_bpm;
+        float best_fine_score = -1.0f;
+        const float lo_bpm = std::max(88.0f, estimated_bpm - 1.8f);
+        const float hi_bpm = std::min(176.0f, estimated_bpm + 1.8f);
+        static constexpr int   kCombMults[6]   = {1, 2, 4, 8, 16, 32};
+        static constexpr float kCombWeights[6] = {1.00f, 0.70f, 0.85f, 0.80f, 0.75f, 0.70f};
+
+        for (float cand_bpm = lo_bpm; cand_bpm <= hi_bpm + 1e-4f; cand_bpm += 0.05f) {
+            double base_tau = (60.0 * kFrameRateHz) / static_cast<double>(cand_bpm);
+            float score = 0.0f;
+            for (int m = 0; m < 6; ++m) {
+                score += kCombWeights[m] * eval_acf_at_float_lag(base_tau * static_cast<double>(kCombMults[m]));
+            }
+            if (score > best_fine_score) {
+                best_fine_score = score;
+                best_fine_bpm   = cand_bpm;
+            }
+        }
+
+        // Snap to exact integer/half-integer DAW BPM if within +/- 0.12 BPM
+        float nearest_half = std::round(best_fine_bpm * 2.0f) * 0.5f;
+        if (std::fabs(best_fine_bpm - nearest_half) <= 0.12f) {
+            best_fine_bpm = nearest_half;
+        }
+        estimated_bpm = best_fine_bpm;
+    }
+
+    out_analysis.nominal_bpm = std::round(estimated_bpm * 10.0f) / 10.0f;
+
+    const double tau_bpm = (60.0 * kFrameRateHz) / static_cast<double>(out_analysis.nominal_bpm);
+    const int    tau_int = std::max(8, static_cast<int>(std::round(tau_bpm)));
+
+    // -------------------------------------------------------------------------
+    // 4.1.3 Dynamic Programming Beat Sequence (Ellis's DP Tracker) + Phase-Locked Regularization
+    // C({b_i}) = sum O(b_i) - alpha * sum (log((b_i - b_{i-1}) / tau_BPM))^2
+    // -------------------------------------------------------------------------
+    constexpr float kAlphaDp = 24.0f;
+    const int min_lag = std::max(4, static_cast<int>(std::floor(0.72 * tau_bpm)));
+    const int max_lag = std::max(min_lag + 2, static_cast<int>(std::ceil(1.38 * tau_bpm)));
+
+    std::vector<float> dp_score(num_stft_frames, 0.0f);
+    std::vector<int>   dp_back(num_stft_frames, -1);
+
+    for (size_t n = 0; n < num_stft_frames; ++n) {
+        // Weight low-band kick onset + total percussive onset so beats anchor to kick/snare transients
+        dp_score[n] = 0.65f * odf_norm[n] + 0.35f * odf_low[n];
+        if (static_cast<int>(n) < min_lag) continue;
+
+        int p_hi = static_cast<int>(n) - min_lag;
+        int p_lo = std::max(0, static_cast<int>(n) - max_lag);
+        float best_prev = -1e9f;
+        int   best_p    = -1;
+
+        for (int p = p_lo; p <= p_hi; ++p) {
+            float ratio    = static_cast<float>(static_cast<int>(n) - p) / static_cast<float>(tau_bpm);
+            float log_r    = std::log(ratio);
+            float penalty  = kAlphaDp * log_r * log_r;
+            float cand_val = dp_score[p] - penalty;
+            if (cand_val > best_prev) {
+                best_prev = cand_val;
+                best_p    = p;
+            }
+        }
+
+        if (best_p >= 0 && best_prev > 0.0f) {
+            dp_score[n] += best_prev;
+            dp_back[n]   = best_p;
+        }
+    }
+
+    // Backtrack from best ending frame within final tau_int frames
+    int best_end = static_cast<int>(num_stft_frames) - 1;
+    float best_end_score = dp_score[best_end];
+    int search_start = std::max(0, static_cast<int>(num_stft_frames) - tau_int);
+    for (int n = search_start; n < static_cast<int>(num_stft_frames); ++n) {
+        if (dp_score[n] > best_end_score) {
+            best_end_score = dp_score[n];
+            best_end       = n;
+        }
+    }
+
+    std::vector<int> beat_frames;
+    for (int cur = best_end; cur >= 0; cur = dp_back[cur]) {
+        beat_frames.push_back(cur);
+    }
+    std::reverse(beat_frames.begin(), beat_frames.end());
+
+    // Fallback to uniform beat grid if audio is very short or near-silent
+    if (beat_frames.size() < 4) {
+        beat_frames.clear();
+        for (double f = 0.0; f < static_cast<double>(num_stft_frames); f += tau_bpm) {
+            beat_frames.push_back(static_cast<int>(std::round(f)));
+        }
+    }
+
+    const size_t num_beats = beat_frames.size();
+    out_analysis.beat_timestamps.resize(num_beats);
+
+    // Compute median fractional phase offset of DP beats relative to constant studio tempo grid tau_bpm
+    // and regularize beat timestamps so off-beat synth/guitar syncopations never shift cue points off the beat grid!
+    std::vector<double> phase_offsets;
+    phase_offsets.reserve(num_beats);
+    for (size_t i = 0; i < num_beats; ++i) {
+        double raw_f = static_cast<double>(beat_frames[i]);
+        double rem   = std::fmod(raw_f, tau_bpm);
+        if (rem < 0.0) rem += tau_bpm;
+        phase_offsets.push_back(rem);
+    }
+    // Circular mean of phase_offsets on [0, tau_bpm)
+    double sin_sum = 0.0, cos_sum = 0.0;
+    const double two_pi_over_tau = (2.0 * 3.14159265358979323846) / tau_bpm;
+    for (double po : phase_offsets) {
+        sin_sum += std::sin(po * two_pi_over_tau);
+        cos_sum += std::cos(po * two_pi_over_tau);
+    }
+    double global_phase_frames = std::atan2(sin_sum, cos_sum) / two_pi_over_tau;
+    if (global_phase_frames < 0.0) global_phase_frames += tau_bpm;
+
+    for (size_t i = 0; i < num_beats; ++i) {
+        double raw_f = static_cast<double>(beat_frames[i]);
+        // Nearest grid point k * tau_bpm + global_phase_frames to raw_f
+        double k_grid = std::round((raw_f - global_phase_frames) / tau_bpm);
+        double grid_f = std::max(0.0, k_grid * tau_bpm + global_phase_frames);
+        // If DP beat is within +/- 0.25 beats of the global studio grid, lock 80% to the studio grid
+        double reg_f  = (std::fabs(raw_f - grid_f) <= 0.28 * tau_bpm)
+                            ? (0.80 * grid_f + 0.20 * raw_f)
+                            : raw_f;
+        out_analysis.beat_timestamps[i] =
+            (reg_f * static_cast<double>(kHopSize)) / static_cast<double>(kSampleRate);
+    }
+    // Ensure strict monotonicity of beat_timestamps
+    for (size_t i = 1; i < num_beats; ++i) {
+        if (out_analysis.beat_timestamps[i] <= out_analysis.beat_timestamps[i - 1] + 0.05) {
+            out_analysis.beat_timestamps[i] = out_analysis.beat_timestamps[i - 1] + (tau_bpm * kHopSize) / kSampleRate;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4.2.1 Beat-Synchronous Features (v_i in R^25: 12 Chroma + 13 MFCC)
+    // -------------------------------------------------------------------------
+    std::vector<std::array<float, kNumChroma>>  beat_chroma(num_beats);
+    std::vector<std::array<float, kNumMfcc>>    beat_mfcc_raw(num_beats);
+    std::vector<std::array<float, kBeatFeatDim>> beat_vec25(num_beats);
+    std::vector<float> beat_rms_low(num_beats, 0.0f);
+    std::vector<float> beat_rms_mid(num_beats, 0.0f);
+    std::vector<float> beat_rms_high(num_beats, 0.0f);
+
+    for (size_t b = 0; b < num_beats; ++b) {
+        size_t f_start = static_cast<size_t>(beat_frames[b]);
+        size_t f_end   = (b + 1 < num_beats)
+                             ? static_cast<size_t>(beat_frames[b + 1])
+                             : num_stft_frames;
+        if (f_end <= f_start) {
+            f_end = std::min(num_stft_frames, f_start + 1);
+        }
+        float inv_count = 1.0f / static_cast<float>(f_end - f_start);
+
+        std::array<float, kNumChroma> chr{};
+        std::array<float, kNumMelBands> lmel{};
+        chr.fill(0.0f);
+        lmel.fill(0.0f);
+        float r_lo = 0.0f, r_mi = 0.0f, r_hi = 0.0f;
+
+        for (size_t f = f_start; f < f_end; ++f) {
+            for (int c = 0; c < kNumChroma; ++c)   chr[c]  += frame_chroma[f][c];
+            for (int m = 0; m < kNumMelBands; ++m) lmel[m] += frame_log_mel[f][m];
+            r_lo += frame_rms_low[f];
+            r_mi += frame_rms_mid[f];
+            r_hi += frame_rms_high[f];
+        }
+
+        for (int m = 0; m < kNumMelBands; ++m) lmel[m] *= inv_count;
+        beat_rms_low[b]  = r_lo * inv_count;
+        beat_rms_mid[b]  = r_mi * inv_count;
+        beat_rms_high[b] = r_hi * inv_count;
+
+        // Compute 13-dim MFCC via DCT-II of averaged log-Mel energies
+        std::array<float, kNumMfcc> mfcc{};
+        for (int c = 0; c < kNumMfcc; ++c) {
+            float sum = 0.0f;
+            for (int m = 0; m < kNumMelBands; ++m) {
+                sum += tables.dct_matrix[c][m] * lmel[m];
+            }
+            mfcc[c] = sum;
+        }
+        beat_mfcc_raw[b] = mfcc;
+
+        // L2-normalize 12-Chroma and 13-MFCC, then combine into v_b in R^25
+        normalize_l2(chr.data(), kNumChroma);
+        beat_chroma[b] = chr;
+
+        std::array<float, kNumMfcc> mfcc_norm = mfcc;
+        normalize_l2(mfcc_norm.data(), kNumMfcc);
+
+        for (int c = 0; c < kNumChroma; ++c) beat_vec25[b][c] = chr[c];
+        for (int c = 0; c < kNumMfcc; ++c)   beat_vec25[b][kNumChroma + c] = mfcc_norm[c];
+        normalize_l2(beat_vec25[b].data(), kBeatFeatDim);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4.1.4 Downbeat Phase Alignment (phi in {0, 1, 2, 3})
+    // Maximize weighted sum of low-band (30-120 Hz) onset energy and
+    // beat-synchronous chroma flux at indices b_i === phi (mod 4).
+    // -------------------------------------------------------------------------
+    float phase_scores[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (size_t b = 0; b < num_beats; ++b) {
+        int f_idx = beat_frames[b];
+        float low_energy = odf_low[f_idx];
+        if (f_idx > 0) low_energy = std::max(low_energy, odf_low[f_idx - 1]);
+        if (f_idx + 1 < static_cast<int>(num_stft_frames)) {
+            low_energy = std::max(low_energy, odf_low[f_idx + 1]);
+        }
+
+        float chroma_flux = 0.0f;
+        if (b > 0) {
+            for (int c = 0; c < kNumChroma; ++c) {
+                float d = beat_chroma[b][c] - beat_chroma[b - 1][c];
+                chroma_flux += d * d;
+            }
+            chroma_flux = std::sqrt(chroma_flux);
+        }
+
+        phase_scores[b % 4] += 0.65f * low_energy + 0.35f * chroma_flux;
+    }
+
+    size_t phi_star = 0;
+    for (size_t phi = 1; phi < 4; ++phi) {
+        if (phase_scores[phi] > phase_scores[phi_star]) {
+            phi_star = phi;
+        }
+    }
+
+    out_analysis.is_downbeat.assign(num_beats, 0);
+    for (size_t b = phi_star; b < num_beats; b += 4) {
+        out_analysis.is_downbeat[b] = 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // 4.2.2 & 4.2.3 Self-Similarity Matrix (SSM) & Foote's 64x64 Checkerboard Novelty
+    // N(i) = sum_{u=-32}^{31} sum_{v=-32}^{31} K(u, v) S(i+u, i+v)
+    // -------------------------------------------------------------------------
+    std::vector<float> novelty(num_beats, 0.0f);
+    const int eff_half = std::clamp(static_cast<int>(num_beats) / 4, 2, kKernelHalf);
+
+    auto ssm_entry = [&](int bi, int bj) noexcept -> float {
+        int ci = std::clamp(bi, 0, static_cast<int>(num_beats) - 1);
+        int cj = std::clamp(bj, 0, static_cast<int>(num_beats) - 1);
+        const auto& va = beat_vec25[static_cast<size_t>(ci)];
+        const auto& vb = beat_vec25[static_cast<size_t>(cj)];
+        float dot = 0.0f;
+        for (int d = 0; d < kBeatFeatDim; ++d) {
+            dot += va[d] * vb[d];
+        }
+        return dot;
+    };
+
+    // Only evaluate Novelty at downbeat indices (plus neighbor context) since cues must coincide with downbeats
+    for (size_t i = 0; i < num_beats; ++i) {
+        float nov = 0.0f;
+        for (int u = -eff_half; u < eff_half; ++u) {
+            int ku = (u * kKernelHalf) / eff_half + kKernelHalf;
+            ku = std::clamp(ku, 0, kKernelSize - 1);
+            for (int v = u; v < eff_half; ++v) {
+                int kv = (v * kKernelHalf) / eff_half + kKernelHalf;
+                kv = std::clamp(kv, 0, kKernelSize - 1);
+                float s_val = ssm_entry(static_cast<int>(i) + u, static_cast<int>(i) + v);
+                float k_val = tables.foote_kernel[ku][kv];
+                nov += (u == v) ? (k_val * s_val) : (2.0f * k_val * s_val);
+            }
+        }
+        novelty[i] = std::max(0.0f, nov);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4.2.4 Cue Selection (Audible In-Cues in first 20%, Out-Cues in 70%..89% with >= 12-bar margin)
+    // -------------------------------------------------------------------------
+    float avg_beat_energy = 0.0f;
+    for (size_t b = 0; b < num_beats; ++b) {
+        avg_beat_energy += beat_rms_low[b] + beat_rms_mid[b];
+    }
+    avg_beat_energy /= static_cast<float>(std::max<size_t>(1, num_beats));
+
+    // Find first and last audible beat (ignoring silent pre-gaps and final fade-out tails)
+    size_t first_audible_beat = 0;
+    size_t last_audible_beat  = (num_beats > 0) ? (num_beats - 1) : 0;
+    const float min_audible_e = avg_beat_energy * 0.16f;
+    for (size_t b = 0; b < num_beats; ++b) {
+        if (beat_rms_low[b] + beat_rms_mid[b] >= min_audible_e) {
+            first_audible_beat = b;
+            break;
+        }
+    }
+    for (size_t b = num_beats; b > first_audible_beat; --b) {
+        if (beat_rms_low[b - 1] + beat_rms_mid[b - 1] >= min_audible_e) {
+            last_audible_beat = b - 1;
+            break;
+        }
+    }
+
+    const double total_dur_sec   = static_cast<double>(num_frames) / static_cast<double>(kSampleRate);
+    const double audible_end_sec = (last_audible_beat < out_analysis.beat_timestamps.size())
+                                       ? out_analysis.beat_timestamps[last_audible_beat]
+                                       : total_dur_sec;
+    // Reserve at least 12 bars (48 beats) or 22s before audible_end_sec on full-length tracks
+    // so an 8- or 16-bar transition never hits silence or EOF mid-crossfade!
+    const double min_out_margin_sec = (total_dur_sec >= 60.0)
+                                          ? std::max(22.0, (48.0 * 60.0) / std::max(60.0f, out_analysis.nominal_bpm))
+                                          : std::max(0.25, total_dur_sec * 0.15);
+    const double max_allowed_cue_sec = std::max(0.5, audible_end_sec - min_out_margin_sec);
+
+    std::vector<size_t> downbeat_indices;
+    for (size_t b = phi_star; b < num_beats; b += 4) {
+        double t_b = out_analysis.beat_timestamps[b];
+        if (b >= first_audible_beat && t_b <= max_allowed_cue_sec) {
+            downbeat_indices.push_back(b);
+        }
+    }
+    if (downbeat_indices.empty()) {
+        for (size_t b = phi_star; b < num_beats; b += 4) {
+            downbeat_indices.push_back(b);
+        }
+    }
+    if (downbeat_indices.empty()) {
+        downbeat_indices.push_back(0);
+    }
+
+    // Rank downbeats by local novelty peak prominence
+    struct CandidateBeat {
+        size_t beat_idx = 0;
+        float  score    = 0.0f;
+    };
+    std::vector<CandidateBeat> candidates;
+    candidates.reserve(downbeat_indices.size());
+    for (size_t k = 0; k < downbeat_indices.size(); ++k) {
+        size_t b = downbeat_indices[k];
+        // Penalize downbeats whose subsequent 16 beats have very low RMS (fade-out tail)
+        size_t span_end = std::min(num_beats, b + 16);
+        float phrase_e = 0.0f;
+        for (size_t j = b; j < span_end; ++j) {
+            phrase_e += beat_rms_low[j] + beat_rms_mid[j];
+        }
+        phrase_e /= static_cast<float>(std::max<size_t>(1, span_end - b));
+        if (total_dur_sec >= 60.0 && phrase_e < avg_beat_energy * 0.22f) {
+            continue;
+        }
+
+        float cur_n  = novelty[b];
+        float prev_n = (k > 0) ? novelty[downbeat_indices[k - 1]] : 0.0f;
+        float next_n = (k + 1 < downbeat_indices.size()) ? novelty[downbeat_indices[k + 1]] : 0.0f;
+        bool is_local_max = (cur_n >= prev_n && cur_n >= next_n);
+        float prominence  = is_local_max ? (cur_n + 0.5f * (cur_n - 0.5f * (prev_n + next_n))) : (0.25f * cur_n);
+        candidates.push_back({b, prominence});
+    }
+
+    std::sort(candidates.begin(), candidates.end(),
+              [](const CandidateBeat& a, const CandidateBeat& b) { return a.score > b.score; });
+
+    const size_t min_beat_sep = std::min<size_t>(16, std::max<size_t>(4, num_beats / 6)); // 4 bars (16 beats)
+
+    std::vector<size_t> selected_beats;
+    auto try_add_beat = [&](size_t b_idx) {
+        for (size_t existing : selected_beats) {
+            size_t diff = (b_idx > existing) ? (b_idx - existing) : (existing - b_idx);
+            if (diff < min_beat_sep) return false;
+        }
+        selected_beats.push_back(b_idx);
+        return true;
+    };
+
+    // Always anchor the first audible downbeat (Intro) and the best Out-Cue in [72%, 88%] of duration
+    try_add_beat(downbeat_indices.front());
+    if (downbeat_indices.size() >= 3) {
+        try_add_beat(downbeat_indices.back());
+    }
+    for (const auto& cand : candidates) {
+        if (selected_beats.size() >= 16) break;
+        try_add_beat(cand.beat_idx);
+    }
+
+    // Ensure at least one In-Cue (<= 20% duration) and one Out-Cue (>= 68% of max_allowed_cue_sec) exist
+    bool has_in_cue  = false;
+    bool has_out_cue = false;
+    for (size_t b : selected_beats) {
+        double t_b = out_analysis.beat_timestamps[b];
+        if (t_b <= total_dur_sec * 0.20) has_in_cue = true;
+        if (t_b >= max_allowed_cue_sec * 0.72) has_out_cue = true;
+    }
+    if (!has_in_cue && !downbeat_indices.empty()) {
+        selected_beats.push_back(downbeat_indices.front());
+    }
+    if (!has_out_cue && downbeat_indices.size() >= 2) {
+        size_t out_db = downbeat_indices.back();
+        if (std::find(selected_beats.begin(), selected_beats.end(), out_db) == selected_beats.end()) {
+            if (selected_beats.size() >= 16) selected_beats.pop_back();
+            selected_beats.push_back(out_db);
+        }
+    }
+
+    std::sort(selected_beats.begin(), selected_beats.end());
+    selected_beats.erase(std::unique(selected_beats.begin(), selected_beats.end()), selected_beats.end());
+    if (selected_beats.size() > 16) {
+        selected_beats.resize(16);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4.3 & 4.4 Populate CuePoint Descriptors (Vocal Activity, Key, RMS, MFCC)
+    // -------------------------------------------------------------------------
+    constexpr float kThetaMs  = 2.0f;  // Mid-to-Side power ratio threshold
+    constexpr float kThetaSfm = 0.38f; // Spectral Flatness (Wiener entropy) upper threshold for vowels
+    const float silence_floor = 1e-5f * static_cast<float>(kVocalBinCount);
+
+    float total_vocal_accum = 0.0f;
+    out_analysis.cues.reserve(selected_beats.size());
+
+    for (size_t idx = 0; idx < selected_beats.size(); ++idx) {
+        const size_t b_start = selected_beats[idx];
+        const size_t b_next  = (idx + 1 < selected_beats.size()) ? selected_beats[idx + 1] : num_beats;
+        const size_t dist_bars = std::max<size_t>(4, (b_next - b_start) / 4);
+
+        CuePoint cue{};
+        cue.beat_index    = static_cast<uint32_t>(b_start);
+        cue.timestamp_sec = out_analysis.beat_timestamps[b_start];
+
+        // Quantize phrase_length_bars to {4, 8, 16} per Section 3.1
+        if (dist_bars >= 14) {
+            cue.phrase_length_bars = 16;
+        } else if (dist_bars >= 6) {
+            cue.phrase_length_bars = 8;
+        } else {
+            cue.phrase_length_bars = 4;
+        }
+
+        // Aggregate features over the 8-bar window (32 beats) following cue point
+        const size_t b_end = std::min(num_beats, b_start + 32);
+        const size_t beat_span = std::max<size_t>(1, b_end - b_start);
+        const float  inv_span  = 1.0f / static_cast<float>(beat_span);
+
+        std::array<float, kNumChroma> phrase_chroma{};
+        phrase_chroma.fill(0.0f);
+        for (size_t b = b_start; b < b_end; ++b) {
+            cue.rms_low  += beat_rms_low[b];
+            cue.rms_mid  += beat_rms_mid[b];
+            cue.rms_high += beat_rms_high[b];
+            for (int c = 0; c < kNumChroma; ++c) {
+                phrase_chroma[c] += beat_chroma[b][c];
+            }
+            for (int m = 0; m < kNumMfcc; ++m) {
+                cue.mfcc_mean[m] += beat_mfcc_raw[b][m];
+            }
+        }
+        cue.rms_low  *= inv_span;
+        cue.rms_mid  *= inv_span;
+        cue.rms_high *= inv_span;
+        for (int m = 0; m < kNumMfcc; ++m) {
+            cue.mfcc_mean[m] *= inv_span;
+        }
+
+        // 4.4 Phrase-level Krumhansl-Kessler Camelot key
+        cue.camelot_key = classify_krumhansl_camelot_key(phrase_chroma.data());
+
+        // 4.2.4 Structural section classification:
+        // First 18% -> SEC_INTRO (primary In-Cues)
+        // 18% .. 70% -> SEC_BODY / SEC_DROP
+        // >= 70% (with >= 12-bar margin before audible end) -> SEC_OUTRO / late SEC_DROP (Out-Cues)
+        const double rel_pos = (total_dur_sec > 0.0) ? (cue.timestamp_sec / total_dur_sec) : 0.0;
+        const float  phrase_energy = cue.rms_low + cue.rms_mid;
+        if (idx == 0 || rel_pos <= 0.18) {
+            cue.type = SEC_INTRO;
+        } else if (idx + 1 == selected_beats.size() || cue.timestamp_sec >= max_allowed_cue_sec * 0.78 || rel_pos >= 0.72) {
+            cue.type = (phrase_energy > avg_beat_energy * 1.12f && idx + 1 < selected_beats.size())
+                           ? SEC_DROP
+                           : SEC_OUTRO;
+        } else {
+            cue.type = (phrase_energy > avg_beat_energy * 1.12f) ? SEC_DROP : SEC_BODY;
+        }
+
+        // 4.3 Classical Vocal Activity Detection over the 8-bar STFT window
+        const size_t f_start = static_cast<size_t>(beat_frames[b_start]);
+        const size_t f_end   = (b_end < num_beats)
+                                   ? static_cast<size_t>(beat_frames[b_end])
+                                   : num_stft_frames;
+        int vocal_active_frames = 0;
+        int vocal_total_frames  = 0;
+
+        for (size_t f = f_start; f < f_end; ++f) {
+            const float* side_ptr = side_pcm.data() + f * kHopSize;
+            for (int n = 0; n < kStftSize; ++n) {
+                fft_ctx.in_real[n] = side_ptr[n] * tables.hann_window[n];
+            }
+            fftwf_execute(fft_ctx.plan);
+
+            float side_vocal_power = 0.0f;
+            for (int k = kVocalBinLo; k <= kVocalBinHi; ++k) {
+                float re = fft_ctx.out_cplx[k][0];
+                float im = fft_ctx.out_cplx[k][1];
+                side_vocal_power += re * re + im * im;
+            }
+
+            float mid_vocal_power = frame_vocal_mid_power[f];
+            float r_ms            = mid_vocal_power / (side_vocal_power + 1e-7f);
+            float sfm_m           = frame_vocal_mid_sfm[f];
+
+            if (mid_vocal_power > silence_floor && r_ms > kThetaMs && sfm_m < kThetaSfm) {
+                vocal_active_frames++;
+            }
+            vocal_total_frames++;
+        }
+
+        cue.vocal_activity = (vocal_total_frames > 0)
+            ? std::clamp(static_cast<float>(vocal_active_frames) / static_cast<float>(vocal_total_frames), 0.0f, 1.0f)
+            : 0.0f;
+        total_vocal_accum += cue.vocal_activity;
+
+        out_analysis.cues.push_back(cue);
+    }
+
+    out_analysis.vocal_activity = !out_analysis.cues.empty()
+        ? (total_vocal_accum / static_cast<float>(out_analysis.cues.size()))
+        : 0.0f;
+    out_analysis.status = 1; // DONE
+    return true;
+}
+
+bool MirIndexer::analyze_single_file(uint64_t track_id,
+                                     const std::string& filepath,
+                                     MirTrackAnalysis& out_analysis,
+                                     double* out_audio_duration_sec) {
+    TrackDecoder decoder;
+    if (!decoder.open(filepath, kSampleRate)) {
+        out_analysis = MirTrackAnalysis{};
+        out_analysis.track_id = track_id;
+        out_analysis.status   = 2;
+        return false;
+    }
+
+    const int stream_sr = decoder.stream_info().sample_rate_hz;
+    const double est_dur = std::max(1.0, decoder.duration_sec());
+    std::vector<float> raw_lr;
+    raw_lr.reserve(static_cast<size_t>(est_dur * stream_sr * 2) + 8192);
+
+    constexpr size_t kChunkFrames = 16384;
+    std::vector<float> chunk(kChunkFrames * 2);
+    while (true) {
+        size_t got = decoder.read_stereo_frames(chunk.data(), kChunkFrames);
+        if (got == 0) break;
+        raw_lr.insert(raw_lr.end(), chunk.begin(), chunk.begin() + static_cast<ptrdiff_t>(got * 2));
+    }
+    decoder.close();
+
+    size_t raw_frames = raw_lr.size() / 2;
+    if (raw_frames == 0) {
+        out_analysis = MirTrackAnalysis{};
+        out_analysis.track_id = track_id;
+        out_analysis.status   = 2;
+        return false;
+    }
+
+    if (static_cast<uint32_t>(stream_sr) != kSampleRate) {
+        std::vector<float> resampled_lr;
+        resample_stereo_to_44k1(raw_lr.data(), raw_frames, static_cast<uint32_t>(stream_sr), resampled_lr);
+        raw_lr     = std::move(resampled_lr);
+        raw_frames = raw_lr.size() / 2;
+    }
+
+    if (out_audio_duration_sec) {
+        *out_audio_duration_sec = static_cast<double>(raw_frames) / static_cast<double>(kSampleRate);
+    }
+
+    return analyze_stereo_pcm_44k1(track_id, raw_lr.data(), raw_frames, out_analysis);
+}
+
+size_t MirIndexer::analyze_pending_sync(DatabaseManager& db, bool reanalyze_all) {
+    // Ensure static DSP lookup tables are initialized before launching threads
+    (void)MirDspTables::instance();
+
+    if (reanalyze_all) {
+        db.reset_all_mir_status();
+    }
+
+    auto pending = db.load_pending_mir_tracks(reanalyze_all);
+    total_count_.store(pending.size(), std::memory_order_relaxed);
+    completed_count_.store(0, std::memory_order_relaxed);
+    failed_count_.store(0, std::memory_order_relaxed);
+
+    if (pending.empty()) {
+        return 0;
+    }
+
+    const auto t_start = std::chrono::steady_clock::now();
+
+    const unsigned int hw_threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    const size_t num_workers = std::min<size_t>(hw_threads, pending.size());
+
+    std::atomic<size_t> next_idx{0};
+    std::atomic<double> total_audio_sec{0.0};
+    std::mutex batch_mutex;
+    std::vector<MirTrackAnalysis> finished_batch;
+    finished_batch.reserve(32);
+    size_t total_persisted = 0;
+
+    auto worker_fn = [&]() {
+        while (!cancel_requested_.load(std::memory_order_acquire)) {
+            size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (i >= pending.size()) break;
+
+            const auto& rec = pending[i];
+            MirTrackAnalysis ana;
+            double dur_sec = 0.0;
+            if (analyze_single_file(rec.track_id, rec.filepath, ana, &dur_sec)) {
+                double prev = total_audio_sec.load(std::memory_order_relaxed);
+                while (!total_audio_sec.compare_exchange_weak(prev, prev + dur_sec, std::memory_order_relaxed)) {}
+
+                std::vector<MirTrackAnalysis> to_flush;
+                {
+                    std::lock_guard<std::mutex> lock(batch_mutex);
+                    finished_batch.push_back(std::move(ana));
+                    total_persisted++;
+                    if (finished_batch.size() >= 16) {
+                        to_flush.swap(finished_batch);
+                    }
+                }
+                if (!to_flush.empty()) {
+                    db.save_mir_analysis_batch(to_flush);
+                }
+                completed_count_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                db.mark_mir_analysis_failed(rec.track_id);
+                failed_count_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve(num_workers);
+    for (size_t w = 0; w < num_workers; ++w) {
+        pool.emplace_back(worker_fn);
+    }
+    for (auto& t : pool) {
+        if (t.joinable()) t.join();
+    }
+
+    if (!finished_batch.empty()) {
+        db.save_mir_analysis_batch(finished_batch);
+    }
+
+    const auto t_end = std::chrono::steady_clock::now();
+    const double wall_sec = std::max(
+        1e-6, std::chrono::duration<double>(t_end - t_start).count());
+    const double per_core_speed =
+        (total_audio_sec.load(std::memory_order_relaxed) / wall_sec) /
+        static_cast<double>(std::max<size_t>(1, num_workers));
+    speed_factor_.store(per_core_speed, std::memory_order_relaxed);
+
+    return total_persisted;
+}
+
+void MirIndexer::start_async_indexing(DatabaseManager& db, bool reanalyze_all) {
+    if (indexing_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
+
+    cancel_requested_.store(false, std::memory_order_release);
+    completed_flag_.store(false, std::memory_order_release);
+    indexing_.store(true, std::memory_order_release);
+
+    worker_thread_ = std::thread([this, &db, reanalyze_all]() {
+        analyze_pending_sync(db, reanalyze_all);
+        indexing_.store(false, std::memory_order_release);
+        completed_flag_.store(true, std::memory_order_release);
+    });
+}
+
+} // namespace xcm

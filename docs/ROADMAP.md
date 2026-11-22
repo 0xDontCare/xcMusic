@@ -58,7 +58,7 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 
 ---
 
-## Phase 4.5: Patch `v0.2.1` — Player Refinements & Polish (`_temp/notes.txt`)
+## Phase 4.5: Patch `v0.2.1` — Player Refinements & Polish
 - [x] **1. Media Library Track Table & Multi-Level Sorting**:
   - [x] Enable toggleable columns (`[Columns]` popup + column visibility bitmask persisted in `player_session`).
   - [x] Add `disc_num` column to `tracks` table in `xcmusic.db` (with automatic schema migration) and extract `DISCNUMBER` via `TagLib` in `LibraryScanner`.
@@ -87,23 +87,107 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 5: AutoDJ Offline MIR Indexer & Graph Pathfinder
-- [ ] **Milestone 5.1 — Offline MIR Indexer (`src/autodj/indexer`)**:
-  - [ ] $44.1\text{ kHz}$ float PCM resampler + Hann-windowed STFT ($N=2048, H=512$) via `fftw3f`.
-  - [ ] Sub-band log-spectral flux ODF, autocorrelation tempo estimator ($65\text{–}185\text{ BPM}$), Ellis DP beat tracker, and 4-phase downbeat alignment.
-  - [ ] Beat-synchronous Chroma + MFCC feature extraction, Self-Similarity Matrix (SSM), and Foote's $64\times 64$ checkerboard novelty cue detector (`SEC_INTRO`, `SEC_BODY`, `SEC_DROP`, `SEC_OUTRO`).
-  - [ ] Classical Mid/Side + Wiener entropy Vocal Activity Detector (`vocal_activity` $\in [0,1]$).
-  - [ ] Krumhansl-Kessler 24-key harmonic profiler mapped to Camelot wheel (`0..23`).
-  - [ ] Persist results to `autodj_analysis` and `autodj_cues` at $\ge 20\times$ real-time per core.
-- [ ] **Milestone 5.2 — Graph Pathfinder (`src/autodj/planner`)**:
-  - [ ] Pairwise cue transition cost function ($d_{\text{bpm}}, d_{\text{key}}, d_{\text{voc}}, d_{\text{timbre}}, d_{\text{energy}}$ with 10-track sinusoidal energy arc).
-  - [ ] Session Tabu set ($90\%$ saturation FIFO eviction) and Artist ($K_a=4$) / Album ($K_b=3$) cooldown ring buffers.
-  - [ ] Depth-3, Width-8 Lookahead Beam Search with dead-end penalty and Boltzmann soft-min selection ($\tau = 0.12$).
+- [x] **Milestone 5.1 — Offline MIR Indexer (`src/autodj/indexer`)**:
+  - [x] $44.1\text{ kHz}$ float PCM resampler + Hann-windowed STFT ($N=2048, H=512$) via `fftw3f`.
+  - [x] Sub-band log-spectral flux ODF, autocorrelation tempo estimator ($65\text{–}185\text{ BPM}$), Ellis DP beat tracker, and 4-phase downbeat alignment.
+  - [x] Beat-synchronous Chroma + MFCC feature extraction, Self-Similarity Matrix (SSM), and Foote's $64\times 64$ checkerboard novelty cue detector (`SEC_INTRO`, `SEC_BODY`, `SEC_DROP`, `SEC_OUTRO`).
+  - [x] Classical Mid/Side + Wiener entropy Vocal Activity Detector (`vocal_activity` $\in [0,1]$).
+  - [x] Krumhansl-Kessler 24-key harmonic profiler mapped to Camelot wheel (`0..23`).
+  - [x] Persist results to `autodj_analysis` and `autodj_cues` at $\ge 20\times$ real-time per core.
+- [x] **Milestone 5.2 — Graph Pathfinder (`src/autodj/planner`)**:
+  - [x] Pairwise cue transition cost function ($d_{\text{bpm}}, d_{\text{key}}, d_{\text{voc}}, d_{\text{timbre}}, d_{\text{energy}}$ with 10-track sinusoidal energy arc).
+  - [x] Session Tabu set ($90\%$ saturation FIFO eviction) and Artist ($K_a=4$) / Album ($K_b=3$) cooldown ring buffers.
+  - [x] Depth-3, Width-8 Lookahead Beam Search with dead-end penalty and Boltzmann soft-min selection ($\tau = 0.12$).
 
 ---
 
-## Phase 6: AutoDJ Real-Time Dual-Deck Mixing Engine
-- [ ] Implement per-deck 3-Band Linkwitz-Riley (LR4, $24\text{ dB/oct}$ at $200\text{ Hz}$ and $3500\text{ Hz}$) crossover filters.
-- [ ] Integrate `librubberband` real-time time-stretcher and pitch-shifter synced to master fractional beat clock.
-- [ ] Implement click-free Beat-Looper ($5\text{ ms}$ raised-cosine splice) and beat-synced Dub Echo Freeze-Out delay + sweeping HPF.
-- [ ] Implement automated transition templates (`T1: Phrase Blend + Bass Swap`, `T2: Intro Beat-Loop Roll-In`, `T3: Harmonic Pitch Bridge`, `T4: Dub Echo Freeze-Out`).
-- [ ] Wire live Dual-Deck telemetry, beat-grid visualizer, and Beam Search preview into the `[AutoDJ]` workspace tab.
+## Phase 6 (`v0.3.0`): AutoDJ Real-Time Dual-Deck Mixing Engine
+- [x] Implement per-deck 3-Band Linkwitz-Riley (LR4, $24\text{ dB/oct}$ at $200\text{ Hz}$ and $3500\text{ Hz}$) crossover filters.
+- [x] Integrate `librubberband` real-time time-stretcher and pitch-shifter synced to master fractional beat clock.
+- [x] Implement click-free Beat-Looper ($5\text{ ms}$ raised-cosine splice) and beat-synced Dub Echo Freeze-Out delay + sweeping HPF.
+- [x] Implement automated transition templates (`T1: Phrase Blend + Bass Swap`, `T2: Intro Beat-Loop Roll-In`, `T3: Harmonic Pitch Bridge`, `T4: Dub Echo Freeze-Out`).
+- [x] Wire live Dual-Deck telemetry, beat-grid visualizer, and Beam Search preview into the `[AutoDJ]` workspace tab.
+- [x] **Release `v0.3.0` Checkpoint**: Bump `version.hpp` to `v0.3.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+
+---
+
+## Phase 7 (`v0.4.0`): Extended Metadata Engine, Local Media Querying & Tag Editor
+- [ ] **1. Unified SQLite Schema, Tag Extraction & Metadata Overrides (`src/db/database.*`, `src/db/library_scanner.*`)**:
+  - [ ] Extend `tracks` table (via `ALTER TABLE` migrations) with `album_artist`, `composer`, `publisher`, `comment`, `codec_type`, `album_gain_db`, `track_gain_db`, `tag_bpm` (explicit tag/edited BPM), `date_added` (preserved across rescans), and `last_updated_at`.
+  - [ ] Extract extended tags via `TagLib::PropertyMap` (`ALBUMARTIST`, `COMPOSER`, `PUBLISHER`/`LABEL`/`ORGANIZATION`, `COMMENT`, `BPM`, `INITIALKEY`/`KEY`, `REPLAYGAIN_*` / `R128_*`) and determine `codec_type` from magic-byte probing.
+  - [ ] Implement authoritative BPM precedence: when a track carries a populated `BPM` tag (`tag_bpm`), prefer it over MIR-estimated `nominal_bpm` for display/AutoDJ (and optionally calibrate/constrain MIR tempo estimation with it).
+  - [ ] Add a DB metadata override layer (`track_metadata_overrides` table or per-field override bitmask) for tracked library files so database-only metadata edits take priority globally across the player (Media Library, Top Deck, Marquee, Queue, MPRIS2) and are preserved across folder rescans.
+- [ ] **2. Playback ReplayGain Normalization (`src/audio/audio_engine.*`)**:
+  - [ ] Wire the existing `[Options]` `ReplayGain` toggle (`replaygain_enabled`) in `AudioEngine` so tracked `track_gain_db` / `album_gain_db` values actively adjust playback gain cleanly.
+- [ ] **3. Tabbed Metadata Editor Modal (`src/ui/`)**:
+  - [ ] Build a multi-tab Metadata Editor modal (`Basic Tags`, `Credits & DJ / ReplayGain`, `File Properties & Artwork`) accessible from Queue `Misc -> File info...` and the track right-click context menu.
+  - [ ] Support three save modes: **Save to Database** (enabled **exclusively for tracked library files** and disabled for untracked/external queue items), **Write to File** (writes tags permanently via `TagLib::FileRef::save()`, updates `mtime`/`file_size` and active stream/UI/MPRIS2 state), and **Save Both** (tracked files only).
+  - [ ] Add an explicit Metadata Editor action to **Copy MIR `nominal_bpm` to `BPM` Tag** when a file lacks a populated `BPM` tag, plus single-track and batch multi-track editing with read-only permission error handling.
+- [ ] **4. Local Media Tables, Column Customization & Focused Query Search (`src/ui/app_window.cpp`, `src/ui/ui_state.*`)**:
+  - [ ] Upgrade `Artists` and `Albums` filter panes to sortable, reorderable multi-column `ImGuiTable`s (`"All Artists"` / `"All Albums"` pinned at top):
+    - `Artists`: `Artist`, `Albums` (count), `Tracks` (count), `Size`, `Length` (`MM:SS` format).
+    - `Albums`: `Album`, `Year`, `Tracks` (count), `Album Gain`, `Size`, `Length`.
+  - [ ] Expand Track Table columns to support all 27+ metadata/file attributes (`Artist`, `Album`, `Track #`, `Disc`, `Title`, `Length`, `Genre`, `Rating`, `Play Count`, `Played Last`, `Year`, `Filename`, `Last Updated`, `File Time`, `Comment`, `File Size`, `Bitrate`, `Type`, `Album Artist`, `File Path`, `Album Gain`, `Track Gain`, `Publisher`, `Composer`, `Extension`, `BPM`, `Date Added`, plus `#` and `Key`), upgrading `table_column_mask` from `uint32_t` to `uint64_t`.
+  - [ ] Enable live column dragging/swapping (`ImGuiTableFlags_Reorderable`) with persistent column order and widths in `player_session`; remove the `[Columns]` toolbar button and open a right-click column-customization menu on any column header across all three tables (`Artists`, `Albums`, `Tracks`).
+  - [ ] Update Local Media Track Table double-click to enqueue all currently filtered tracks visible in the table and jump immediately to playing the double-clicked track.
+  - [ ] Upgrade the Local Media search bar with a focused structured query engine supporting field filters such as `?artist="<name>"`, `?album="<name>"` (plus additional metadata fields like `?title="..."`, `?genre="..."`, `?year="..."`, `?composer="..."`, `?bpm="..."`), combinable with `&` (`?artist="<name>"&album="<name>"`), evaluated left-to-right with case-insensitive exact field matching alongside standard free-text search.
+  - [ ] **Release `v0.4.0` Checkpoint**: Bump `version.hpp` to `v0.4.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+
+---
+
+## Phase 8 (`v0.5.0`): Active Queue Expansion, Unified Track Context Menus & Marquee Fix
+- [ ] **1. Multi-Selection, Persistent Untracked Queue Items & Cached Active Playback (`src/ui/ui_state.*`, `src/db/database.*`)**:
+  - [ ] Implement `Ctrl+Click` / `Shift+Click` multi-selection for both the **Active Queue** (`selected_queue_mask`) and **Media Library Track Table** (`selected_library_mask`).
+  - [ ] Support untracked / ephemeral queue items (`in_library = false`) for files/folders added outside `watched_folders`: never inserted into `xcmusic.db` `tracks`, strictly disallowed from AutoDJ mix pools and DB-only metadata writes, and persisted across restarts in `session_queue` **by `filepath` only** (lazily parsing metadata in-player on startup/load).
+  - [ ] Keep an active playing/paused track **cached** in the player if removed from the queue (via `Clear Playlist`, `Remove Selected`, or `Crop Selection`) so playback continues cleanly until EOF before stopping.
+  - [ ] Keep `active_queue_pos` and selection masks synchronized across queue insertions, removals, cropping, deduplication, and sorting.
+- [ ] **2. Active Queue Action Bar Expansion (`src/ui/app_window.cpp`)**:
+  - [ ] **`+ Add` Dropdown**: `Add File(s)...` and `Add Directory...` using native Wayland/portal dialogs (`SDL_ShowOpenFileDialog` / `SDL_ShowOpenFolderDialog`) independent of Media Library, enforcing tracked-path DB & AutoDJ exclusion rules.
+  - [ ] **`- Rem` Dropdown**: `Remove Selected` (also `Delete` key when Queue is focused), `Crop Selection`, `Clear Playlist`, `Remove Missing Items`, and `Remove Duplicate Entries`.
+  - [ ] **`Sel` Dropdown**: `Select All` (also `Ctrl+A` when Queue is focused), `Select None`, and `Invert Selection` (also `Ctrl+I` when Queue is focused).
+  - [ ] **`Misc` Dropdown (Two Hover Submenus)**:
+    - *File Info & Path*: `File info...` (opens Metadata Editor) and `Change Entry Path...` (modal showing current path + new path input; updates **only the local active queue entry** without writing to the DB, reloading displayed metadata if pointed to a new track).
+    - *Sort Queue*: `Sort by Title`, `Sort by Filename`, `Sort by Path and Filename`, plus `Reverse List` and `Randomize List`.
+- [ ] **3. Unified Track Right-Click Context Menu (`src/ui/app_window.cpp`)**:
+  - [ ] Implement a shared, separator-grouped right-click context menu across Local Media, Active Queue, Playlists, and History:
+    - *Playback*: `Play` (replaces active queue with selection and plays from first entry), plus `Jump to File` when opened in Queue.
+    - *Queue & Library*: `Enqueue` / `Add to Playlist` / `Send to AutoDJ Deck B` (disabled for untracked items) / `Remove from Library` (Local Media — deletes from DB only); `Remove Selection` / `Crop Selection` (Queue).
+    - *Metadata*: `Set Rating` (`0..5` stars, respecting tracked-DB rules) and `File Info...` (Metadata Editor).
+    - *Discovery & System*: `Search Artist` and `Search Album` (populates focused `?artist="..."` / `?album="..."` query in Local Media and switches to Local Media tab), plus `Explore Item Folder` (opens default file manager at track location via `org.freedesktop.FileManager1` / `SDL_OpenURL`).
+- [ ] **4. Top Deck Scrolling Marquee Fix (`src/ui/app_window.cpp`)**:
+  - [ ] Fix scrolling track title marquee in `render_top_deck_center` so titles travel cleanly across the full marquee box width (and wrap/tile seamlessly when shorter than the container) without popping into existence inside empty space.
+- [ ] **Release `v0.5.0` Checkpoint**: Bump `version.hpp` to `v0.5.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+
+---
+
+## Phase 9 (`v0.6.0`): AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias
+- [ ] **1. Mix Pool Integrity & Subset MIR Readiness Gate (`src/autodj/planner.*`, `src/db/database.cpp`, `src/ui/ui_state.*`)**:
+  - [ ] Fix `rebuild_autodj_planner_pool()` so `Current Queue` and `Active Filter View` with `< 2` tracks never fall back silently to `Entire Library`; resync the pool immediately on session restore, queue edits, filter changes, and external/MPRIS AutoDJ toggles.
+  - [ ] Strictly exclude untracked tracks and unanalyzed/outdated tracks from AutoDJ pools, removing synthetic fallback cue usage in live playback.
+  - [ ] Stop forcing automatic MIR re-analysis on `mir_version` bumps or library scans; track per-track `mir_version` freshness and allow AutoDJ enablement whenever **all tracks in the currently selected Mix Pool subset** are analyzed and up-to-date (`>= 2` valid tracked tracks), blocking enablement otherwise (in UI, `Options` menu, and MPRIS2/Tray) until `[Analyze MIR]` completes for that pool.
+- [ ] **2. Extended Classical MIR Features & Waveform Extraction (`src/autodj/indexer.*`, `src/db/database.*`)**:
+  - [ ] Extract and persist a compact normalized multi-band RMS/energy waveform envelope (`waveform_blob` in `autodj_analysis`) during MIR indexing.
+  - [ ] Extract and persist additional Zero-ML acoustic/harmonic descriptors needed for fuzzy biased search (continuous `arousal` / `valence` coordinates derived from loudness, rhythmic onset density, `tag_bpm`/`nominal_bpm`, spectral centroid/brightness, spectral contrast, and Krumhansl major-vs-minor correlation margin — with no hard clustering or discrete buckets formed during preprocessing).
+- [ ] **3. Autonomous AutoDJ Interface Overhaul (`src/ui/app_window.cpp`)**:
+  - [ ] Remove `[Trigger Transition Now]`, `T1`–`T4` transition template radio buttons, and the interactive crossfade progress slider (`set_autodj_manual_override` UI controls).
+  - [ ] Replace the placeholder sine-wave graphic in Deck A / Deck B cue timelines with the true MIR-extracted audio energy waveform aligned to beat-grid ticks, cue points, active phrase windows, `T2` loop region, and live playhead.
+  - [ ] Visualize live **BPM Multiplier / Pitch Glide** and per-deck **3-Band LR4 Crossover Gains (`Low`, `Mid`, `High`)** as unmodifiable visual sliders/faders instead of raw telemetry strings.
+  - [ ] Remove internal Beam Search parameters/jargon (`D=3, W=8, tau=0.12`, `Tabu`, `Arc t=`, `J_edge`, `v0..v3`) and present **Upcoming & Candidate Tracks** in a clean musical table (Artist/Title, BPM, Camelot match, Transition style, Energy/Mood).
+- [ ] **4. Music Squares Planner Replacement (`src/autodj/planner.*`, `src/ui/app_window.cpp`)**:
+  - [ ] Replace the unguided 10-track sinusoidal energy-arc model (`E_target(t)`) in `AutoDjPlanner` with a **Music Squares** 2D bias model (`Exciting` $\leftrightarrow$ `Calm` vertical axis, `Passionate` $\leftrightarrow$ `Joyful` horizontal axis).
+  - [ ] Treat the selected Music Square position as a fuzzy **absolute target zone** across the pool (never relative to the current track, avoiding premature pool exhaustion).
+  - [ ] Add a **Bias Sharpness** slider (analogous to Gaussian kernel $\gamma$) controlling how sharply tracks outside the selected zone are penalized relative to harmonic/BPM compatibility.
+- [ ] **Release `v0.6.0` Checkpoint**: Bump `version.hpp` to `v0.6.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+
+---
+
+## Phase 10 (`v0.6.1`): Visualization Studio Expansion
+- [ ] **1. Mode Cleanup & Stereo/Beat DSP Tap (`src/dsp/fft_analyzer.*`, `src/ui/ui_state.*`, `src/ui/theme.cpp`)**:
+  - [ ] Remove the `Combined (Spectrum + Oscilloscope)` (`MiniVisMode::Both`) option from Top Deck and `[Visualizations]`.
+  - [ ] Decouple Top Deck mini-visualizer modes (`MiniVisMode`) from `[Visualizations]` studio modes (`FullVisMode`) and extend `FftAnalyzer` to expose real stereo Left/Right scope buffers (`scope_left[256]`, `scope_right[256]`) and sub-band beat/onset energy telemetry.
+- [ ] **2. New Classical DSP Visualizations (`src/ui/app_window.cpp`, `src/ui/theme.cpp`)**:
+  - [ ] **Circular Beat Visualizer**: Radial 64-band FFT ring pulsing dynamically on bass/beat transients and optional AutoDJ beat phase.
+  - [ ] **Stereo Vectorscope (Goniometer)**: Real-time Lissajous `(L - R, L + R)` phase/stereo-width scope using stereo PCM from `FftAnalyzer`.
+  - [ ] **Scrolling Waterfall Spectrogram**: Time-frequency heatmap rolling buffer across the 64 logarithmic FFT bands.
+  - [ ] **Dual Stereo VU / Peak Meter + Phase Correlation Bar**: Classic segmented stereo level meters with peak hold and `[-1, +1]` phase correlation indicator.
+- [ ] **Release `v0.6.1` Checkpoint**: Bump `version.hpp` to `v0.6.1`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
