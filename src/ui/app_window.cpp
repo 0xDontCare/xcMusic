@@ -828,6 +828,10 @@ bool AppWindow::init(const char* title, int width, int height,
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
@@ -836,7 +840,14 @@ bool AppWindow::init(const char* title, int width, int height,
                                 SDL_WINDOW_HIGH_PIXEL_DENSITY |
                                 SDL_WINDOW_BORDERLESS;
 
-    window_ = SDL_CreateWindow(title, width, height, win_flags);
+    // Request translucent framebuffer for Windows 7 Aero Glass; fall back gracefully if unsupported
+    window_ = SDL_CreateWindow(title, width, height, win_flags | SDL_WINDOW_TRANSPARENT);
+    if (window_) {
+        window_transparent_ = true;
+    } else {
+        window_transparent_ = false;
+        window_ = SDL_CreateWindow(title, width, height, win_flags);
+    }
     if (!window_) {
         std::fprintf(stderr, "[AppWindow] SDL_CreateWindow failed: %s\n", SDL_GetError());
         return false;
@@ -860,10 +871,13 @@ bool AppWindow::init(const char* title, int width, int height,
     io.IniFilename = nullptr; // Keep deterministic fixed layout matching prototype
 
     configure_multilingual_fonts(13.0f);
-    apply_imgui_theme(state_.theme_id);
+    apply_imgui_theme(state_.theme_id, 1.0f, state_.aero_tint_preset, state_.aero_glass_opacity);
 
     ImGui_ImplSDL3_InitForOpenGL(window_, gl_context_);
     ImGui_ImplOpenGL3_Init("#version 330 core");
+
+    wayland_blur_.init(window_);
+    aero_glass_.init();
 
     last_ticks_ = SDL_GetTicksNS();
     running_ = true;
@@ -934,6 +948,55 @@ void AppWindow::update_editor_art_texture() {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
                  ed.art_width, ed.art_height,
                  0, GL_RGBA, GL_UNSIGNED_BYTE, ed.art_rgba.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+void AppWindow::update_spectrogram_texture() {
+    if (!gl_context_) return;
+    if (state_.workspace_tab != WorkspaceTab::Visualizations ||
+        state_.full_vis_mode != FullVisMode::Spectrogram) {
+        return;
+    }
+    if (!state_.spectrogram_dirty && spectrogram_last_theme_ == state_.theme_id && spectrogram_gl_tex_ != 0) {
+        return;
+    }
+    if (state_.spectrogram_history.size() != static_cast<size_t>(UiState::kSpectrogramCols * 64)) {
+        return;
+    }
+
+    state_.spectrogram_dirty = false;
+    spectrogram_last_theme_  = state_.theme_id;
+
+    constexpr int kW = UiState::kSpectrogramCols;
+    constexpr int kH = 64;
+    static std::vector<uint32_t> rgba_buf(static_cast<size_t>(kW * kH), 0u);
+
+    for (int x = 0; x < kW; ++x) {
+        const int hist_col = (state_.spectrogram_write_col + x) % kW;
+        const float* col_ptr = &state_.spectrogram_history[static_cast<size_t>(hist_col) * kH];
+        for (int y = 0; y < kH; ++y) {
+            const int band = (kH - 1) - y; // Row 0 = highest frequency (top), row 63 = lowest (bottom)
+            rgba_buf[static_cast<size_t>(y * kW + x)] =
+                spectrogram_heatmap_color(col_ptr[band], state_.theme_id);
+        }
+    }
+
+    if (spectrogram_gl_tex_ == 0) {
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        spectrogram_gl_tex_ = tex;
+        glBindTexture(GL_TEXTURE_2D, spectrogram_gl_tex_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kW, kH, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba_buf.data());
+    } else {
+        glBindTexture(GL_TEXTURE_2D, spectrogram_gl_tex_);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, rgba_buf.data());
+    }
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
@@ -1080,6 +1143,7 @@ int AppWindow::run_loop() {
         if (!window_hidden_to_tray_) {
             update_cover_art_texture();
             update_editor_art_texture();
+            update_spectrogram_texture();
             render_frame(dt_sec);
         } else {
             SDL_Delay(16);
@@ -1193,8 +1257,13 @@ void AppWindow::render_frame(double /*dt_sec*/) {
     }
     state_.ui_scale = compute_effective_ui_scale(static_cast<float>(win_w), static_cast<float>(win_h));
 
-    apply_imgui_theme(state_.theme_id, state_.ui_scale);
-    ThemePalette pal = get_theme_palette(state_.theme_id);
+    const bool is_aero = (state_.theme_id == ThemeId::Windows7Aero);
+    apply_imgui_theme(state_.theme_id, state_.ui_scale, state_.aero_tint_preset, state_.aero_glass_opacity);
+    ThemePalette pal = get_theme_palette(state_.theme_id, state_.aero_tint_preset, state_.aero_glass_opacity);
+
+    // Toggle Wayland compositor backdrop blur (ext_background_effect_v1 / org_kde_kwin_blur)
+    // and opaque region seamlessly whenever switching to/from Windows 7 Aero Glass
+    wayland_blur_.update(is_aero, win_w, win_h);
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
@@ -1235,9 +1304,14 @@ void AppWindow::render_frame(double /*dt_sec*/) {
 
         render_modals(pal);
 
-        // Outer 2px solid window frame border (matching body border: 2px solid #000)
+        // Outer window frame border: Aero double-bevel glass rim vs 2px solid pro-audio frame
         ImDrawList* fg = ImGui::GetForegroundDrawList();
-        fg->AddRect(vp->Pos, ImVec2(vp->Pos.x + total_w, vp->Pos.y + total_h), pal.border_strong, 0.0f, 0, 2.0f);
+        if (is_aero) {
+            draw_aero_glass_bevel(fg, vp->Pos, ImVec2(vp->Pos.x + total_w, vp->Pos.y + total_h),
+                                  std::round(4.0f * s), false, false);
+        } else {
+            fg->AddRect(vp->Pos, ImVec2(vp->Pos.x + total_w, vp->Pos.y + total_h), pal.border_strong, 0.0f, 0, 2.0f);
+        }
     }
     ImGui::End();
 
@@ -1247,9 +1321,32 @@ void AppWindow::render_frame(double /*dt_sec*/) {
     int fb_w = 0, fb_h = 0;
     SDL_GetWindowSizeInPixels(window_, &fb_w, &fb_h);
     glViewport(0, 0, fb_w, fb_h);
-    ImVec4 clear_col = ImGui::ColorConvertU32ToFloat4(pal.bg_main);
-    glClearColor(clear_col.x, clear_col.y, clear_col.z, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (is_aero) {
+        // Translucent Wayland/OpenGL premultiplied-alpha composite + in-app Kawase frosted glass sheen
+        if (aero_glass_.is_ready()) {
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            aero_glass_.render_backdrop(
+                fb_w, fb_h,
+                state_.aero_tint_preset,
+                state_.aero_glass_opacity,
+                wayland_blur_.has_compositor_blur(),
+                cover_art_gl_tex_,
+                static_cast<float>(state_.anim_time_sec));
+        } else {
+            const AeroTintColor tint = get_aero_tint_preset(state_.aero_tint_preset);
+            const float a = std::clamp(state_.aero_glass_opacity * 0.65f, 0.18f, 0.85f);
+            glClearColor(tint.r * a, tint.g * a, tint.b * a, a);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+    } else {
+        // Solid opaque framebuffer clear for non-Aero themes (zero desktop bleed-through)
+        ImVec4 clear_col = ImGui::ColorConvertU32ToFloat4(pal.bg_main);
+        glClearColor(clear_col.x, clear_col.y, clear_col.z, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     SDL_GL_SwapWindow(window_);
 }
@@ -1267,6 +1364,10 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 p_min = ImGui::GetWindowPos();
     ImVec2 p_max(p_min.x + width, p_min.y + tb_h);
+    const bool is_aero = (state_.theme_id == ThemeId::Windows7Aero);
+    if (is_aero) {
+        draw_aero_glass_bevel(dl, p_min, p_max, 0.0f, true, true);
+    }
 
     ImGui::SetCursorPos(ImVec2(8.0f * s, 3.0f * s));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * s, 0.0f));
@@ -1455,11 +1556,12 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
     }
     ImGui::PopStyleVar(2);
 
-    // Centered Title: xcMusic
+    // Centered Title: xcMusic (with soft Aero text-halo legibility when Aero Glass is active)
     const char* title_str = state_.autodj_enabled ? "xcMusic [AutoDJ Active]" : "xcMusic";
     ImVec2 title_sz = ImGui::CalcTextSize(title_str);
-    dl->AddText(ImVec2(p_min.x + (width - title_sz.x) * 0.5f, p_min.y + (tb_h - title_sz.y) * 0.5f),
-                pal.text_primary, title_str);
+    draw_aero_halo_text(dl,
+                        ImVec2(p_min.x + (width - title_sz.x) * 0.5f, p_min.y + (tb_h - title_sz.y) * 0.5f),
+                        pal.text_primary, title_str, is_aero);
 
     // Right Window Controls: [_] [□] [X]
     ImGui::SetCursorPos(ImVec2(width - 96.0f * s, 3.0f * s));
@@ -1512,6 +1614,9 @@ void AppWindow::render_top_deck(float width, const ThemePalette& pal) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 deck_min = ImGui::GetWindowPos();
     ImVec2 deck_max(deck_min.x + width, deck_min.y + kDeckHeight);
+    if (state_.theme_id == ThemeId::Windows7Aero) {
+        draw_aero_glass_bevel(dl, deck_min, deck_max, 0.0f, false, true);
+    }
 
     // 2A. Transport, Volume & Seek (280px base)
     ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
@@ -1759,14 +1864,14 @@ void AppWindow::render_top_deck_center(float width, float height, const ThemePal
     ImVec2 vis_max(vis_min.x + vis_w, row_bot);
     draw_visualizer_canvas(dl, vis_min, vis_max, state_, pal, state_.mini_vis_mode, 24);
 
-    const char* vis_label = (state_.mini_vis_mode == MiniVisMode::Spectrum)     ? "Spectrum (Click)" :
-                            (state_.mini_vis_mode == MiniVisMode::Oscilloscope) ? "Scope (Click)"    :
-                                                                                  "Spec+Scope (Click)";
+    const char* vis_label = (state_.mini_vis_mode == MiniVisMode::Spectrum) ? "Spectrum (Click)" : "Scope (Click)";
     dl->AddText(ImVec2(vis_min.x + 6.0f * s, vis_min.y + 5.0f * s), pal.text_secondary, vis_label);
 
     ImGui::SetCursorPos(ImVec2(clk_w + 14.0f * s, 42.0f * s));
     if (ImGui::InvisibleButton("##VisModeCycleBtn", ImVec2(vis_w, row_bot - row_top))) {
-        state_.mini_vis_mode = static_cast<MiniVisMode>((static_cast<int>(state_.mini_vis_mode) + 1) % 3);
+        state_.mini_vis_mode = (state_.mini_vis_mode == MiniVisMode::Spectrum)
+                                   ? MiniVisMode::Oscilloscope
+                                   : MiniVisMode::Spectrum;
     }
 
     // 3. Stream Specs Box (110px base)
@@ -1931,21 +2036,62 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
         ImGui::PopStyleVar(2);
 
     } else {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * s, 4.0f * s));
+        const bool is_aero = (state_.theme_id == ThemeId::Windows7Aero);
+        const float btn_h  = std::round((is_aero ? 17.5f : 21.0f) * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * s, std::round(2.0f * s)));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f * s, std::round(1.0f * s)));
         auto theme_btn = [&](const char* name, ThemeId id) {
             ImGui::SetCursorPosX(7.0f * s);
             const bool active = (state_.theme_id == id);
             if (active) ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
-            if (ImGui::Button(name, ImVec2(width - 14.0f * s, 25.0f * s))) {
+            if (active) ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(10, 14, 20, 255));
+            if (ImGui::Button(name, ImVec2(width - 14.0f * s, btn_h))) {
                 state_.theme_id = id;
             }
-            if (active) ImGui::PopStyleColor();
+            if (active) ImGui::PopStyleColor(2);
         };
         theme_btn("1. Classic Dark (Pro Audio)", ThemeId::ClassicDark);
         theme_btn("2. Winamp Retro (Green/Gold)", ThemeId::WinampRetro);
         theme_btn("3. Amber CRT (Studio)", ThemeId::AmberCrt);
         theme_btn("4. Wireframe Light (Prototype)", ThemeId::WireframeLight);
-        ImGui::PopStyleVar();
+        theme_btn("5. Windows 7 Aero (Glass)", ThemeId::Windows7Aero);
+
+        if (is_aero) {
+            ImGui::SetCursorPosX(7.0f * s);
+            const float sw = std::round(14.0f * s);
+            const float sh = std::round(16.0f * s);
+            for (int tp = 0; tp < 5; ++tp) {
+                const AeroTintColor tc = get_aero_tint_preset(tp);
+                ImGui::PushID(tp);
+                ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(tc.r, tc.g, tc.b, 0.92f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(std::min(1.0f, tc.r + 0.14f),
+                                                                     std::min(1.0f, tc.g + 0.14f),
+                                                                     std::min(1.0f, tc.b + 0.14f), 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Border, (state_.aero_tint_preset == tp)
+                                                           ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f)
+                                                           : ImVec4(0.1f, 0.2f, 0.3f, 0.8f));
+                if (ImGui::Button("##AeroTint", ImVec2(sw, sh))) {
+                    state_.aero_tint_preset = tp;
+                }
+                ImGui::PopStyleColor(3);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Aero Glass Tint: %s\nBackdrop Blur: %s",
+                                      tc.name, wayland_blur_.backend_name());
+                }
+                ImGui::PopID();
+                ImGui::SameLine(0.0f, 3.0f * s);
+            }
+            const float slider_w = std::max(44.0f * s, width - 14.0f * s - (5.0f * sw + 15.0f * s));
+            float op_pct = state_.aero_glass_opacity * 100.0f;
+            ImGui::SetNextItemWidth(slider_w);
+            if (ImGui::SliderFloat("##AeroOpacity", &op_pct, 25.0f, 90.0f, "Glass %.0f%%")) {
+                state_.aero_glass_opacity = std::clamp(op_pct * 0.01f, 0.25f, 0.90f);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Aero Glass Opacity (Blur: %s)", wayland_blur_.backend_name());
+            }
+        }
+        ImGui::PopStyleVar(2);
     }
 
     ImGui::EndChild();
@@ -2044,6 +2190,12 @@ void AppWindow::render_workspace(float width, float height, const ThemePalette& 
         // Workspace Mode Switcher Tabs (28px base height)
         ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bg_header);
         ImGui::BeginChild("##WorkspaceTabStrip", ImVec2(left_pane_w, strip_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+        if (state_.theme_id == ThemeId::Windows7Aero) {
+            ImVec2 ts_min = ImGui::GetWindowPos();
+            draw_aero_glass_bevel(ImGui::GetWindowDrawList(), ts_min,
+                                  ImVec2(ts_min.x + left_pane_w, ts_min.y + strip_h),
+                                  0.0f, true, false);
+        }
         ImGui::SetCursorPos(ImVec2(8.0f * s, 3.0f * s));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * s, 0.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s, 3.0f * s));
@@ -4089,31 +4241,59 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
 }
 
 // =============================================================================
-// 3A-3. VISUALIZATIONS WORKSPACE TAB
+// 3A-3. VISUALIZATIONS WORKSPACE TAB (6 Decoupled Classical DSP Studio Modes)
 // =============================================================================
 void AppWindow::render_visualizations_tab(float width, float height, const ThemePalette& pal) {
     ImGui::BeginChild("##FullVisualizations", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImVec2 p0 = ImGui::GetWindowPos();
+    const ImVec2 p0 = ImGui::GetWindowPos();
+    const float s   = state_.ui_scale;
+    const float pad = std::round(10.0f * s);
+    const float bar_h = std::round(34.0f * s);
 
-    ImGui::SetCursorPos(ImVec2(10.0f, 6.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 0.0f));
-    ImGui::AlignTextToFramePadding();
-    ImGui::Text("Mode:");
-    ImGui::SameLine();
-    if (ImGui::Button("64-Band FFT Spectrum")) state_.mini_vis_mode = MiniVisMode::Spectrum;
-    ImGui::SameLine();
-    if (ImGui::Button("Stereo Oscilloscope")) state_.mini_vis_mode = MiniVisMode::Oscilloscope;
-    ImGui::SameLine();
-    if (ImGui::Button("Combined Spectrum + Scope")) state_.mini_vis_mode = MiniVisMode::Both;
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(160.0f);
-    ImGui::SliderFloat("##VisSmooth", &state_.vis_smoothing, 0.2f, 0.95f, "Smoothing: %.2f");
-    ImGui::PopStyleVar();
+    ImGui::SetCursorPos(ImVec2(pad, std::round(6.0f * s)));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(std::round(6.0f * s), 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(7.0f * s), std::round(3.0f * s)));
 
-    ImVec2 canvas_min(p0.x + 10.0f, p0.y + 36.0f);
-    ImVec2 canvas_max(p0.x + width - 10.0f, p0.y + height - 10.0f);
-    draw_visualizer_canvas(dl, canvas_min, canvas_max, state_, pal, state_.mini_vis_mode, 64);
+    auto vis_mode_btn = [&](const char* label, FullVisMode mode) {
+        const bool active = (state_.full_vis_mode == mode);
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+            ImGui::PushStyleColor(ImGuiCol_Text,   IM_COL32(10, 14, 20, 255));
+        }
+        if (ImGui::Button(label)) {
+            state_.full_vis_mode = mode;
+            if (mode == FullVisMode::Spectrogram) {
+                state_.spectrogram_dirty = true;
+            }
+        }
+        if (active) ImGui::PopStyleColor(2);
+    };
+
+    vis_mode_btn("Spectrum",      FullVisMode::Spectrum);
+    ImGui::SameLine();
+    vis_mode_btn("Oscilloscope",  FullVisMode::Oscilloscope);
+    ImGui::SameLine();
+    vis_mode_btn("Circular Beat", FullVisMode::CircularBeat);
+    ImGui::SameLine();
+    vis_mode_btn("Vectorscope",   FullVisMode::Vectorscope);
+    ImGui::SameLine();
+    vis_mode_btn("Spectrogram",   FullVisMode::Spectrogram);
+    ImGui::SameLine();
+    vis_mode_btn("VU / Phase",    FullVisMode::VuPeakPhase);
+
+    ImGui::SameLine();
+    const float rem_w = std::max(88.0f * s, width - ImGui::GetCursorPosX() - pad);
+    ImGui::SetNextItemWidth(std::min(std::round(150.0f * s), rem_w));
+    ImGui::SliderFloat("##VisSmooth", &state_.vis_smoothing, 0.20f, 0.95f, "Smooth: %.2f");
+    ImGui::PopStyleVar(2);
+
+    ImVec2 canvas_min(p0.x + pad, p0.y + bar_h + std::round(2.0f * s));
+    ImVec2 canvas_max(p0.x + width - pad, p0.y + height - pad);
+    ImTextureID spec_tex = (spectrogram_gl_tex_ != 0)
+                               ? static_cast<ImTextureID>(spectrogram_gl_tex_)
+                               : ImTextureID_Invalid;
+    draw_full_visualizer_studio(dl, canvas_min, canvas_max, state_, pal, spec_tex);
 
     ImGui::EndChild();
 }
@@ -5583,12 +5763,19 @@ void AppWindow::shutdown() {
             glDeleteTextures(1, &tex);
             editor_art_gl_tex_ = 0;
         }
+        if (spectrogram_gl_tex_ != 0) {
+            GLuint tex = spectrogram_gl_tex_;
+            glDeleteTextures(1, &tex);
+            spectrogram_gl_tex_ = 0;
+        }
+        aero_glass_.shutdown();
         ImGui_ImplOpenGL3_Shutdown();
         ImGui_ImplSDL3_Shutdown();
         ImGui::DestroyContext();
         SDL_GL_DestroyContext(gl_context_);
         gl_context_ = nullptr;
     }
+    wayland_blur_.shutdown();
     if (window_) {
         SDL_DestroyWindow(window_);
         window_ = nullptr;
@@ -5633,11 +5820,22 @@ bool AppWindow::verify_headless_ui_pass(xcm_eq10_t* eq_ptr, AudioEngine* audio_p
         LibraryNavNode::History
     };
 
-    for (int i = 0; i < 6; ++i) {
-        state_.workspace_tab = (i < 2) ? WorkspaceTab::MediaLibrary : ws_tabs[(i - 1) % 4];
-        state_.library_nav   = (i < 2) ? LibraryNavNode::LocalMedia : nav_nodes[(i - 1) % 4];
+    for (int i = 0; i < 10; ++i) {
+        if (i < 2) {
+            state_.workspace_tab = WorkspaceTab::MediaLibrary;
+            state_.library_nav   = LibraryNavNode::LocalMedia;
+        } else if (i >= 4 && i < 10) {
+            // Exercise all 6 decoupled [Visualizations] studio modes on frames 4..9!
+            state_.workspace_tab = WorkspaceTab::Visualizations;
+            state_.full_vis_mode = static_cast<FullVisMode>(i - 4);
+            state_.mini_vis_mode = static_cast<MiniVisMode>(i % 2);
+        } else {
+            state_.workspace_tab = ws_tabs[(i - 1) % 4];
+            state_.library_nav   = nav_nodes[(i - 1) % 4];
+        }
         state_.top_deck_tab  = td_tabs[i % 3];
-        state_.theme_id      = static_cast<ThemeId>(i % 4);
+        state_.theme_id      = static_cast<ThemeId>(i % 5); // Includes ThemeId::Windows7Aero!
+        state_.aero_tint_preset = i % 5;
         state_.repeat_mode   = static_cast<RepeatMode>(i % 3);
         state_.shuffle_enabled = (i % 2 == 1);
         state_.playlist_collapsed = (i == 5);
@@ -5661,10 +5859,10 @@ bool AppWindow::verify_headless_ui_pass(xcm_eq10_t* eq_ptr, AudioEngine* audio_p
         if (i == 1 || i == 2 || i == 3) {
             state_.transport_play_pause_toggle();
         }
-        apply_imgui_theme(state_.theme_id, state_.ui_scale);
+        apply_imgui_theme(state_.theme_id, state_.ui_scale, state_.aero_tint_preset, state_.aero_glass_opacity);
         state_.tick(1.0 / 60.0);
 
-        ThemePalette pal = get_theme_palette(state_.theme_id);
+        ThemePalette pal = get_theme_palette(state_.theme_id, state_.aero_tint_preset, state_.aero_glass_opacity);
         ImGui::NewFrame();
         handle_keyboard_shortcuts();
 

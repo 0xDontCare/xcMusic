@@ -5,13 +5,32 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 9 (`v0.6.0`) Completed & Released** — Phases `0` through `9` are verified and merged to `main` (`v0.6.0`). Next up: **Phase 10 (`v0.6.1`) — Visualization Studio Expansion & Windows 7 Aero Glass Theme**.
-- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.6.0`).
-- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 28-column persistent table layouts (with full-table auto-fit resizing), aligned submenu placement, Phase 8 Active Queue expansion, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, Phase 9 Mix Pool integrity & subset MIR readiness gating, multi-band MIR waveform & continuous `arousal`/`valence` extraction, Music Squares 2D fuzzy bias planning, MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks.
+- **Current Phase**: **Phase 10 (`v0.6.1`) Completed & Released** — All currently scheduled roadmap phases (`Phase 0` through `Phase 10`, `v0.6.1`) are complete, verified, and merged to `main` (`v0.6.1`). Ready for user testing and planning of subsequent roadmap phases.
+- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.6.1`).
+- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 28-column persistent table layouts (with full-table auto-fit resizing), aligned submenu placement, Phase 8 Active Queue expansion, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, Phase 9 Mix Pool integrity & subset MIR readiness gating, Music Squares 2D fuzzy bias planning, Phase 10 stereo/beat DSP tap, 6-mode Visualization Studio, Windows 7 Aero Glass translucent/blur pipeline, MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks across all 5 themes and 6 studio modes.
 
 ---
 
 ## Session Log
+
+### Session 15 — 2026-11-23: Phase 10 (`v0.6.1`) — Visualization Studio Expansion & Windows 7 Aero Glass Theme
+- **Completed**:
+  1. **Mode Cleanup & Stereo/Beat DSP Tap (`src/dsp/fft_analyzer.*`, `src/audio/audio_engine.*`, `src/ui/ui_state.*`, `src/db/database.*`)**:
+     - Removed `MiniVisMode::Both` (`Combined (Spectrum + Oscilloscope)`) from Top Deck and `[Visualizations]`, migrating any legacy saved `mini_vis_mode = 2` cleanly to `Spectrum`.
+     - Decoupled Top Deck `MiniVisMode` (`Spectrum`, `Oscilloscope`) from `[Visualizations]` studio `FullVisMode` (`Spectrum`, `Oscilloscope`, `CircularBeat`, `Vectorscope`, `Spectrogram`, `VuPeakPhase`) and persisted `full_vis_mode`, `aero_tint_preset`, and `aero_glass_opacity` in `player_session` (with automatic `ALTER TABLE` migrations).
+     - Extended `FftAnalyzer` with separate stereo ring/scope buffers (`scope_left[256]`, `scope_right[256]`) and `VisAudioTelemetry` (stereo `rms_left/right`, `peak_left/right`, normalized Pearson `phase_correlation` in `[-1, +1]`, `bass/mid/high_energy`, and half-wave rectified bass-flux `beat_onset`), wired through `AudioEngine::update_visualizer` into `UiState` with peak-hold meters, beat pulse smoothing, and a 192×64 rolling Waterfall Spectrogram history buffer.
+  2. **6-Mode Classical DSP Visualization Studio (`src/ui/theme.*`, `src/ui/app_window.*`)**:
+     - Implemented `draw_full_visualizer_studio` covering: (1) **64-Band FFT Spectrum** with dB graticule and log frequency axis, (2) **Dual-Trace Stereo Oscilloscope** with upward zero-crossing trigger lock, (3) **Circular Beat Visualizer** (64 radial FFT spokes pulsing on bass/beat transients + optional AutoDJ 4/4 beat-phase arc), (4) **Stereo Vectorscope / Goniometer** (`(R - L, L + R) / sqrt(2)` Lissajous trace with calibrated `M/S/+L/+R` reticle), (5) **Scrolling Waterfall Spectrogram** (GPU `192x64` RGBA texture upload via `update_spectrogram_texture()` + headless DrawList fallback + frequency/dB legends), and (6) **Dual Stereo VU / Peak Meter + Phase Correlation Bar** (`-48..0 dB` segmented meters with peak hold and `[-1, +1]` phase bar).
+  3. **Windows 7 Aero Glass Theme, Wayland Backdrop Blur & OpenGL 3.3 Core Kawase Pipeline (`src/ui/wayland_blur.*`, `src/ui/aero_glass.*`, `src/ui/theme.*`, `src/ui/app_window.*`)**:
+     - Enabled translucent Wayland/OpenGL framebuffer compositing (`SDL_WINDOW_TRANSPARENT` with safe fallback, `SDL_GL_ALPHA_SIZE = 8`, premultiplied-alpha Aero glass composite, and 100% opaque fallback clear when non-Aero themes are active).
+     - Implemented `WaylandBackdropBlur` binding `ext_background_effect_manager_v1` (preferring modern cross-compositor blur when `capabilities` advertises blur) with `org_kde_kwin_blur_manager` fallback via `SDL_PROP_WINDOW_WAYLAND_*` pointers, setting/clearing `wl_surface_set_opaque_region` cleanly on theme switches.
+     - Implemented `AeroGlassRenderer` in OpenGL 3.3 Core with ping-pong FBOs running a 4-iteration **Kawase frosted-glass blur** pass (optionally incorporating soft ambient cover-art refraction) plus a diagonal Aero specular reflection composite shader outputting Wayland-compatible premultiplied alpha.
+     - Added `ThemeId::Windows7Aero` (`5. Windows 7 Aero (Glass)`) in `[Themes]` with 5 selectable Aero tint presets (`Sky`, `Frost`, `Cobalt`, `Graphite`, `Emerald`), live `Glass` opacity tuning (`25%..90%`), glossy pill rounding, double-bevel glass rims (`1px` bright inner highlight + `1px` dark outer rim), diagonal specular light streaks, glossy header reflection splits, and soft text-halo legibility (`draw_aero_halo_text`).
+  4. **Verification & `v0.6.1` Release (`src/main.cpp`, `src/core/version.hpp`, `CMakeLists.txt`, `docs/*`)**:
+     - Added Phase 10 verification checks to `--verify-init` covering stereo `FftAnalyzer` in-phase (`+1.0`), out-of-phase (`-1.0`), and hard-panned L/R metrics, legacy `MiniVisMode::Both` migration, decoupled `FullVisMode` + Aero session persistence, spectrogram/VU progression, Aero translucent vs opaque palette verification, headless `WaylandBackdropBlur` fallback, and full headless Dear ImGui rendering across all 5 themes and 6 studio visualization modes.
+     - Bumped version to `v0.6.1`, verified clean `Release` and `Debug` builds + `--verify-init`, merged `develop` into `main`, and tagged `v0.6.1`.
+- **Immediate Next Steps for Next Session**:
+  1. Gather user testing feedback on `v0.6.0` (AutoDJ overhaul & Music Squares) and `v0.6.1` (Visualization Studio & Windows 7 Aero Glass) and plan the next roadmap phase on `develop`.
 
 ### Session 14 — 2026-11-23: Phase 9 (`v0.6.0`) — AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias
 - **Completed**:

@@ -1,4 +1,5 @@
 #include "ui/theme.hpp"
+#include "ui/aero_glass.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +9,46 @@
 
 namespace xcm {
 
-ThemePalette get_theme_palette(ThemeId id) {
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+
+ImU32 rgba_u8(float r, float g, float b, float a) noexcept {
+    auto clamp255 = [](float v) -> int {
+        return static_cast<int>(std::round(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+    };
+    return IM_COL32(clamp255(r), clamp255(g), clamp255(b), clamp255(a));
+}
+
+ImU32 lerp_col(ImU32 c0, ImU32 c1, float t) noexcept {
+    const float k = std::clamp(t, 0.0f, 1.0f);
+    ImVec4 a = ImGui::ColorConvertU32ToFloat4(c0);
+    ImVec4 b = ImGui::ColorConvertU32ToFloat4(c1);
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(
+        a.x + (b.x - a.x) * k,
+        a.y + (b.y - a.y) * k,
+        a.z + (b.z - a.z) * k,
+        a.w + (b.w - a.w) * k));
+}
+
+ImU32 scale_alpha(ImU32 col, float factor) noexcept {
+    ImVec4 c = ImGui::ColorConvertU32ToFloat4(col);
+    c.w = std::clamp(c.w * factor, 0.0f, 1.0f);
+    return ImGui::ColorConvertFloat4ToU32(c);
+}
+
+float linear_to_db(float lin) noexcept {
+    return 20.0f * std::log10(std::max(1e-5f, lin));
+}
+
+float db_to_meter_norm(float db) noexcept {
+    // Maps [-48 dB .. 0 dB] -> [0.0 .. 1.0]
+    return std::clamp((db + 48.0f) / 48.0f, 0.0f, 1.0f);
+}
+
+} // namespace
+
+ThemePalette get_theme_palette(ThemeId id, int aero_tint_preset, float aero_glass_opacity) {
     switch (id) {
         case ThemeId::WinampRetro:
             return ThemePalette{
@@ -67,6 +107,38 @@ ThemePalette get_theme_palette(ThemeId id) {
                 IM_COL32(210, 45,  45,  255)  // vis_peak
             };
 
+        case ThemeId::Windows7Aero: {
+            const AeroTintColor tint = get_aero_tint_preset(aero_tint_preset);
+            const float op = std::clamp(aero_glass_opacity, 0.25f, 0.90f);
+
+            // Calibrated translucent alpha budget accounting for nested ImGui ChildBg layers
+            // over the premultiplied Kawase glass backdrop so desktop windows/wallpaper remain
+            // genuinely visible across the full 25%..90% Glass Opacity slider range.
+            const float a_main   = std::clamp(op * 0.18f, 0.05f, 0.22f);
+            const float a_panel  = std::clamp(op * 0.15f, 0.04f, 0.16f);
+            const float a_recess = std::clamp(op * 0.48f + 0.12f, 0.24f, 0.58f);
+            const float a_header = std::clamp(op * 0.42f + 0.12f, 0.22f, 0.54f);
+            const float a_active = std::clamp(op * 0.58f + 0.22f, 0.38f, 0.76f);
+
+            return ThemePalette{
+                rgba_u8(tint.r * 0.28f + 0.04f, tint.g * 0.32f + 0.06f, tint.b * 0.38f + 0.09f, a_main),
+                rgba_u8(tint.r * 0.22f + 0.05f, tint.g * 0.28f + 0.08f, tint.b * 0.35f + 0.12f, a_panel),
+                rgba_u8(tint.r * 0.10f + 0.03f, tint.g * 0.14f + 0.05f, tint.b * 0.20f + 0.08f, a_recess),
+                rgba_u8(tint.r * 0.36f + 0.10f, tint.g * 0.44f + 0.14f, tint.b * 0.54f + 0.20f, a_header),
+                rgba_u8(tint.r * 0.48f + 0.16f, tint.g * 0.60f + 0.22f, tint.b * 0.72f + 0.26f, a_active),
+                IM_COL32(16,  38,  64,  228), // border_strong (deep Aero dark glass rim)
+                IM_COL32(205, 236, 255, 138), // border_subtle (bright inner glass highlight)
+                IM_COL32(180, 222, 250, 145), // border_dashed (crystal hairline)
+                IM_COL32(246, 251, 255, 255), // text_primary (crisp luminous white)
+                IM_COL32(208, 230, 248, 248), // text_secondary (frosted silver-sky)
+                IM_COL32(96,  208, 255, 255), // accent_primary (Windows 7 Aero luminous cyan)
+                IM_COL32(78,  232, 184, 255), // accent_secondary (Aero aqua-emerald)
+                IM_COL32(56,  168, 240, 255), // vis_bar_low
+                IM_COL32(150, 238, 255, 255), // vis_bar_high
+                IM_COL32(255, 214, 96,  255)  // vis_peak
+            };
+        }
+
         case ThemeId::ClassicDark:
         default:
             return ThemePalette{
@@ -89,10 +161,11 @@ ThemePalette get_theme_palette(ThemeId id) {
     }
 }
 
-void apply_imgui_theme(ThemeId id, float ui_scale) {
-    ThemePalette pal = get_theme_palette(id);
+void apply_imgui_theme(ThemeId id, float ui_scale, int aero_tint_preset, float aero_glass_opacity) {
+    ThemePalette pal = get_theme_palette(id, aero_tint_preset, aero_glass_opacity);
     ImGuiStyle& style = ImGui::GetStyle();
     const float s = std::clamp(ui_scale, 0.75f, 3.0f);
+    const bool is_aero = (id == ThemeId::Windows7Aero);
 
     style.FontScaleMain     = s;
     style.WindowPadding     = ImVec2(0.0f, 0.0f);
@@ -100,13 +173,13 @@ void apply_imgui_theme(ThemeId id, float ui_scale) {
     style.CellPadding       = ImVec2(std::round(5.0f * s), std::round(3.0f * s));
     style.ItemSpacing       = ImVec2(std::round(5.0f * s), std::round(4.0f * s));
     style.ItemInnerSpacing  = ImVec2(std::round(4.0f * s), std::round(4.0f * s));
-    style.WindowRounding    = 0.0f;
-    style.ChildRounding     = 0.0f;
-    style.FrameRounding     = 1.0f;
-    style.PopupRounding     = 2.0f;
-    style.ScrollbarRounding = 2.0f;
-    style.GrabRounding      = 1.0f;
-    style.TabRounding       = 0.0f;
+    style.WindowRounding    = is_aero ? std::round(4.0f * s) : 0.0f;
+    style.ChildRounding     = is_aero ? std::round(3.0f * s) : 0.0f;
+    style.FrameRounding     = is_aero ? std::round(4.0f * s) : 1.0f;
+    style.PopupRounding     = is_aero ? std::round(5.0f * s) : 2.0f;
+    style.ScrollbarRounding = is_aero ? std::round(5.0f * s) : 2.0f;
+    style.GrabRounding      = is_aero ? std::round(4.0f * s) : 1.0f;
+    style.TabRounding       = is_aero ? std::round(3.0f * s) : 0.0f;
     style.WindowBorderSize  = 1.0f;
     style.ChildBorderSize   = 1.0f;
     style.FrameBorderSize   = 1.0f;
@@ -118,9 +191,13 @@ void apply_imgui_theme(ThemeId id, float ui_scale) {
     };
 
     ImVec4* colors = style.Colors;
-    colors[ImGuiCol_WindowBg]             = to_vec4(pal.bg_main);
+    colors[ImGuiCol_WindowBg]             = is_aero ? ImVec4(0.0f, 0.0f, 0.0f, 0.0f) : to_vec4(pal.bg_main);
     colors[ImGuiCol_ChildBg]              = to_vec4(pal.bg_panel);
-    colors[ImGuiCol_PopupBg]              = to_vec4(pal.bg_panel);
+    colors[ImGuiCol_PopupBg]              = is_aero
+                                                ? ImVec4(to_vec4(pal.bg_recessed).x, to_vec4(pal.bg_recessed).y,
+                                                         to_vec4(pal.bg_recessed).z,
+                                                         std::clamp(aero_glass_opacity * 0.78f + 0.16f, 0.45f, 0.90f))
+                                                : to_vec4(pal.bg_panel);
     colors[ImGuiCol_Border]               = to_vec4(pal.border_subtle);
     colors[ImGuiCol_Text]                 = to_vec4(pal.text_primary);
     colors[ImGuiCol_TextDisabled]         = to_vec4(pal.text_secondary);
@@ -144,7 +221,9 @@ void apply_imgui_theme(ThemeId id, float ui_scale) {
     colors[ImGuiCol_TableBorderStrong]    = to_vec4(pal.border_subtle);
     colors[ImGuiCol_TableBorderLight]     = to_vec4(pal.border_subtle);
     colors[ImGuiCol_TableRowBg]           = ImVec4(0, 0, 0, 0);
-    colors[ImGuiCol_TableRowBgAlt]        = ImVec4(1, 1, 1, (id == ThemeId::WireframeLight) ? 0.03f : 0.02f);
+    colors[ImGuiCol_TableRowBgAlt]        = is_aero
+                                                ? ImVec4(0.85f, 0.94f, 1.0f, 0.05f)
+                                                : ImVec4(1, 1, 1, (id == ThemeId::WireframeLight) ? 0.03f : 0.02f);
 }
 
 bool configure_multilingual_fonts(float base_size_px) {
@@ -157,8 +236,6 @@ bool configure_multilingual_fonts(float base_size_px) {
         return path && fs::exists(path, ec) && fs::is_regular_file(path, ec);
     };
 
-    // 1. Primary Technical Monospace Font (matches UI_prototype.html monospace aesthetic
-    //    and covers Basic/Extended Latin, Central/Eastern European, Cyrillic, Greek, and symbols)
     static const char* kPrimaryCandidates[] = {
         "assets/fonts/primary.ttf",
         "assets/fonts/primary.otf",
@@ -189,9 +266,6 @@ bool configure_multilingual_fonts(float base_size_px) {
         base_font = io.Fonts->AddFontDefault();
     }
 
-    // 2. Merged Fallback Chain (Dynamic on-demand FreeType rasterization for all Unicode planes)
-    //    Covers Extended Latin, Cyrillic, Greek, CJK (Chinese/Japanese/Korean), Arabic, Hebrew,
-    //    Thai, Devanagari, Armenian, Georgian, and technical/musical symbols.
     static const char* kFallbackCandidates[] = {
         "assets/fonts/fallback.ttf",
         "assets/fonts/fallback.ttc",
@@ -247,6 +321,98 @@ void draw_dashed_rect(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max, ImU32 col, flo
     draw_dashed_line(dl, ImVec2(p_min.x, p_max.y), ImVec2(p_min.x, p_min.y), col, dash_len, gap_len);
 }
 
+void draw_aero_glass_bevel(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
+                           float rounding, bool glossy_split, bool diagonal_streaks) {
+    const float w = p_max.x - p_min.x;
+    const float h = p_max.y - p_min.y;
+    if (w < 4.0f || h < 4.0f) return;
+
+    dl->PushClipRect(p_min, p_max, true);
+
+    // Classic Vista/Win7 upper-half glossy highlight split
+    if (glossy_split) {
+        const float mid_y = p_min.y + h * 0.48f;
+        dl->AddRectFilledMultiColor(
+            ImVec2(p_min.x + 1.0f, p_min.y + 1.0f),
+            ImVec2(p_max.x - 1.0f, mid_y),
+            IM_COL32(255, 255, 255, 68),
+            IM_COL32(255, 255, 255, 68),
+            IM_COL32(230, 246, 255, 16),
+            IM_COL32(230, 246, 255, 16));
+        dl->AddLine(ImVec2(p_min.x + 1.0f, mid_y), ImVec2(p_max.x - 1.0f, mid_y),
+                    IM_COL32(255, 255, 255, 24), 1.0f);
+    }
+
+    // Subtle diagonal Aero window-pane specular light streaks
+    if (diagonal_streaks && w > 24.0f && h > 16.0f) {
+        auto add_streak = [&](float x_rel, float width_px, int alpha_val) {
+            const float x0 = p_min.x + w * x_rel;
+            const float slant = h * 0.65f;
+            ImVec2 q[4] = {
+                ImVec2(x0,                     p_min.y),
+                ImVec2(x0 + width_px,          p_min.y),
+                ImVec2(x0 + width_px - slant,  p_max.y),
+                ImVec2(x0 - slant,             p_max.y)
+            };
+            dl->AddConvexPolyFilled(q, 4, IM_COL32(235, 248, 255, alpha_val));
+        };
+        add_streak(0.24f, std::clamp(w * 0.08f, 14.0f, 54.0f), 16);
+        add_streak(0.35f, std::clamp(w * 0.03f,  6.0f, 22.0f), 12);
+        add_streak(0.76f, std::clamp(w * 0.07f, 12.0f, 44.0f), 13);
+    }
+
+    dl->PopClipRect();
+
+    // Authentic Aero Double-Bevel Glass Rim: 1px bright inner highlight + 1px dark outer rim
+    dl->AddRect(ImVec2(p_min.x + 1.0f, p_min.y + 1.0f),
+                ImVec2(p_max.x - 1.0f, p_max.y - 1.0f),
+                IM_COL32(255, 255, 255, 145), std::max(0.0f, rounding - 1.0f), 0, 1.0f);
+    dl->AddRect(p_min, p_max, IM_COL32(14, 32, 52, 215), rounding, 0, 1.0f);
+}
+
+void draw_aero_halo_text(ImDrawList* dl, ImVec2 pos, ImU32 text_col,
+                         const char* text, bool enable_halo) {
+    if (!text || text[0] == '\0') return;
+    if (enable_halo) {
+        // Soft 4-offset dark-crystal legibility halo guarantees contrast over bright OR dark wallpapers
+        const ImU32 halo = IM_COL32(6, 18, 32, 130);
+        dl->AddText(ImVec2(pos.x - 1.0f, pos.y),        halo, text);
+        dl->AddText(ImVec2(pos.x + 1.0f, pos.y),        halo, text);
+        dl->AddText(ImVec2(pos.x,        pos.y - 1.0f), halo, text);
+        dl->AddText(ImVec2(pos.x,        pos.y + 1.0f), halo, text);
+        dl->AddText(ImVec2(pos.x + 1.0f, pos.y + 1.0f), IM_COL32(4, 12, 22, 110), text);
+    }
+    dl->AddText(pos, text_col, text);
+}
+
+ImU32 spectrogram_heatmap_color(float norm_val, ThemeId theme_id) noexcept {
+    const float v = std::clamp(norm_val, 0.0f, 1.0f);
+
+    if (theme_id == ThemeId::AmberCrt) {
+        // Warm studio phosphor amber thermal ramp
+        if (v < 0.25f) return lerp_col(IM_COL32(12, 8, 5, 255),   IM_COL32(78, 34, 8, 255),   v / 0.25f);
+        if (v < 0.55f) return lerp_col(IM_COL32(78, 34, 8, 255),  IM_COL32(215, 110, 14, 255),(v - 0.25f) / 0.30f);
+        if (v < 0.82f) return lerp_col(IM_COL32(215, 110, 14,255),IM_COL32(255, 200, 70, 255),(v - 0.55f) / 0.27f);
+        return lerp_col(IM_COL32(255, 200, 70, 255), IM_COL32(255, 248, 210, 255), (v - 0.82f) / 0.18f);
+    }
+    if (theme_id == ThemeId::WinampRetro) {
+        if (v < 0.25f) return lerp_col(IM_COL32(8, 12, 16, 255),  IM_COL32(10, 82, 46, 255),  v / 0.25f);
+        if (v < 0.60f) return lerp_col(IM_COL32(10, 82, 46, 255), IM_COL32(20, 220, 96, 255), (v - 0.25f) / 0.35f);
+        if (v < 0.85f) return lerp_col(IM_COL32(20, 220, 96, 255),IM_COL32(248, 198, 42, 255),(v - 0.60f) / 0.25f);
+        return lerp_col(IM_COL32(248, 198, 42, 255), IM_COL32(255, 86, 60, 255), (v - 0.85f) / 0.15f);
+    }
+
+    // Perceptual studio spectrogram thermal/cyan-amber ramp (ClassicDark / Aero / Light)
+    if (v < 0.20f) return lerp_col(IM_COL32(10, 14, 24, 255),  IM_COL32(24, 48, 112, 255),  v / 0.20f);
+    if (v < 0.48f) return lerp_col(IM_COL32(24, 48, 112, 255), IM_COL32(28, 172, 214, 255), (v - 0.20f) / 0.28f);
+    if (v < 0.74f) return lerp_col(IM_COL32(28, 172, 214, 255),IM_COL32(98, 232, 152, 255), (v - 0.48f) / 0.26f);
+    if (v < 0.90f) return lerp_col(IM_COL32(98, 232, 152, 255),IM_COL32(255, 200, 66, 255), (v - 0.74f) / 0.16f);
+    return lerp_col(IM_COL32(255, 200, 66, 255), IM_COL32(255, 250, 230, 255), (v - 0.90f) / 0.10f);
+}
+
+// =============================================================================
+// Top Deck Mini-Visualizer (Spectrum or Oscilloscope ONLY; decoupled from Studio)
+// =============================================================================
 void draw_visualizer_canvas(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
                             const UiState& state, const ThemePalette& pal,
                             MiniVisMode mode, int num_bars) {
@@ -260,64 +426,542 @@ void draw_visualizer_canvas(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
     ImVec2 inner_min(p_min.x + 4.0f, p_min.y + 4.0f);
     ImVec2 inner_max(p_max.x - 4.0f, p_max.y - 4.0f);
 
-    // Subtle horizontal dB grid lines
     for (int g = 1; g <= 3; ++g) {
         float y = inner_min.y + (h * g) / 4.0f;
         dl->AddLine(ImVec2(inner_min.x, y), ImVec2(inner_max.x, y),
-                    (pal.border_subtle & 0x00FFFFFF) | 0x44000000, 1.0f);
+                    scale_alpha(pal.border_subtle, 0.30f), 1.0f);
     }
 
-    if (mode == MiniVisMode::Spectrum || mode == MiniVisMode::Both) {
+    if (mode == MiniVisMode::Spectrum) {
         int bars = std::clamp(num_bars, 8, 64);
         float step = w / static_cast<float>(bars);
         float bar_w = std::max(2.0f, step - 2.0f);
 
         for (int i = 0; i < bars; ++i) {
             int src_idx = (i * 64) / bars;
-            float val = state.spectrum_bars[src_idx];
+            float val  = state.spectrum_bars[src_idx];
             float peak = state.spectrum_peaks[src_idx];
 
             float x0 = inner_min.x + i * step;
             float x1 = x0 + bar_w;
-            float y_top = inner_max.y - val * (h - 4.0f);
+            float y_top  = inner_max.y - val  * (h - 4.0f);
             float y_peak = inner_max.y - peak * (h - 4.0f);
 
             dl->AddRectFilledMultiColor(
                 ImVec2(x0, y_top),
                 ImVec2(x1, inner_max.y),
                 pal.vis_bar_high, pal.vis_bar_high,
-                pal.vis_bar_low, pal.vis_bar_low
-            );
+                pal.vis_bar_low, pal.vis_bar_low);
             dl->AddLine(ImVec2(x0, y_peak), ImVec2(x1, y_peak), pal.vis_peak, 1.5f);
         }
-    }
-
-    if (mode == MiniVisMode::Oscilloscope || mode == MiniVisMode::Both) {
+    } else {
         constexpr int kPoints = 128;
         ImVec2 pts[kPoints];
-        float mid_y = (inner_min.y + inner_max.y) * 0.5f;
+        float mid_y  = (inner_min.y + inner_max.y) * 0.5f;
         float half_h = (inner_max.y - inner_min.y) * 0.45f;
 
-        if (state.audio_engine) {
-            for (int i = 0; i < kPoints; ++i) {
-                float t = static_cast<float>(i) / static_cast<float>(kPoints - 1);
-                int src_idx = (i * 255) / (kPoints - 1);
-                float sample = std::clamp(state.scope_samples[src_idx], -1.0f, 1.0f);
-                pts[i] = ImVec2(inner_min.x + t * w, mid_y - sample * half_h);
-            }
-        } else {
-            float amp = (state.playback_status == PlaybackStatus::Playing) ? (h * 0.36f) : (h * 0.03f);
-            for (int i = 0; i < kPoints; ++i) {
-                float t = static_cast<float>(i) / static_cast<float>(kPoints - 1);
-                float phase = static_cast<float>(state.anim_time_sec * 10.0) + t * 12.566f;
-                float wave = 0.65f * std::sin(phase) +
-                             0.25f * std::sin(phase * 2.3f - static_cast<float>(state.anim_time_sec * 4.0)) +
-                             0.10f * std::cos(phase * 5.1f);
-                pts[i] = ImVec2(inner_min.x + t * w, mid_y + wave * amp);
-            }
+        for (int i = 0; i < kPoints; ++i) {
+            float t = static_cast<float>(i) / static_cast<float>(kPoints - 1);
+            int src_idx = (i * 255) / (kPoints - 1);
+            float sample = std::clamp(state.scope_samples[src_idx], -1.0f, 1.0f);
+            pts[i] = ImVec2(inner_min.x + t * w, mid_y - sample * half_h);
         }
         dl->AddPolyline(pts, kPoints, pal.accent_primary, ImDrawFlags_None, 1.6f);
     }
+}
+
+// =============================================================================
+// Full [Visualizations] Studio Renderer (6 Decoupled Classical DSP Modes)
+// =============================================================================
+namespace {
+
+void draw_studio_spectrum(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_max,
+                          const UiState& state, const ThemePalette& pal, float s) {
+    const float axis_l = std::round(36.0f * s);
+    const float axis_b = std::round(18.0f * s);
+    ImVec2 plot_min(inner_min.x + axis_l, inner_min.y + 4.0f * s);
+    ImVec2 plot_max(inner_max.x - 6.0f * s, inner_max.y - axis_b);
+    const float pw = plot_max.x - plot_min.x;
+    const float ph = plot_max.y - plot_min.y;
+    if (pw < 20.0f || ph < 20.0f) return;
+
+    // Horizontal dB graticule lines
+    static constexpr const char* kDbLabels[5] = {"  0", "-12", "-24", "-36", "-48"};
+    for (int g = 0; g < 5; ++g) {
+        float y = plot_min.y + (ph * static_cast<float>(g)) / 4.0f;
+        dl->AddLine(ImVec2(plot_min.x, y), ImVec2(plot_max.x, y),
+                    scale_alpha(pal.border_subtle, 0.35f), 1.0f);
+        dl->AddText(ImVec2(inner_min.x + 2.0f * s, y - ImGui::GetFontSize() * 0.5f),
+                    pal.text_secondary, kDbLabels[g]);
+    }
+
+    // 64 logarithmic FFT bars + floating peak caps
+    const float step  = pw / 64.0f;
+    const float bar_w = std::max(2.0f, step - std::max(1.5f, 2.0f * s));
+    for (int i = 0; i < 64; ++i) {
+        const float val  = std::clamp(state.spectrum_bars[i],  0.0f, 1.0f);
+        const float peak = std::clamp(state.spectrum_peaks[i], 0.0f, 1.0f);
+        const float x0   = plot_min.x + static_cast<float>(i) * step;
+        const float x1   = x0 + bar_w;
+        const float y_top  = plot_max.y - val  * ph;
+        const float y_peak = plot_max.y - peak * ph;
+
+        dl->AddRectFilledMultiColor(
+            ImVec2(x0, y_top), ImVec2(x1, plot_max.y),
+            pal.vis_bar_high, pal.vis_bar_high,
+            pal.vis_bar_low,  pal.vis_bar_low);
+        dl->AddLine(ImVec2(x0, y_peak), ImVec2(x1, y_peak), pal.vis_peak, std::max(1.5f, 1.8f * s));
+    }
+
+    // Frequency scale labels along bottom axis (28 Hz .. 18 kHz log scale)
+    static constexpr const char* kFreqLabels[] = {"32", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"};
+    static constexpr float kFreqHz[] = {32.f, 63.f, 125.f, 250.f, 500.f, 1000.f, 2000.f, 4000.f, 8000.f, 16000.f};
+    const float log_span = std::log(18000.0f / 28.0f);
+    for (int f = 0; f < 10; ++f) {
+        float u = std::clamp(std::log(kFreqHz[f] / 28.0f) / log_span, 0.0f, 1.0f);
+        float fx = plot_min.x + u * pw;
+        dl->AddLine(ImVec2(fx, plot_max.y), ImVec2(fx, plot_max.y + 3.0f * s), pal.border_subtle, 1.0f);
+        ImVec2 sz = ImGui::CalcTextSize(kFreqLabels[f]);
+        dl->AddText(ImVec2(fx - sz.x * 0.5f, plot_max.y + 3.0f * s), pal.text_secondary, kFreqLabels[f]);
+    }
+}
+
+void draw_studio_oscilloscope(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_max,
+                              const UiState& state, const ThemePalette& pal, float s) {
+    const float w = inner_max.x - inner_min.x;
+    const float h = inner_max.y - inner_min.y;
+    if (w < 20.0f || h < 20.0f) return;
+
+    // Oscilloscope graticule
+    for (int g = 1; g < 8; ++g) {
+        float x = inner_min.x + (w * g) / 8.0f;
+        dl->AddLine(ImVec2(x, inner_min.y), ImVec2(x, inner_max.y), scale_alpha(pal.border_subtle, 0.25f), 1.0f);
+    }
+    for (int g = 1; g < 4; ++g) {
+        float y = inner_min.y + (h * g) / 4.0f;
+        dl->AddLine(ImVec2(inner_min.x, y), ImVec2(inner_max.x, y),
+                    scale_alpha(pal.border_subtle, (g == 2) ? 0.55f : 0.25f), 1.0f);
+    }
+
+    // Zero-crossing upward trigger lock over first 96 samples to stabilize periodic waveforms
+    int trig = 0;
+    for (int i = 1; i < 96; ++i) {
+        if (state.scope_left[i - 1] <= 0.0f && state.scope_left[i] > 0.0f) {
+            trig = i;
+            break;
+        }
+    }
+
+    constexpr int kPts = 160;
+    ImVec2 pts_l[kPts];
+    ImVec2 pts_r[kPts];
+    const float mid_y  = (inner_min.y + inner_max.y) * 0.5f;
+    const float half_h = h * 0.44f;
+
+    for (int i = 0; i < kPts; ++i) {
+        const float u  = static_cast<float>(i) / static_cast<float>(kPts - 1);
+        const int   si = std::min(255, trig + i);
+        const float x  = inner_min.x + u * w;
+        pts_l[i] = ImVec2(x, mid_y - std::clamp(state.scope_left[si],  -1.0f, 1.0f) * half_h);
+        pts_r[i] = ImVec2(x, mid_y - std::clamp(state.scope_right[si], -1.0f, 1.0f) * half_h);
+    }
+
+    // Soft glow underlays + crisp dual stereo traces
+    dl->AddPolyline(pts_r, kPts, scale_alpha(pal.accent_secondary, 0.28f), ImDrawFlags_None, 4.5f * s);
+    dl->AddPolyline(pts_l, kPts, scale_alpha(pal.accent_primary,   0.28f), ImDrawFlags_None, 4.5f * s);
+    dl->AddPolyline(pts_r, kPts, pal.accent_secondary, ImDrawFlags_None, 1.8f * s);
+    dl->AddPolyline(pts_l, kPts, pal.accent_primary,   ImDrawFlags_None, 1.8f * s);
+
+    // Channel legend
+    dl->AddText(ImVec2(inner_min.x + 8.0f * s, inner_min.y + 6.0f * s),  pal.accent_primary,   "L Channel");
+    dl->AddText(ImVec2(inner_min.x + 88.0f * s, inner_min.y + 6.0f * s), pal.accent_secondary, "R Channel");
+}
+
+void draw_studio_circular_beat(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_max,
+                               const UiState& state, const ThemePalette& pal, float s) {
+    const float w = inner_max.x - inner_min.x;
+    const float h = inner_max.y - inner_min.y;
+    const float min_dim = std::min(w, h);
+    if (min_dim < 40.0f) return;
+
+    const ImVec2 center((inner_min.x + inner_max.x) * 0.5f, (inner_min.y + inner_max.y) * 0.5f);
+    const float pulse      = std::clamp(state.vis_beat_pulse, 0.0f, 1.0f);
+    const float bass_e     = std::clamp(state.vis_telemetry.bass_energy, 0.0f, 1.0f);
+    const float max_outer  = min_dim * 0.45f;
+    const float base_inner = min_dim * 0.165f;
+    const float inner_r    = base_inner * (1.0f + 0.17f * pulse + 0.08f * bass_e);
+    const float bar_span   = std::max(12.0f, max_outer - inner_r);
+
+    // Subtle concentric polar guide rings + dynamic beat shockwave halo
+    dl->AddCircle(center, max_outer, scale_alpha(pal.border_subtle, 0.30f), 64, 1.0f);
+    dl->AddCircle(center, inner_r + bar_span * 0.5f, scale_alpha(pal.border_subtle, 0.22f), 64, 1.0f);
+    if (pulse > 0.04f) {
+        const float wave_r = inner_r + (1.0f - pulse) * bar_span * 0.92f;
+        dl->AddCircle(center, wave_r, scale_alpha(pal.accent_primary, pulse * 0.45f), 64, 2.2f * s);
+    }
+
+    // 64 radial FFT spokes with smooth angular color interpolation & orbiting peak caps
+    const float spoke_w = std::clamp((2.0f * kPi * inner_r) / 64.0f * 0.62f, 2.0f, 8.0f * s);
+    for (int i = 0; i < 64; ++i) {
+        const float angle = -kPi * 0.5f + (2.0f * kPi * static_cast<float>(i)) / 64.0f;
+        const float ca = std::cos(angle);
+        const float sa = std::sin(angle);
+
+        const float val  = std::clamp(state.spectrum_bars[i],  0.02f, 1.0f);
+        const float peak = std::clamp(state.spectrum_peaks[i], 0.02f, 1.0f);
+        const float r0   = inner_r + 2.0f * s;
+        const float r1   = r0 + val  * bar_span;
+        const float rp   = r0 + peak * bar_span;
+
+        const float band_t = static_cast<float>(i) / 63.0f;
+        ImU32 spoke_col = (band_t < 0.5f)
+                              ? lerp_col(pal.vis_bar_low, pal.accent_primary, band_t * 2.0f)
+                              : lerp_col(pal.accent_primary, pal.vis_bar_high, (band_t - 0.5f) * 2.0f);
+
+        dl->AddLine(ImVec2(center.x + ca * r0, center.y + sa * r0),
+                    ImVec2(center.x + ca * r1, center.y + sa * r1),
+                    spoke_col, spoke_w);
+
+        dl->AddCircleFilled(ImVec2(center.x + ca * rp, center.y + sa * rp),
+                            std::max(1.5f, spoke_w * 0.42f), pal.vis_peak, 8);
+    }
+
+    // Pulsing central bass/beat core disc
+    dl->AddCircleFilled(center, inner_r, scale_alpha(pal.bg_header, 0.88f), 48);
+    dl->AddCircleFilled(center, inner_r * (0.45f + 0.45f * pulse),
+                        scale_alpha(pal.accent_primary, 0.14f + 0.22f * pulse), 48);
+    dl->AddCircle(center, inner_r, lerp_col(pal.accent_primary, pal.vis_peak, pulse * 0.65f), 48, 2.0f * s);
+
+    // Optional AutoDJ 4/4 beat-phase quadrant arc around inner core
+    if (state.autodj_enabled && state.playback_status == PlaybackStatus::Playing) {
+        const uint8_t beat_idx = state.autodj_telemetry.beat_in_bar % 4U;
+        const float a0 = -kPi * 0.5f + static_cast<float>(beat_idx) * (kPi * 0.5f);
+        const float a1 = a0 + (kPi * 0.46f);
+        dl->PathArcTo(center, inner_r - 4.0f * s, a0, a1, 16);
+        dl->PathStroke((beat_idx == 0) ? pal.vis_peak : pal.accent_secondary, 0, 3.0f * s);
+    }
+
+    // Core BPM / Beat Pulse readout
+    const UiTrack* cur = state.current_track();
+    char line1[32];
+    if (cur && cur->bpm > 1.0f) {
+        std::snprintf(line1, sizeof(line1), "%.1f BPM", cur->bpm);
+    } else {
+        std::snprintf(line1, sizeof(line1), "BEAT RING");
+    }
+    char line2[32];
+    std::snprintf(line2, sizeof(line2), "Bass %.0f%%", bass_e * 100.0f);
+    ImVec2 sz1 = ImGui::CalcTextSize(line1);
+    ImVec2 sz2 = ImGui::CalcTextSize(line2);
+    dl->AddText(ImVec2(center.x - sz1.x * 0.5f, center.y - sz1.y - 1.0f * s), pal.text_primary, line1);
+    dl->AddText(ImVec2(center.x - sz2.x * 0.5f, center.y + 2.0f * s),          pal.text_secondary, line2);
+}
+
+void draw_studio_vectorscope(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_max,
+                             const UiState& state, const ThemePalette& pal, float s) {
+    const float w = inner_max.x - inner_min.x;
+    const float h = inner_max.y - inner_min.y;
+    const float radius = std::min(w, h) * 0.43f;
+    if (radius < 20.0f) return;
+
+    const ImVec2 center((inner_min.x + inner_max.x) * 0.5f, (inner_min.y + inner_max.y) * 0.5f);
+
+    // Calibrated Goniometer reticle: 0 dB outer circle, -6 dB inner circle, diamond envelope, M/S & L/R axes
+    dl->AddCircle(center, radius, scale_alpha(pal.border_strong, 0.65f), 64, 1.2f);
+    dl->AddCircle(center, radius * 0.5f, scale_alpha(pal.border_subtle, 0.38f), 48, 1.0f);
+
+    ImVec2 diamond[4] = {
+        ImVec2(center.x,          center.y - radius),
+        ImVec2(center.x + radius, center.y),
+        ImVec2(center.x,          center.y + radius),
+        ImVec2(center.x - radius, center.y)
+    };
+    dl->AddPolyline(diamond, 4, scale_alpha(pal.border_subtle, 0.45f), ImDrawFlags_Closed, 1.0f);
+
+    // Vertical Mono (M) & Horizontal Side (S) axes
+    dl->AddLine(ImVec2(center.x, center.y - radius), ImVec2(center.x, center.y + radius),
+                scale_alpha(pal.border_subtle, 0.40f), 1.0f);
+    dl->AddLine(ImVec2(center.x - radius, center.y), ImVec2(center.x + radius, center.y),
+                scale_alpha(pal.border_subtle, 0.40f), 1.0f);
+
+    // Diagonal +L (-45 deg) and +R (+45 deg) stereo axes
+    const float diag = radius * 0.70710678f;
+    dl->AddLine(ImVec2(center.x - diag, center.y - diag), ImVec2(center.x + diag, center.y + diag),
+                scale_alpha(pal.accent_primary, 0.35f), 1.0f);
+    dl->AddLine(ImVec2(center.x + diag, center.y - diag), ImVec2(center.x - diag, center.y + diag),
+                scale_alpha(pal.accent_secondary, 0.35f), 1.0f);
+
+    dl->AddText(ImVec2(center.x - diag - 18.0f * s, center.y - diag - 14.0f * s), pal.accent_primary,   "+L");
+    dl->AddText(ImVec2(center.x + diag + 4.0f * s,  center.y - diag - 14.0f * s), pal.accent_secondary, "+R");
+    dl->AddText(ImVec2(center.x - 4.0f * s,         center.y - radius - 16.0f * s), pal.text_secondary, "M");
+    dl->AddText(ImVec2(center.x + radius + 6.0f * s,center.y - 6.0f * s),           pal.text_secondary, "S");
+
+    // Plot real-time stereo Lissajous goniometer: x = (R - L)/sqrt(2), y = (L + R)/sqrt(2)
+    constexpr float kInvSqrt2 = 0.70710678f;
+    ImVec2 pts[256];
+    for (int i = 0; i < 256; ++i) {
+        const float l = std::clamp(state.scope_left[i],  -1.0f, 1.0f);
+        const float r = std::clamp(state.scope_right[i], -1.0f, 1.0f);
+        const float gx = (r - l) * kInvSqrt2;
+        const float gy = (l + r) * kInvSqrt2;
+        pts[i] = ImVec2(center.x + gx * radius, center.y - gy * radius);
+    }
+
+    dl->AddPolyline(pts, 256, scale_alpha(pal.accent_secondary, 0.22f), ImDrawFlags_None, 3.2f * s);
+    dl->AddPolyline(pts, 256, scale_alpha(pal.accent_primary,   0.78f), ImDrawFlags_None, 1.4f * s);
+    for (int i = 0; i < 256; i += 2) {
+        dl->AddCircleFilled(pts[i], std::max(1.2f, 1.6f * s), scale_alpha(pal.vis_bar_high, 0.85f), 6);
+    }
+
+    // Bottom corner Stereo Phase & Width telemetry
+    char corr_buf[64];
+    std::snprintf(corr_buf, sizeof(corr_buf), "Phase: %+.2f", state.vu_phase_corr);
+    dl->AddText(ImVec2(inner_min.x + 8.0f * s, inner_max.y - 18.0f * s),
+                (state.vu_phase_corr < 0.0f) ? pal.vis_peak : pal.accent_secondary, corr_buf);
+}
+
+void draw_studio_spectrogram(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_max,
+                             const UiState& state, const ThemePalette& pal,
+                             ImTextureID spectrogram_tex, float s) {
+    const float axis_l  = std::round(40.0f * s);
+    const float legend_r = std::round(46.0f * s);
+    ImVec2 plot_min(inner_min.x + axis_l, inner_min.y + 6.0f * s);
+    ImVec2 plot_max(inner_max.x - legend_r, inner_max.y - 10.0f * s);
+    const float pw = plot_max.x - plot_min.x;
+    const float ph = plot_max.y - plot_min.y;
+    if (pw < 20.0f || ph < 20.0f) return;
+
+    if (spectrogram_tex != ImTextureID_Invalid) {
+        // Silky single-quad GPU heatmap rendering (UV y=0 top -> 18 kHz, y=1 bottom -> 28 Hz)
+        dl->AddImage(spectrogram_tex, plot_min, plot_max);
+    } else if (state.spectrogram_history.size() == static_cast<size_t>(UiState::kSpectrogramCols * 64)) {
+        // Decimated CPU DrawList fallback for headless verification without GL textures
+        constexpr int kDrawCols = 64;
+        constexpr int kDrawRows = 32;
+        const float cw = pw / static_cast<float>(kDrawCols);
+        const float ch = ph / static_cast<float>(kDrawRows);
+        for (int c = 0; c < kDrawCols; ++c) {
+            int hist_col = (state.spectrogram_write_col +
+                            (c * UiState::kSpectrogramCols) / kDrawCols) % UiState::kSpectrogramCols;
+            const float* col_ptr = &state.spectrogram_history[static_cast<size_t>(hist_col) * 64];
+            for (int r = 0; r < kDrawRows; ++r) {
+                int band = 63 - (r * 64) / kDrawRows;
+                ImU32 col = spectrogram_heatmap_color(col_ptr[band], state.theme_id);
+                dl->AddRectFilled(
+                    ImVec2(plot_min.x + c * cw, plot_min.y + r * ch),
+                    ImVec2(plot_min.x + (c + 1) * cw + 0.5f, plot_min.y + (r + 1) * ch + 0.5f),
+                    col);
+            }
+        }
+    }
+    dl->AddRect(plot_min, plot_max, pal.border_subtle);
+
+    // Logarithmic frequency axis labels on left
+    static constexpr const char* kFreqLabels[] = {"16k", "8k", "4k", "2k", "1k", "500", "250", "125", "63", "32"};
+    static constexpr float kFreqHz[] = {16000.f, 8000.f, 4000.f, 2000.f, 1000.f, 500.f, 250.f, 125.f, 63.f, 32.f};
+    const float log_span = std::log(18000.0f / 28.0f);
+    for (int f = 0; f < 10; ++f) {
+        float u = std::clamp(std::log(kFreqHz[f] / 28.0f) / log_span, 0.0f, 1.0f);
+        float y = plot_max.y - u * ph;
+        dl->AddLine(ImVec2(plot_min.x - 3.0f * s, y), ImVec2(plot_min.x, y), pal.border_subtle, 1.0f);
+        dl->AddText(ImVec2(inner_min.x + 3.0f * s, y - ImGui::GetFontSize() * 0.5f),
+                    pal.text_secondary, kFreqLabels[f]);
+    }
+
+    // Color scale bar legend on right
+    const float leg_x0 = plot_max.x + 8.0f * s;
+    const float leg_w  = std::round(12.0f * s);
+    constexpr int kSteps = 24;
+    for (int k = 0; k < kSteps; ++k) {
+        float v_hi = 1.0f - static_cast<float>(k) / static_cast<float>(kSteps);
+        float v_lo = 1.0f - static_cast<float>(k + 1) / static_cast<float>(kSteps);
+        float y0   = plot_min.y + (ph * static_cast<float>(k)) / static_cast<float>(kSteps);
+        float y1   = plot_min.y + (ph * static_cast<float>(k + 1)) / static_cast<float>(kSteps);
+        ImU32 c_hi = spectrogram_heatmap_color(v_hi, state.theme_id);
+        ImU32 c_lo = spectrogram_heatmap_color(v_lo, state.theme_id);
+        dl->AddRectFilledMultiColor(ImVec2(leg_x0, y0), ImVec2(leg_x0 + leg_w, y1), c_hi, c_hi, c_lo, c_lo);
+    }
+    dl->AddRect(ImVec2(leg_x0, plot_min.y), ImVec2(leg_x0 + leg_w, plot_max.y), pal.border_subtle);
+    dl->AddText(ImVec2(leg_x0 + leg_w + 3.0f * s, plot_min.y), pal.text_secondary, "0");
+    dl->AddText(ImVec2(leg_x0 + leg_w + 3.0f * s, (plot_min.y + plot_max.y) * 0.5f - 6.0f * s), pal.text_secondary, "-29");
+    dl->AddText(ImVec2(leg_x0 + leg_w + 3.0f * s, plot_max.y - ImGui::GetFontSize()), pal.text_secondary, "-58");
+}
+
+void draw_studio_vu_peak_phase(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_max,
+                               const UiState& state, const ThemePalette& pal, float s) {
+    const float pad = std::round(14.0f * s);
+    const float x0  = inner_min.x + pad;
+    const float x1  = inner_max.x - pad;
+    const float w   = x1 - x0;
+    const float h   = inner_max.y - inner_min.y;
+    if (w < 60.0f || h < 60.0f) return;
+
+    const float cy = (inner_min.y + inner_max.y) * 0.5f;
+    const float block_h = std::min(h - pad * 2.0f, std::round(210.0f * s));
+    const float top_y   = cy - block_h * 0.5f;
+
+    const float lbl_w = std::round(42.0f * s);
+    const float val_w = std::round(108.0f * s);
+    const float bar_x0 = x0 + lbl_w;
+    const float bar_x1 = std::max(bar_x0 + 40.0f * s, x1 - val_w);
+    const float bar_w  = bar_x1 - bar_x0;
+    const float bar_h  = std::round(28.0f * s);
+
+    // dBFS Scale ticks above Left meter
+    static constexpr float kDbTicks[] = {-48.f, -36.f, -24.f, -18.f, -12.f, -6.f, -3.f, 0.f};
+    static constexpr const char* kDbTickLbl[] = {"-48", "-36", "-24", "-18", "-12", "-6", "-3", "0dB"};
+    const float scale_y = top_y;
+    for (int t = 0; t < 8; ++t) {
+        float u = db_to_meter_norm(kDbTicks[t]);
+        float tx = bar_x0 + u * bar_w;
+        dl->AddLine(ImVec2(tx, scale_y + 14.0f * s), ImVec2(tx, scale_y + 18.0f * s), pal.border_strong, 1.0f);
+        ImVec2 sz = ImGui::CalcTextSize(kDbTickLbl[t]);
+        dl->AddText(ImVec2(std::clamp(tx - sz.x * 0.5f, bar_x0, bar_x1 - sz.x), scale_y),
+                    (kDbTicks[t] >= -3.0f) ? IM_COL32(255, 92, 78, 255) : pal.text_secondary,
+                    kDbTickLbl[t]);
+    }
+
+    auto draw_segmented_meter = [&](const char* ch_lbl, float rms_lin, float peak_lin, float hold_lin, float y0) {
+        const float rms_db  = linear_to_db(rms_lin);
+        const float peak_db = linear_to_db(peak_lin);
+        const float hold_db = linear_to_db(hold_lin);
+        const float rms_n   = db_to_meter_norm(rms_db);
+        const float peak_n  = db_to_meter_norm(peak_db);
+        const float hold_n  = db_to_meter_norm(hold_db);
+
+        dl->AddText(ImVec2(x0, y0 + (bar_h - ImGui::GetFontSize()) * 0.5f), pal.text_primary, ch_lbl);
+        dl->AddRectFilled(ImVec2(bar_x0, y0), ImVec2(bar_x1, y0 + bar_h), pal.bg_main, 2.0f * s);
+        dl->AddRect(ImVec2(bar_x0, y0), ImVec2(bar_x1, y0 + bar_h), pal.border_subtle, 2.0f * s);
+
+        constexpr int kSegs = 48;
+        const float seg_step = (bar_w - 6.0f * s) / static_cast<float>(kSegs);
+        const float seg_w    = std::max(2.0f, seg_step - 2.0f);
+        const int   rms_idx  = static_cast<int>(std::round(rms_n  * kSegs));
+        const int   peak_idx = static_cast<int>(std::round(peak_n * kSegs));
+        const int   hold_idx = static_cast<int>(std::round(hold_n * kSegs)) - 1;
+
+        for (int k = 0; k < kSegs; ++k) {
+            const float u  = (static_cast<float>(k) + 0.5f) / static_cast<float>(kSegs);
+            const float db = -48.0f + u * 48.0f;
+            ImU32 seg_col = (db >= -3.0f)
+                                ? IM_COL32(248, 72, 64, 255)   // Red clip zone
+                                : ((db >= -12.0f)
+                                       ? IM_COL32(250, 194, 48, 255) // Amber headroom zone
+                                       : pal.accent_secondary);       // Nominal green/aqua zone
+
+            const float sx0 = bar_x0 + 3.0f * s + static_cast<float>(k) * seg_step;
+            const float sy0 = y0 + 3.0f * s;
+            const float sy1 = y0 + bar_h - 3.0f * s;
+
+            if (k < rms_idx) {
+                dl->AddRectFilled(ImVec2(sx0, sy0), ImVec2(sx0 + seg_w, sy1), seg_col, 1.0f);
+            } else if (k < peak_idx) {
+                dl->AddRectFilled(ImVec2(sx0, sy0), ImVec2(sx0 + seg_w, sy1), scale_alpha(seg_col, 0.55f), 1.0f);
+            } else if (k == hold_idx && hold_lin > 1e-4f) {
+                dl->AddRectFilled(ImVec2(sx0, sy0), ImVec2(sx0 + seg_w, sy1), pal.vis_peak, 1.0f);
+            } else {
+                dl->AddRectFilled(ImVec2(sx0, sy0), ImVec2(sx0 + seg_w, sy1), scale_alpha(seg_col, 0.11f), 1.0f);
+            }
+        }
+
+        char db_buf[64];
+        if (hold_lin > 1e-4f) {
+            std::snprintf(db_buf, sizeof(db_buf), "%+5.1f / %+5.1f", rms_db, hold_db);
+        } else {
+            std::snprintf(db_buf, sizeof(db_buf), " -inf /  -inf");
+        }
+        dl->AddText(ImVec2(bar_x1 + 8.0f * s, y0 + (bar_h - ImGui::GetFontSize()) * 0.5f),
+                    (hold_db >= -1.0f) ? IM_COL32(255, 92, 78, 255) : pal.text_secondary, db_buf);
+    };
+
+    const float left_y  = top_y + std::round(22.0f * s);
+    const float right_y = left_y + bar_h + std::round(12.0f * s);
+    draw_segmented_meter("LEFT",  state.vu_rms_left,  state.vu_peak_left,  state.vu_peak_hold_left,  left_y);
+    draw_segmented_meter("RIGHT", state.vu_rms_right, state.vu_peak_right, state.vu_peak_hold_right, right_y);
+
+    // Phase Correlation Meter (-1.0 <-> 0.0 <-> +1.0)
+    const float ph_hdr_y = right_y + bar_h + std::round(24.0f * s);
+    const float ph_bar_y = ph_hdr_y + std::round(18.0f * s);
+    const float ph_bar_h = std::round(22.0f * s);
+
+    dl->AddText(ImVec2(x0, ph_hdr_y), pal.text_primary, "Stereo Phase Correlation");
+    char ph_val[64];
+    std::snprintf(ph_val, sizeof(ph_val), "%+.2f (%s)",
+                  state.vu_phase_corr,
+                  (state.vu_phase_corr >= 0.35f) ? "Mono-Safe"
+                  : ((state.vu_phase_corr >= 0.0f) ? "Wide Stereo" : "Out-of-Phase"));
+    ImVec2 pv_sz = ImGui::CalcTextSize(ph_val);
+    dl->AddText(ImVec2(bar_x1 - pv_sz.x, ph_hdr_y),
+                (state.vu_phase_corr < 0.0f) ? IM_COL32(248, 86, 72, 255) : pal.accent_secondary, ph_val);
+
+    dl->AddRectFilled(ImVec2(bar_x0, ph_bar_y), ImVec2(bar_x1, ph_bar_y + ph_bar_h), pal.bg_main, 2.0f * s);
+    const float mid_x = (bar_x0 + bar_x1) * 0.5f;
+    // Left half (-1..0) subtle red warning tint, Right half (0..+1) subtle emerald tint
+    dl->AddRectFilled(ImVec2(bar_x0 + 1.0f, ph_bar_y + 1.0f), ImVec2(mid_x, ph_bar_y + ph_bar_h - 1.0f),
+                      IM_COL32(220, 60, 55, 28));
+    dl->AddRectFilled(ImVec2(mid_x, ph_bar_y + 1.0f), ImVec2(bar_x1 - 1.0f, ph_bar_y + ph_bar_h - 1.0f),
+                      scale_alpha(pal.accent_secondary, 0.12f));
+
+    const float corr = std::clamp(state.vu_phase_corr, -1.0f, 1.0f);
+    const float ind_x = mid_x + corr * (bar_w * 0.5f);
+    ImU32 ind_col = (corr < 0.0f) ? IM_COL32(248, 76, 68, 255) : pal.accent_secondary;
+    dl->AddRectFilled(ImVec2(std::min(mid_x, ind_x), ph_bar_y + 3.0f * s),
+                      ImVec2(std::max(mid_x, ind_x), ph_bar_y + ph_bar_h - 3.0f * s),
+                      scale_alpha(ind_col, 0.72f), 1.5f * s);
+    dl->AddLine(ImVec2(mid_x, ph_bar_y), ImVec2(mid_x, ph_bar_y + ph_bar_h), pal.border_strong, 1.5f);
+    dl->AddRectFilled(ImVec2(ind_x - 3.0f * s, ph_bar_y + 1.0f),
+                      ImVec2(ind_x + 3.0f * s, ph_bar_y + ph_bar_h - 1.0f),
+                      pal.text_primary, 1.5f * s);
+    dl->AddRect(ImVec2(bar_x0, ph_bar_y), ImVec2(bar_x1, ph_bar_y + ph_bar_h), pal.border_subtle, 2.0f * s);
+
+    const float lbl_y = ph_bar_y + ph_bar_h + 4.0f * s;
+    dl->AddText(ImVec2(bar_x0, lbl_y), IM_COL32(248, 92, 80, 255), "-1.0");
+    dl->AddText(ImVec2(mid_x - 10.0f * s, lbl_y), pal.text_secondary, "0.0");
+    dl->AddText(ImVec2(bar_x1 - 28.0f * s, lbl_y), pal.accent_secondary, "+1.0");
+}
+
+} // namespace
+
+void draw_full_visualizer_studio(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
+                                 const UiState& state, const ThemePalette& pal,
+                                 ImTextureID spectrogram_tex) {
+    const float s = state.ui_scale;
+    dl->AddRectFilled(p_min, p_max, pal.bg_recessed);
+    if (state.theme_id == ThemeId::Windows7Aero) {
+        draw_aero_glass_bevel(dl, p_min, p_max, 3.0f * s, false, false);
+    } else {
+        draw_dashed_rect(dl, p_min, p_max, pal.border_dashed);
+    }
+
+    ImVec2 inner_min(p_min.x + 6.0f * s, p_min.y + 6.0f * s);
+    ImVec2 inner_max(p_max.x - 6.0f * s, p_max.y - 6.0f * s);
+    if (inner_max.x <= inner_min.x + 12.0f || inner_max.y <= inner_min.y + 12.0f) return;
+
+    dl->PushClipRect(inner_min, inner_max, true);
+    switch (state.full_vis_mode) {
+        case FullVisMode::Spectrum:
+            draw_studio_spectrum(dl, inner_min, inner_max, state, pal, s);
+            break;
+        case FullVisMode::Oscilloscope:
+            draw_studio_oscilloscope(dl, inner_min, inner_max, state, pal, s);
+            break;
+        case FullVisMode::CircularBeat:
+            draw_studio_circular_beat(dl, inner_min, inner_max, state, pal, s);
+            break;
+        case FullVisMode::Vectorscope:
+            draw_studio_vectorscope(dl, inner_min, inner_max, state, pal, s);
+            break;
+        case FullVisMode::Spectrogram:
+            draw_studio_spectrogram(dl, inner_min, inner_max, state, pal, spectrogram_tex, s);
+            break;
+        case FullVisMode::VuPeakPhase:
+            draw_studio_vu_peak_phase(dl, inner_min, inner_max, state, pal, s);
+            break;
+        default:
+            draw_studio_spectrum(dl, inner_min, inner_max, state, pal, s);
+            break;
+    }
+    dl->PopClipRect();
 }
 
 void draw_album_art_box(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
@@ -337,14 +981,12 @@ void draw_album_art_box(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
     ImVec2 center((p_min.x + p_max.x) * 0.5f, (p_min.y + p_max.y) * 0.5f);
     float radius = std::min(p_max.x - p_min.x, p_max.y - p_min.y) * 0.36f;
 
-    // Vinyl / CD disc rings
     dl->AddCircleFilled(center, radius, pal.bg_header, 36);
     dl->AddCircle(center, radius, pal.border_strong, 36, 1.5f);
     dl->AddCircle(center, radius * 0.72f, pal.border_subtle, 32, 1.0f);
     dl->AddCircleFilled(center, radius * 0.32f, pal.accent_primary, 24);
     dl->AddCircleFilled(center, radius * 0.10f, pal.bg_recessed, 16);
 
-    // Animated groove reflection marker
     float angle = is_playing ? static_cast<float>(anim_time * 1.8) : 0.6f;
     ImVec2 ray_a(center.x + std::cos(angle) * radius * 0.38f,
                  center.y + std::sin(angle) * radius * 0.38f);

@@ -455,7 +455,10 @@ bool DatabaseManager::initialize_schema() {
             autodj_source_idx      INTEGER NOT NULL DEFAULT 0,
             music_square_valence   REAL NOT NULL DEFAULT 0.5,
             music_square_arousal   REAL NOT NULL DEFAULT 0.5,
-            music_square_sharpness REAL NOT NULL DEFAULT 0.35
+            music_square_sharpness REAL NOT NULL DEFAULT 0.35,
+            full_vis_mode          INTEGER NOT NULL DEFAULT 0,
+            aero_tint_preset       INTEGER NOT NULL DEFAULT 0,
+            aero_glass_opacity     REAL NOT NULL DEFAULT 0.62
         );
 
         CREATE TABLE IF NOT EXISTS session_queue (
@@ -526,6 +529,12 @@ bool DatabaseManager::initialize_schema() {
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN music_square_arousal REAL NOT NULL DEFAULT 0.5;",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN music_square_sharpness REAL NOT NULL DEFAULT 0.35;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN full_vis_mode INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN aero_tint_preset INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN aero_glass_opacity REAL NOT NULL DEFAULT 0.62;",
                  nullptr, nullptr, nullptr);
     // Note (Phase 9): Never force automatic MIR re-analysis on mir_version bumps;
     // per-track mir_version freshness is tracked and gated per selected Mix Pool subset.
@@ -1847,7 +1856,8 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled,
             close_to_tray, ui_scale_mode, table_column_mask,
             tracks_table_layout, artists_table_layout, albums_table_layout,
-            autodj_source_idx, music_square_valence, music_square_arousal, music_square_sharpness
+            autodj_source_idx, music_square_valence, music_square_arousal, music_square_sharpness,
+            full_vis_mode, aero_tint_preset, aero_glass_opacity
         ) VALUES (
             1,
             ?1, ?2, ?3,
@@ -1859,7 +1869,8 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             ?21, ?22, ?23,
             ?24, ?25, ?26, ?27, ?28, ?29, ?30,
             ?31, ?32, ?33,
-            ?34, ?35, ?36, ?37
+            ?34, ?35, ?36, ?37,
+            ?38, ?39, ?40
         );
     )SQL";
 
@@ -1907,6 +1918,9 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
     sqlite3_bind_double(stmt, 35, static_cast<double>(state.music_square_valence));
     sqlite3_bind_double(stmt, 36, static_cast<double>(state.music_square_arousal));
     sqlite3_bind_double(stmt, 37, static_cast<double>(state.music_square_sharpness));
+    sqlite3_bind_int(stmt,    38, state.full_vis_mode);
+    sqlite3_bind_int(stmt,    39, state.aero_tint_preset);
+    sqlite3_bind_double(stmt, 40, static_cast<double>(state.aero_glass_opacity));
 
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
@@ -1973,7 +1987,10 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
             COALESCE(autodj_source_idx, 0),
             COALESCE(music_square_valence, 0.5),
             COALESCE(music_square_arousal, 0.5),
-            COALESCE(music_square_sharpness, 0.35)
+            COALESCE(music_square_sharpness, 0.35),
+            COALESCE(full_vis_mode, 0),
+            COALESCE(aero_tint_preset, 0),
+            COALESCE(aero_glass_opacity, 0.62)
         FROM player_session
         WHERE session_id = 1;
     )SQL";
@@ -2031,6 +2048,9 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
     out_state.music_square_valence   = static_cast<float>(sqlite3_column_double(stmt, 34));
     out_state.music_square_arousal   = static_cast<float>(sqlite3_column_double(stmt, 35));
     out_state.music_square_sharpness = static_cast<float>(sqlite3_column_double(stmt, 36));
+    out_state.full_vis_mode          = sqlite3_column_int(stmt, 37);
+    out_state.aero_tint_preset       = sqlite3_column_int(stmt, 38);
+    out_state.aero_glass_opacity     = static_cast<float>(sqlite3_column_double(stmt, 39));
 
     sqlite3_finalize(stmt);
 

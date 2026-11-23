@@ -182,16 +182,16 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 10 (`v0.6.1`): Visualization Studio Expansion & Windows 7 Aero Glass Theme
-- [ ] **1. Mode Cleanup & Stereo/Beat DSP Tap (`src/dsp/fft_analyzer.*`, `src/ui/ui_state.*`, `src/ui/theme.cpp`)**:
-  - [ ] Remove the `Combined (Spectrum + Oscilloscope)` (`MiniVisMode::Both`) option from Top Deck and `[Visualizations]`.
-  - [ ] Decouple Top Deck mini-visualizer modes (`MiniVisMode`) from `[Visualizations]` studio modes (`FullVisMode`) and extend `FftAnalyzer` to expose real stereo Left/Right scope buffers (`scope_left[256]`, `scope_right[256]`) and sub-band beat/onset energy telemetry.
-- [ ] **2. New Classical DSP Visualizations (`src/ui/app_window.cpp`, `src/ui/theme.cpp`)**:
-  - [ ] **Circular Beat Visualizer**: Radial 64-band FFT ring pulsing dynamically on bass/beat transients and optional AutoDJ beat phase.
-  - [ ] **Stereo Vectorscope (Goniometer)**: Real-time Lissajous `(L - R, L + R)` phase/stereo-width scope using stereo PCM from `FftAnalyzer`.
-  - [ ] **Scrolling Waterfall Spectrogram**: Time-frequency heatmap rolling buffer across the 64 logarithmic FFT bands.
-  - [ ] **Dual Stereo VU / Peak Meter + Phase Correlation Bar**: Classic segmented stereo level meters with peak hold and `[-1, +1]` phase correlation indicator.
-- [ ] **3. Windows 7 Aero Glass Theme (`src/ui/app_window.cpp`, `src/ui/theme.*`, `src/ui/ui_state.*`)**:
-  - [ ] Enable true translucent Wayland/OpenGL framebuffer compositing (`SDL_WINDOW_TRANSPARENT`, `SDL_GL_ALPHA_SIZE = 8`, premultiplied-alpha `glClearColor` + opaque fallback when non-Aero themes are active) so desktop/background windows show cleanly behind glass surfaces.
-  - [ ] Integrate optional Wayland compositor backdrop blur (`ext_background_effect_v1` / `org_kde_kwin_blur` via `SDL_PROP_WINDOW_WAYLAND_*` pointers when advertised by the compositor), plus an OpenGL 3.3 Core in-app frosted-glass blur / specular sheen pass (`Kawase` blur FBO for internal glass panes/popups) so glass surfaces remain cohesive on compositors without native client-blur protocols.
-  - [ ] Add `ThemeId::Windows7Aero` (`5. Windows 7 Aero (Glass)` in `[Themes]` with glass tint/opacity tuning) featuring Aero double-bevel glass rims (`1px` bright inner highlight + `1px` dark outer rim), diagonal specular light streaks, glossy pill buttons/headers, and soft text-halo legibility over bright or dark wallpapers.
-- [ ] **Release `v0.6.1` Checkpoint**: Bump `version.hpp` to `v0.6.1`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+- [x] **1. Mode Cleanup & Stereo/Beat DSP Tap (`src/dsp/fft_analyzer.*`, `src/ui/ui_state.*`, `src/ui/theme.cpp`)**:
+  - [x] Remove the `Combined (Spectrum + Oscilloscope)` (`MiniVisMode::Both`) option from Top Deck and `[Visualizations]`.
+  - [x] Decouple Top Deck mini-visualizer modes (`MiniVisMode`) from `[Visualizations]` studio modes (`FullVisMode`) and extend `FftAnalyzer` to expose real stereo Left/Right scope buffers (`scope_left[256]`, `scope_right[256]`) and sub-band beat/onset energy telemetry.
+- [x] **2. New Classical DSP Visualizations (`src/ui/app_window.cpp`, `src/ui/theme.cpp`)**:
+  - [x] **Circular Beat Visualizer**: Radial 64-band FFT ring pulsing dynamically on bass/beat transients and optional AutoDJ beat phase.
+  - [x] **Stereo Vectorscope (Goniometer)**: Real-time Lissajous `(L - R, L + R)` phase/stereo-width scope using stereo PCM from `FftAnalyzer`.
+  - [x] **Scrolling Waterfall Spectrogram**: Time-frequency heatmap rolling buffer across the 64 logarithmic FFT bands.
+  - [x] **Dual Stereo VU / Peak Meter + Phase Correlation Bar**: Classic segmented stereo level meters with peak hold and `[-1, +1]` phase correlation indicator.
+- [x] **3. Windows 7 Aero Glass Theme (`src/ui/app_window.cpp`, `src/ui/theme.*`, `src/ui/ui_state.*`)**:
+  - [x] Enable true translucent Wayland/OpenGL framebuffer compositing (`SDL_WINDOW_TRANSPARENT`, `SDL_GL_ALPHA_SIZE = 8`, premultiplied-alpha `glClearColor` + opaque fallback when non-Aero themes are active) so desktop/background windows show cleanly behind glass surfaces.
+  - [x] Integrate optional Wayland compositor backdrop blur (`ext_background_effect_v1` / `org_kde_kwin_blur` via `SDL_PROP_WINDOW_WAYLAND_*` pointers when advertised by the compositor), plus an OpenGL 3.3 Core in-app frosted-glass blur / specular sheen pass (`Kawase` blur FBO for internal glass panes/popups) so glass surfaces remain cohesive on compositors without native client-blur protocols.
+  - [x] Add `ThemeId::Windows7Aero` (`5. Windows 7 Aero (Glass)` in `[Themes]` with glass tint/opacity tuning) featuring Aero double-bevel glass rims (`1px` bright inner highlight + `1px` dark outer rim), diagonal specular light streaks, glossy pill buttons/headers, and soft text-halo legibility over bright or dark wallpapers.
+- [x] **Release `v0.6.1` Checkpoint**: Bump `version.hpp` to `v0.6.1`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.

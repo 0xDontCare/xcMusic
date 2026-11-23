@@ -51,7 +51,7 @@ flowchart LR
 ```
 
 1. **Main UI & Window Thread (`src/ui/`, `src/mpris/`)**:
-   - Drives the `SDL3` Wayland event loop, OpenGL 3.3 rendering context, `Dear ImGui` interface, system tray icon (`SDL_Tray` / `StatusNotifierItem`), and non-blocking `sd-bus` polling (`sd_bus_process`) for MPRIS2 commands.
+   - Drives the `SDL3` Wayland event loop (`SDL_WINDOW_TRANSPARENT` + `SDL_GL_ALPHA_SIZE = 8` for premultiplied-alpha translucent compositing in `Windows 7 Aero` Glass mode, falling back cleanly to 100% opaque clears for non-Aero themes), OpenGL 3.3 Core rendering context (including the in-app 4-pass Kawase frosted-glass FBO blur & diagonal specular sheen pipeline in `AeroGlassRenderer`), optional Wayland compositor backdrop blur (`WaylandBackdropBlur` binding `ext_background_effect_manager_v1` or `org_kde_kwin_blur_manager` via `SDL_PROP_WINDOW_WAYLAND_*`), `Dear ImGui` interface, system tray icon (`StatusNotifierItem` / `DBusMenu`), and non-blocking `sd-bus` polling (`sd_bus_process`) for MPRIS2 commands.
    - Supports **Close-to-Tray (Background Minimization)**: when enabled in settings, pressing `[X]` hides the `SDL_Window` (`SDL_HideWindow`) and suspends OpenGL frame rendering while keeping the event/state loop, `AudioEngine`, AutoDJ planner, tray menu, and MPRIS2 D-Bus service running until the window is restored (via tray left-click or context menu) or `Quit` (`Ctrl+Q` / tray `Quit`) is invoked.
 2. **Real-Time Audio Output Thread (`src/audio/`)**:
    - Managed by `miniaudio` (PipeWire $\rightarrow$ PulseAudio $\rightarrow$ ALSA fallback) with $< 15\text{ ms}$ target latency.
@@ -213,10 +213,10 @@ CREATE TABLE IF NOT EXISTS session_queue (
 1. **Row 1 (`26px` fixed height)**: Custom Wayland client-side title & menu bar (`[Icon] File | Play | Options | View | Help`, centered `xcMusic`, `[_] [□] [X]`).
 2. **Row 2 (`155px` fixed height — Top Deck, 4 Columns)**:
    - **Col 2A (`280px`)**: Transport buttons (`Prev`, unified `Play/Pause`, `Stop`, `Next`, `Eject`), `Volume` & `Pan/Bal` sliders, `Seek Bar` & `Shuffle`/`Repeat`.
-   - **Col 2B (`1fr`)**: Scrolling Track Title Marquee, Digital Clock (`MM:SS / MM:SS`), Spectrum Analyzer / Oscilloscope canvas, Stream Specs (`kbps`, `kHz`, `Stereo`).
-   - **Col 2C (`220px`)**: Multi-function tabbed panel (`[EQ]` 10-band equalizer + preamp + presets, `[Options]`, `[Color Themes]`).
-   - **Col 2D (`300px`)**: `1:1` Album Art preview (`135px`) + Now Playing Details (`Artist`, `Album`, `Genre`, `Year`, 5-star `Rating`).
+   - **Col 2B (`1fr`)**: Scrolling Track Title Marquee, Digital Clock (`MM:SS / MM:SS`), compact Spectrum / Oscilloscope mini-visualizer (decoupled from the 6-mode `[Visualizations]` studio), Stream Specs (`kbps`, `kHz`, `Stereo`).
+   - **Col 2C (`220px`)**: Multi-function tabbed panel (`[EQ]` 10-band equalizer + preamp + presets, `[Options]`, `[Themes]` featuring 5 themes including `Windows 7 Aero (Glass)` with tint presets and glass opacity control).
+   - **Col 2D (`400px`)**: `1:1` Album Art preview (`135px`) + Now Playing Details (`Artist`, `Album`, `Genre`, `Year`, 5-star `Rating`).
 3. **Row 3 (`1fr` remaining height — Main Workspace)**:
-   - **Left Workspace (`1fr`)**: Mode switcher tabs (`[Media Library]`, `[AutoDJ]`, `[Visualizations]`, `[Browser / File Info]`).
+   - **Left Workspace (`1fr`)**: Mode switcher tabs (`[Media Library]`, `[AutoDJ]`, `[Visualizations]` with 6 classical DSP studio modes: Spectrum, Dual-Trace Stereo Oscilloscope, Circular Beat Visualizer, Stereo Vectorscope / Goniometer, Scrolling Waterfall Spectrogram, and Dual Stereo VU / Peak + Phase Correlation Bar, `[Browser / File Info]`).
      - In `[Media Library]`: Left Tree Navigation (`200px`: `Local Media`, `Playlists`, `Devices / Portables`, `History`, `[Library Actions / Manage]`) + Right Content Area (Search bar, dual Artist/Album filter panes at `42%` height, virtualized Track Table View, and bottom status/action bar).
    - **Right Docked Pane (`300px`, collapsible)**: Playlist Editor / Current Queue with `Ctrl+Click`/`Shift+Click` multi-selection, cached active playback if the playing/paused track is removed from the queue, persistent untracked external queue entries (stored in `session_queue` by `filepath` only), bottom dropdowns (`[+Add]` native `SDL_ShowOpenFileDialog` / `SDL_ShowOpenFolderDialog`, `[-Rem]`, `[Sel]`, `[Misc]` with `File Info & Path` + `Sort Queue` hover submenus), queue duration, `[List Opts]`, and a unified track right-click context menu shared across Local Media, Active Queue, Playlists, and History (including `Explore Item Folder` via `org.freedesktop.FileManager1` / `SDL_OpenURL`).

@@ -201,6 +201,9 @@ struct DbSessionState {
     float                            music_square_valence    = 0.50f; // [0.0, 1.0] Passionate <-> Joyful
     float                            music_square_arousal    = 0.50f; // [0.0, 1.0] Calm <-> Exciting
     float                            music_square_sharpness  = 0.35f; // [0.0, 1.0] Bias sharpness (0 = off/neutral)
+    int                              full_vis_mode           = 0;     // 0..5 decoupled [Visualizations] studio mode
+    int                              aero_tint_preset        = 0;     // 0=Sky, 1=Frost, 2=Cobalt, 3=Graphite, 4=Emerald
+    float                            aero_glass_opacity      = 0.62f; // [0.25, 0.90] Windows 7 Aero Glass opacity
     std::vector<uint64_t>            queue_track_ids;          // Legacy tracked-only queue IDs
     std::vector<DbSessionQueueItem>  queue_items;              // Tracked (track_id) + untracked (filepath only) queue items
 };

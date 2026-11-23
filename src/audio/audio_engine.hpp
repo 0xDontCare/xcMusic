@@ -130,13 +130,17 @@ public:
     size_t render_dsp_block(size_t frame_count);
 
     /**
-     * Drains visualizer SPSC ring buffer, runs FFTW3f, and updates UI spectrum & oscilloscope arrays.
+     * Drains visualizer SPSC ring buffer, runs FFTW3f, and updates UI spectrum, stereo/mono
+     * oscilloscope arrays, and stereo/beat telemetry.
      */
     bool update_visualizer(float out_bars_64[64],
                            float out_peaks_64[64],
                            float out_scope_256[256],
                            float smoothing,
-                           double dt_sec);
+                           double dt_sec,
+                           float out_scope_left_256[256] = nullptr,
+                           float out_scope_right_256[256] = nullptr,
+                           VisAudioTelemetry* out_telemetry = nullptr);
 
     xcm_eq10_t&          master_eq() noexcept { return master_eq_; }
     const FftAnalyzer&   fft_analyzer() const noexcept { return fft_analyzer_; }
