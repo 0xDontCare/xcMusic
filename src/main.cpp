@@ -978,6 +978,319 @@ int run_headless_verification() {
     }
     std::printf("  [OK] Phase 7 Extended Metadata Engine (29 Cols, DB Overrides, TagLib Write/Batch/RO, ReplayGain, ?field Query)\n");
 
+    // 5c. Verify Phase 8 (v0.5.0): Multi-Selection, Persistent Untracked Queue Items, Cached Active Playback,
+    //     Expanded Queue Actions (-Rem/+Add/Sel/Misc Sort & Change Entry Path), Unified Context Menu Actions & Marquee
+    {
+        // 1. Legacy session_queue migration test (without filepath column -> ALTER TABLE adds filepath)
+        xcm::DatabaseManager leg_qdb;
+        if (!leg_qdb.open(":memory:")) {
+            std::fprintf(stderr, "[FAIL] Phase 8 legacy session_queue DB open failed.\n");
+            return 1;
+        }
+        sqlite3_exec(leg_qdb.handle(), "DROP TABLE IF EXISTS session_queue;", nullptr, nullptr, nullptr);
+        sqlite3_exec(leg_qdb.handle(),
+                     "CREATE TABLE session_queue (position INTEGER PRIMARY KEY, track_id INTEGER NOT NULL);",
+                     nullptr, nullptr, nullptr);
+        if (!leg_qdb.initialize_schema()) {
+            std::fprintf(stderr, "[FAIL] Phase 8 legacy session_queue migration failed.\n");
+            return 1;
+        }
+
+        // 2. Setup tracked library dir (watched) and separate external dir (untracked, outside watched_folders)
+        fs::path p8_lib_dir = tmp_dir / "p8_library";
+        fs::path p8_ext_dir = tmp_dir / "p8_external_dir";
+        fs::create_directories(p8_lib_dir, ec);
+        fs::create_directories(p8_ext_dir, ec);
+
+        std::string p8_t1 = (p8_lib_dir / "02_B_Track.wav").string();
+        std::string p8_t2 = (p8_lib_dir / "01_A_Track.wav").string();
+        std::string p8_t3 = (p8_lib_dir / "03_C_Track.wav").string();
+        std::string p8_ext1 = (p8_ext_dir / "z_ext_beta.wav").string();
+        std::string p8_ext2 = (p8_ext_dir / "a_ext_alpha.wav").string();
+
+        write_test_wav_file(p8_t1, 44100, 1200, 122.0f, true);
+        write_test_wav_file(p8_t2, 44100, 1200, 126.0f, false);
+        write_test_wav_file(p8_t3, 44100, 1200, 130.0f, true);
+        write_test_wav_file(p8_ext1, 44100, 1200, 118.0f, true);
+        write_test_wav_file(p8_ext2, 44100, 1200, 124.0f, false);
+
+        auto tag_file = [](const std::string& fp, const char* title, const char* artist, const char* album) {
+            xcm::TrackTagUpdate u{};
+            u.field_mask = xcm::OVR_TITLE | xcm::OVR_ARTIST | xcm::OVR_ALBUM;
+            u.title  = title;
+            u.artist = artist;
+            u.album  = album;
+            return xcm::LibraryScanner::write_tags_to_file(fp, u);
+        };
+        if (!tag_file(p8_t1, "Zulu Song", "Artist One", "Album Alpha") ||
+            !tag_file(p8_t2, "Alpha Song", "Artist One", "Album Beta") ||
+            !tag_file(p8_t3, "Middle Song", "Artist Two", "Album Alpha") ||
+            !tag_file(p8_ext1, "External Beta", "Guest DJ", "Guest Promo") ||
+            !tag_file(p8_ext2, "External Alpha", "Guest DJ", "Guest Promo")) {
+            std::fprintf(stderr, "[FAIL] Phase 8 test WAV tagging failed.\n");
+            return 1;
+        }
+
+        xcm::DatabaseManager p8_db;
+        if (!p8_db.open(":memory:")) return 1;
+        p8_db.add_library_folder(p8_lib_dir.string());
+        xcm::LibraryScanner p8_scan;
+        if (p8_scan.scan_directories_sync(p8_db, {p8_lib_dir.string()}) != 3) {
+            std::fprintf(stderr, "[FAIL] Phase 8 library scan did not find 3 tracked files.\n");
+            return 1;
+        }
+
+        // Initialize UiState in no-audio-engine deterministic mode for exact EOF/cache testing
+        xcm::UiState p8_ui;
+        p8_ui.init_defaults(&audio.master_eq(), nullptr, &p8_db);
+        p8_ui.queue_play_tracks({0, 1, 2});
+
+        // 3. Test Active Queue Ctrl+Click / Shift+Click Multi-Selection, Select All, None, Invert
+        p8_ui.select_queue_pos(0, false, false);
+        p8_ui.select_queue_pos(2, true, false); // Ctrl+Click row 2 -> {0, 2}
+        auto sel_pos = p8_ui.get_selected_queue_positions();
+        if (sel_pos.size() != 2 || sel_pos[0] != 0 || sel_pos[1] != 2) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Queue Ctrl+Click multi-selection failed.\n");
+            return 1;
+        }
+        p8_ui.queue_invert_selection(); // -> {1}
+        sel_pos = p8_ui.get_selected_queue_positions();
+        if (sel_pos.size() != 1 || sel_pos[0] != 1) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Queue Invert Selection failed.\n");
+            return 1;
+        }
+        p8_ui.select_queue_pos(0, false, false);
+        p8_ui.select_queue_pos(2, false, true); // Shift+Click 0..2 -> {0, 1, 2}
+        if (p8_ui.get_selected_queue_positions().size() != 3) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Queue Shift+Click range selection failed.\n");
+            return 1;
+        }
+        p8_ui.queue_select_none();
+        if (!p8_ui.get_selected_queue_positions().empty()) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Queue Select None failed.\n");
+            return 1;
+        }
+        p8_ui.queue_select_all();
+        if (p8_ui.get_selected_queue_positions().size() != 3) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Queue Select All failed.\n");
+            return 1;
+        }
+
+        // 4. Add external directory (+Add -> Add Directory...) outside watched_folders
+        size_t ext_added = p8_ui.add_directory_to_queue(p8_ext_dir.string());
+        if (ext_added != 2 || p8_ui.queue_track_indices.size() != 5) {
+            std::fprintf(stderr, "[FAIL] Phase 8 add_directory_to_queue failed (added=%zu, qsize=%zu).\n",
+                         ext_added, p8_ui.queue_track_indices.size());
+            return 1;
+        }
+        int ext_tidx = p8_ui.queue_track_indices[3];
+        if (p8_ui.all_tracks[ext_tidx].in_library || p8_ui.all_tracks[ext_tidx].track_id != 0) {
+            std::fprintf(stderr, "[FAIL] Phase 8 external queue item was incorrectly marked as tracked.\n");
+            return 1;
+        }
+        if (p8_db.load_all_tracks().size() != 3 || p8_db.has_track_by_filepath(p8_ext1) || p8_db.has_track_by_filepath(p8_ext2)) {
+            std::fprintf(stderr, "[FAIL] Phase 8 untracked external files leaked into SQLite tracks table.\n");
+            return 1;
+        }
+        // Verify untracked item is disallowed from DB rating & AutoDJ planner pool
+        p8_ui.set_track_rating(ext_tidx, 5);
+        if (p8_ui.all_tracks[ext_tidx].rating != 0) {
+            std::fprintf(stderr, "[FAIL] Phase 8 untracked track allowed rating write.\n");
+            return 1;
+        }
+        p8_ui.rebuild_autodj_planner_pool();
+        for (const auto& node : p8_ui.autodj_planner.nodes()) {
+            if (node.filepath == p8_ext1 || node.filepath == p8_ext2) {
+                std::fprintf(stderr, "[FAIL] Phase 8 untracked file leaked into AutoDJ planner pool.\n");
+                return 1;
+            }
+        }
+
+        // 5. Verify session_queue persists untracked items BY FILEPATH ONLY & lazily parses on reload
+        p8_ui.save_session_to_db();
+        xcm::DbSessionState raw_sess;
+        if (!p8_db.load_session_state(raw_sess) || raw_sess.queue_items.size() != 5 ||
+            raw_sess.queue_items[3].track_id != 0 || raw_sess.queue_items[3].filepath.empty() ||
+            raw_sess.queue_items[4].track_id != 0 || raw_sess.queue_items[4].filepath.empty()) {
+            std::fprintf(stderr, "[FAIL] Phase 8 session_queue failed to persist untracked items by filepath only.\n");
+            return 1;
+        }
+        xcm::UiState p8_reloaded;
+        p8_reloaded.init_defaults(&audio.master_eq(), nullptr, &p8_db);
+        if (p8_reloaded.queue_track_indices.size() != 5 || p8_db.load_all_tracks().size() != 3) {
+            std::fprintf(stderr, "[FAIL] Phase 8 session restore failed for mixed tracked+untracked queue (q=%zu, db=%zu).\n",
+                         p8_reloaded.queue_track_indices.size(), p8_db.load_all_tracks().size());
+            return 1;
+        }
+        const auto& restored_ext = p8_reloaded.all_tracks[p8_reloaded.queue_track_indices[3]];
+        if (restored_ext.in_library || restored_ext.track_id != 0 || restored_ext.artist != "Guest DJ") {
+            std::fprintf(stderr, "[FAIL] Phase 8 lazy metadata parse on startup for untracked queue item failed.\n");
+            return 1;
+        }
+
+        // 6. Verify Queue Sort (Title, Filename, Path+Filename, Reverse, Randomize) preserves active_queue_pos & selection!
+        p8_ui.queue_jump_to(1);
+        std::string active_fp_before_sort = p8_ui.current_track()->filepath;
+        p8_ui.select_queue_pos(0, false, false);
+        p8_ui.select_queue_pos(3, true, false);
+        std::unordered_set<std::string> sel_fps_before;
+        for (int sp : p8_ui.get_selected_queue_positions()) {
+            sel_fps_before.insert(p8_ui.all_tracks[p8_ui.queue_track_indices[sp]].filepath);
+        }
+        const xcm::QueueSortMode sort_modes[] = {
+            xcm::QueueSortMode::ByTitle,
+            xcm::QueueSortMode::ByFilename,
+            xcm::QueueSortMode::ByPathAndFilename,
+            xcm::QueueSortMode::Reverse,
+            xcm::QueueSortMode::Randomize
+        };
+        for (xcm::QueueSortMode sm : sort_modes) {
+            p8_ui.queue_sort(sm);
+            if (!p8_ui.current_track() || p8_ui.current_track()->filepath != active_fp_before_sort) {
+                std::fprintf(stderr, "[FAIL] Phase 8 queue_sort(%d) lost active_queue_pos tracking.\n", static_cast<int>(sm));
+                return 1;
+            }
+            std::unordered_set<std::string> sel_fps_after;
+            for (int sp : p8_ui.get_selected_queue_positions()) {
+                sel_fps_after.insert(p8_ui.all_tracks[p8_ui.queue_track_indices[sp]].filepath);
+            }
+            if (sel_fps_after != sel_fps_before) {
+                std::fprintf(stderr, "[FAIL] Phase 8 queue_sort(%d) failed to keep selected_queue_mask synced.\n", static_cast<int>(sm));
+                return 1;
+            }
+            if (sm == xcm::QueueSortMode::ByTitle) {
+                if (p8_ui.all_tracks[p8_ui.queue_track_indices.front()].title != "Alpha Song" ||
+                    p8_ui.all_tracks[p8_ui.queue_track_indices.back()].title != "Zulu Song") {
+                    std::fprintf(stderr, "[FAIL] Phase 8 Sort by Title ordering mismatch.\n");
+                    return 1;
+                }
+            }
+        }
+
+        // 7. Verify Remove Duplicate Entries & Remove Missing Items
+        int active_tidx = p8_ui.queue_track_indices[p8_ui.active_queue_pos];
+        p8_ui.queue_enqueue_tracks({active_tidx, p8_ui.queue_track_indices[0]});
+        int dup_removed = p8_ui.queue_remove_duplicates();
+        if (dup_removed != 2 || p8_ui.queue_track_indices.size() != 5 || p8_ui.has_cached_active_track) {
+            std::fprintf(stderr, "[FAIL] Phase 8 queue_remove_duplicates failed (removed=%d, q=%zu).\n",
+                         dup_removed, p8_ui.queue_track_indices.size());
+            return 1;
+        }
+        // Add a missing-file placeholder via Change Entry Path on a duplicate slot, then test Remove Missing Items
+        p8_ui.queue_enqueue_tracks({p8_ui.queue_track_indices[0]});
+        int missing_qpos = static_cast<int>(p8_ui.queue_track_indices.size()) - 1;
+        std::string cp_err;
+        if (!p8_ui.queue_change_entry_path(missing_qpos, (tmp_dir / "does_not_exist_12345.wav").string(), &cp_err)) {
+            std::fprintf(stderr, "[FAIL] Phase 8 queue_change_entry_path placeholder failed: %s\n", cp_err.c_str());
+            return 1;
+        }
+        if (p8_ui.queue_remove_missing_items() != 1 || p8_ui.queue_track_indices.size() != 5) {
+            std::fprintf(stderr, "[FAIL] Phase 8 queue_remove_missing_items failed.\n");
+            return 1;
+        }
+
+        // 8. Verify Change Entry Path updates ONLY local queue entry without writing to SQLite DB!
+        int tracked_qpos = -1;
+        for (int q = 0; q < static_cast<int>(p8_ui.queue_track_indices.size()); ++q) {
+            if (p8_ui.all_tracks[p8_ui.queue_track_indices[q]].in_library && q != p8_ui.active_queue_pos) {
+                tracked_qpos = q;
+                break;
+            }
+        }
+        uint64_t orig_tid = p8_ui.all_tracks[p8_ui.queue_track_indices[tracked_qpos]].track_id;
+        std::string orig_fp = p8_ui.all_tracks[p8_ui.queue_track_indices[tracked_qpos]].filepath;
+        std::string p8_ext3 = (p8_ext_dir / "c_ext_changed.wav").string();
+        write_test_wav_file(p8_ext3, 44100, 1200, 121.0f, true);
+        tag_file(p8_ext3, "Changed Local Entry", "Local Override", "No DB Album");
+        if (!p8_ui.queue_change_entry_path(tracked_qpos, p8_ext3, &cp_err) ||
+            p8_ui.all_tracks[p8_ui.queue_track_indices[tracked_qpos]].title != "Changed Local Entry") {
+            std::fprintf(stderr, "[FAIL] Phase 8 queue_change_entry_path failed to reload local entry metadata.\n");
+            return 1;
+        }
+        xcm::DbTrackRecord check_orig_db;
+        if (!p8_db.load_track_by_id(orig_tid, check_orig_db) || check_orig_db.filepath != orig_fp ||
+            p8_db.has_track_by_filepath(p8_ext3) || p8_db.load_all_tracks().size() != 3) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Change Entry Path unexpectedly modified xcmusic.db.\n");
+            return 1;
+        }
+
+        // 9. Verify Cached Active Playing/Paused Playback across Remove Selected, Crop Selection & Clear Playlist until EOF
+        p8_ui.repeat_mode = xcm::RepeatMode::Off;
+        p8_ui.queue_jump_to(0);
+        std::string playing_title = p8_ui.current_track()->title;
+        p8_ui.select_queue_pos(0, false, false);
+        p8_ui.queue_remove_selected();
+        if (!p8_ui.has_cached_active_track || p8_ui.active_queue_pos != -1 ||
+            !p8_ui.current_track() || p8_ui.current_track()->title != playing_title ||
+            p8_ui.playback_status != xcm::PlaybackStatus::Playing) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Remove Selected failed to cache active playing track.\n");
+            return 1;
+        }
+        // Advance past EOF -> cached track must stop cleanly!
+        p8_ui.tick(5.0);
+        if (p8_ui.playback_status != xcm::PlaybackStatus::Stopped || p8_ui.has_cached_active_track) {
+            std::fprintf(stderr, "[FAIL] Phase 8 cached playing track did not stop cleanly at EOF.\n");
+            return 1;
+        }
+
+        // Test Crop Selection excluding active playing track -> keeps active cached!
+        p8_ui.queue_jump_to(0);
+        p8_ui.select_queue_pos(1, false, false);
+        p8_ui.queue_crop_selection();
+        if (!p8_ui.has_cached_active_track || p8_ui.queue_track_indices.size() != 1 ||
+            p8_ui.playback_status != xcm::PlaybackStatus::Playing) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Crop Selection failed to cache active track.\n");
+            return 1;
+        }
+        // Test Clear Playlist while Paused -> keeps active cached & resumable!
+        p8_ui.queue_jump_to(0);
+        p8_ui.transport_pause_toggle();
+        p8_ui.queue_clear();
+        if (!p8_ui.has_cached_active_track || !p8_ui.queue_track_indices.empty() ||
+            p8_ui.playback_status != xcm::PlaybackStatus::Paused) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Clear Playlist failed to cache paused track.\n");
+            return 1;
+        }
+        p8_ui.transport_play();
+        if (p8_ui.playback_status != xcm::PlaybackStatus::Playing || !p8_ui.has_cached_active_track) {
+            std::fprintf(stderr, "[FAIL] Phase 8 resuming cached paused track failed.\n");
+            return 1;
+        }
+        p8_ui.tick(5.0);
+        if (p8_ui.playback_status != xcm::PlaybackStatus::Stopped || p8_ui.has_cached_active_track) {
+            std::fprintf(stderr, "[FAIL] Phase 8 cleared cached track did not stop cleanly at EOF.\n");
+            return 1;
+        }
+
+        // 10. Verify Unified Context Menu Actions: Search Artist, Search Album, Remove from Library (DB-only)
+        p8_ui.workspace_tab = xcm::WorkspaceTab::AutoDJ;
+        p8_ui.search_library_artist("Artist One");
+        if (p8_ui.workspace_tab != xcm::WorkspaceTab::MediaLibrary ||
+            p8_ui.library_nav != xcm::LibraryNavNode::LocalMedia ||
+            std::string(p8_ui.search_query) != "?artist=\"Artist One\"" ||
+            p8_ui.filtered_track_indices.size() != 2) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Search Artist action failed.\n");
+            return 1;
+        }
+        p8_ui.search_library_album("Album Alpha");
+        if (std::string(p8_ui.search_query) != "?album=\"Album Alpha\"" ||
+            p8_ui.filtered_track_indices.size() != 2) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Search Album action failed.\n");
+            return 1;
+        }
+
+        // Remove from Library must delete from DB ONLY and NEVER delete audio file on disk!
+        int rem_idx = p8_ui.filtered_track_indices[0];
+        std::string rem_fp = p8_ui.all_tracks[rem_idx].filepath;
+        if (p8_ui.remove_tracks_from_library({rem_idx}) != 1 ||
+            p8_db.load_all_tracks().size() != 2 ||
+            !fs::exists(rem_fp, ec)) {
+            std::fprintf(stderr, "[FAIL] Phase 8 Remove from Library DB-only check failed.\n");
+            return 1;
+        }
+    }
+    std::printf("  [OK] Phase 8 Active Queue Expansion (Multi-Sel, Untracked Session Persist, Cached Active Playback, Sort/Crop/Path, Context Menu)\n");
+
     // 6. Verify Phase 4 & 4.5 MPRIS2 D-Bus (including mpris:artUrl & xesam:discNumber) + System Tray
     xcm_mpris_service_t* mpris_test = xcm_mpris_create();
     if (!mpris_test) {

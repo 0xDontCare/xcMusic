@@ -147,6 +147,11 @@ struct DbHistoryRecord {
     bool        autodj_session = false;
 };
 
+struct DbSessionQueueItem {
+    uint64_t    track_id = 0; // Non-zero for tracked library files; 0 for untracked/ephemeral files
+    std::string filepath;     // Non-empty ONLY for untracked/ephemeral files (persisted by filepath only)
+};
+
 struct DbSessionState {
     float                 volume_pct           = 82.0f;
     float                 pan_balance          = 0.0f;
@@ -178,10 +183,11 @@ struct DbSessionState {
     bool                  close_to_tray        = false;
     int                   ui_scale_mode        = 0; // 0=Auto, 1=100%, 2=125%, 3=150%, 4=175%, 5=200%
     uint64_t              table_column_mask    = 0; // 64-bit bitmask of visible Track Table columns
-    std::string           tracks_table_layout;      // Serialized DbTableLayout for Local Media Tracks
-    std::string           artists_table_layout;     // Serialized DbTableLayout for Local Media Artists
-    std::string           albums_table_layout;      // Serialized DbTableLayout for Local Media Albums
-    std::vector<uint64_t> queue_track_ids;
+    std::string                      tracks_table_layout;      // Serialized DbTableLayout for Local Media Tracks
+    std::string                      artists_table_layout;     // Serialized DbTableLayout for Local Media Artists
+    std::string                      albums_table_layout;      // Serialized DbTableLayout for Local Media Albums
+    std::vector<uint64_t>            queue_track_ids;          // Legacy tracked-only queue IDs
+    std::vector<DbSessionQueueItem>  queue_items;              // Tracked (track_id) + untracked (filepath only) queue items
 };
 
 class DatabaseManager {
@@ -212,6 +218,8 @@ public:
     bool has_track(uint64_t track_id);
     bool has_track_by_filepath(const std::string& filepath, uint64_t* out_track_id = nullptr);
     bool update_track_rating(uint64_t track_id, int rating);
+    bool delete_track(uint64_t track_id);
+    int  delete_tracks(const std::vector<uint64_t>& track_ids);
     int  prune_missing_tracks();
     bool clear_all_tracks();
 

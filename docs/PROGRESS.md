@@ -5,13 +5,40 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 7 (`v0.4.0`) Completed & Released** — Phases `0` through `7` are verified and merged to `main` (`v0.4.0`). Next up: **Phase 8 (`v0.5.0`) — Active Queue Expansion, Unified Track Context Menus & Marquee Fix**.
-- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.4.0`).
-- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 29-column persistent table layouts, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks.
+- **Current Phase**: **Phase 8 (`v0.5.0`) Completed & Released** — Phases `0` through `8` are verified and merged to `main` (`v0.5.0`). Next up: **Phase 9 (`v0.6.0`) — AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias**.
+- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.5.0`).
+- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 29-column persistent table layouts, Phase 8 Active Queue expansion (multi-selection, untracked filepath-only session persistence, cached active playback until EOF, sorting/cropping/dedup/path-change, unified track context menu actions), Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks.
 
 ---
 
 ## Session Log
+
+### Session 12 — 2026-11-23: Phase 8 (`v0.5.0`) — Active Queue Expansion, Unified Track Context Menus & Marquee Fix
+- **Completed**:
+  1. **Multi-Selection, Untracked Queue Persistence & Cached Active Playback (`src/ui/ui_state.*`, `src/db/database.*`)**:
+     - Added full `Ctrl+Click` / `Shift+Click` multi-selection for the Active Queue (`selected_queue_mask`, `select_queue_pos`, `queue_select_all`, `queue_select_none`, `queue_invert_selection`) alongside Media Library Track Table multi-selection (`selected_library_mask`, `library_select_all`).
+     - Extended `session_queue` (with automatic `ALTER TABLE session_queue ADD COLUMN filepath` migration) and `DbSessionQueueItem` so untracked / ephemeral queue items (`in_library = false, track_id = 0`) are never inserted into `tracks`, strictly excluded from AutoDJ mix pools and DB-only metadata/rating writes, and persisted across restarts **by `filepath` only** with lazy in-player TagLib parsing on load.
+     - Implemented cached active playback (`has_cached_active_track`, `cached_active_track`) whenever a playing or paused track is removed from the Active Queue (`Clear Playlist`, `Remove Selected`, `Crop Selection`, `Remove Missing Items`, or `Remove from Library`) so playback continues cleanly until EOF before stopping (and resumes cleanly if paused).
+     - Synchronized `active_queue_pos` and `selected_queue_mask` across all queue insertions, removals, cropping, deduplication (`queue_remove_duplicates` reattaches active playback to the surviving first occurrence), and sorting (`ByTitle`, `ByFilename`, `ByPathAndFilename`, `Reverse`, `Randomize`).
+     - Added DB-only track deletion (`DatabaseManager::delete_track` / `delete_tracks`) and `UiState::remove_tracks_from_library` (never deletes audio files on disk).
+  2. **Expanded Active Queue Action Bar & Change Entry Path Modal (`src/ui/app_window.*`, `src/ui/ui_state.*`)**:
+     - Implemented thread-safe native Wayland/portal dialogs (`SDL_ShowOpenFileDialog` / `SDL_ShowOpenFolderDialog`) behind the **`+Add`** dropdown (`Add File(s)...`, `Add Directory...`) and the Change Entry Path `[Browse...]` button.
+     - Upgraded **`-Rem`** (`Remove Selected` / `Del`, `Crop Selection`, `Clear Playlist`, `Remove Missing Items`, `Remove Duplicate Entries`), **`Sel`** (`Select All` / `Ctrl+A`, `Select None`, `Invert Selection` / `Ctrl+I`), and **`Misc`** with two hover submenus (**File Info & Path**: `File info...`, `Change Entry Path...`; **Sort Queue**: `Sort by Title`, `Sort by Filename`, `Sort by Path and Filename`, `Reverse List`, `Randomize List`).
+     - Built the `Change Entry Path` modal (`render_change_path_modal`) updating **only the local active queue entry** without writing to `xcmusic.db` and reloading displayed metadata when pointed to a new audio file.
+     - Wired queue-focused keyboard shortcuts (`Del`, `Ctrl+A`, `Ctrl+I`) and updated the Keyboard Shortcuts reference modal.
+  3. **Unified Track Right-Click Context Menu & File Manager Reveal (`src/ui/app_window.cpp`, `src/mpris/mpris_service.*`)**:
+     - Implemented a single shared, separator-grouped `render_track_context_menu` across **Local Media**, **Active Queue**, **Playlists**, and **History**: Playback (`Play`, `Jump to File` in Queue), Queue & Library (`Enqueue`, `Add to Playlist`, `Send to AutoDJ Deck B` disabled for untracked items, `Remove from Library` in Local Media, `Remove Selection` / `Crop Selection` in Queue), Metadata (`Set Rating` respecting tracked-DB rules, `File Info...`), and Discovery & System (`Search Artist`, `Search Album`, `Explore Item Folder`).
+     - Added `xcm_mpris_show_item_in_file_manager` (`org.freedesktop.FileManager1.ShowItems` via `sd-bus` with RFC 3986 percent-encoded `file://` URIs) plus `SDL_OpenURL` parent-directory fallback.
+  4. **Top Deck Scrolling Marquee Fix (`src/ui/app_window.cpp`, `src/ui/ui_state.cpp`)**:
+     - Replaced fixed 2-copy `text_sz.x` modulo scrolling with `stride = max(text_w, box_w)` edge-to-edge tiling and dedicated `marquee_scroll_sec` accumulation (advancing only while `Playing`), eliminating mid-box pop-in for short titles and freezing cleanly on pause.
+  5. **Verification & `v0.5.0` Release (`src/main.cpp`, `src/core/version.hpp`, `CMakeLists.txt`, `docs/*`)**:
+     - Added comprehensive Phase 8 verification coverage to `--verify-init` (legacy `session_queue` migration, multi-selection, untracked dir/file queuing + DB/AutoDJ/rating isolation + filepath-only persistence & lazy reload, all 5 queue sort modes keeping `active_queue_pos` & selection masks synced, dedup/missing removal, DB-free `Change Entry Path`, cached playing/paused removal until EOF, `Search Artist`/`Search Album`, and DB-only `Remove from Library`).
+     - Bumped version to `v0.5.0`, verified clean `Release` and `Debug` builds + `--verify-init`, merged `develop` into `main`, and tagged `v0.5.0`.
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 9 (`v0.6.0` — AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias)** on `develop`:
+     - Fix `rebuild_autodj_planner_pool()` so `Current Queue` / `Active Filter View` with `< 2` tracks never silently fall back to `Entire Library`, enforce strict subset MIR readiness & `mir_version` freshness gating, and remove synthetic fallback cues from live AutoDJ playback.
+     - Extract and persist compact normalized multi-band RMS waveform (`waveform_blob`) and Zero-ML continuous `arousal` / `valence` descriptors during MIR indexing.
+     - Overhaul the `[AutoDJ]` workspace UI (remove manual transition override controls & Beam Search jargon, render real MIR waveforms with beat grids/cues/playhead, live read-only BPM/EQ visual faders, clean musical candidate table, and replace the sinusoidal energy arc with the **Music Squares** 2D bias model + Bias Sharpness slider).
 
 ### Session 11 — 2026-11-23: Phase 7 (`v0.4.0`) — Extended Metadata Engine, Local Media Querying & Tag Editor
 - **Completed**:

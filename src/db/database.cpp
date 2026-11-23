@@ -446,7 +446,8 @@ bool DatabaseManager::initialize_schema() {
 
         CREATE TABLE IF NOT EXISTS session_queue (
             position INTEGER PRIMARY KEY,
-            track_id INTEGER NOT NULL
+            track_id INTEGER NOT NULL DEFAULT 0,
+            filepath TEXT NOT NULL DEFAULT ''
         );
     )SQL";
 
@@ -493,6 +494,8 @@ bool DatabaseManager::initialize_schema() {
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN artists_table_layout TEXT NOT NULL DEFAULT '';",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN albums_table_layout TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE session_queue ADD COLUMN filepath TEXT NOT NULL DEFAULT '';",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE autodj_analysis ADD COLUMN mir_version INTEGER NOT NULL DEFAULT 1;",
                  nullptr, nullptr, nullptr);
@@ -1117,6 +1120,35 @@ bool DatabaseManager::update_track_after_file_write(const DbTrackRecord& updated
         clear_track_metadata_override(persisted_tid, clear_override_mask);
     }
     return true;
+}
+
+bool DatabaseManager::delete_track(uint64_t track_id) {
+    if (track_id == 0) return false;
+    return delete_tracks({track_id}) > 0;
+}
+
+int DatabaseManager::delete_tracks(const std::vector<uint64_t>& track_ids) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || track_ids.empty()) return 0;
+
+    sqlite3_stmt* del_stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "DELETE FROM tracks WHERE track_id = ?1;", -1, &del_stmt, nullptr) != SQLITE_OK) {
+        return 0;
+    }
+
+    execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
+    int deleted = 0;
+    for (uint64_t tid : track_ids) {
+        if (tid == 0) continue;
+        sqlite3_reset(del_stmt);
+        sqlite3_bind_int64(del_stmt, 1, static_cast<sqlite3_int64>(tid));
+        if (sqlite3_step(del_stmt) == SQLITE_DONE) {
+            deleted += sqlite3_changes(db_);
+        }
+    }
+    execute_sql_unlocked("COMMIT;");
+    sqlite3_finalize(del_stmt);
+    return deleted;
 }
 
 int DatabaseManager::prune_missing_tracks() {
@@ -1791,9 +1823,30 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
     sqlite3_finalize(stmt);
 
     execute_sql_unlocked("DELETE FROM session_queue;");
-    if (!state.queue_track_ids.empty()) {
+    if (!state.queue_items.empty()) {
         sqlite3_stmt* q_stmt = nullptr;
-        if (sqlite3_prepare_v2(db_, "INSERT INTO session_queue(position, track_id) VALUES (?1, ?2);",
+        if (sqlite3_prepare_v2(db_, "INSERT INTO session_queue(position, track_id, filepath) VALUES (?1, ?2, ?3);",
+                               -1, &q_stmt, nullptr) == SQLITE_OK) {
+            int pos = 0;
+            for (const auto& item : state.queue_items) {
+                if (item.track_id == 0 && item.filepath.empty()) continue;
+                sqlite3_reset(q_stmt);
+                sqlite3_bind_int(q_stmt, 1, pos++);
+                if (item.track_id != 0) {
+                    sqlite3_bind_int64(q_stmt, 2, static_cast<sqlite3_int64>(item.track_id));
+                    sqlite3_bind_text(q_stmt, 3, "", -1, SQLITE_STATIC);
+                } else {
+                    // Untracked queue item: persist by filepath only
+                    sqlite3_bind_int64(q_stmt, 2, 0);
+                    sqlite3_bind_text(q_stmt, 3, item.filepath.c_str(), -1, SQLITE_TRANSIENT);
+                }
+                sqlite3_step(q_stmt);
+            }
+            sqlite3_finalize(q_stmt);
+        }
+    } else if (!state.queue_track_ids.empty()) {
+        sqlite3_stmt* q_stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "INSERT INTO session_queue(position, track_id, filepath) VALUES (?1, ?2, '');",
                                -1, &q_stmt, nullptr) == SQLITE_OK) {
             for (size_t i = 0; i < state.queue_track_ids.size(); ++i) {
                 sqlite3_reset(q_stmt);
@@ -1885,11 +1938,20 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
     sqlite3_finalize(stmt);
 
     out_state.queue_track_ids.clear();
+    out_state.queue_items.clear();
     sqlite3_stmt* q_stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, "SELECT track_id FROM session_queue ORDER BY position ASC;",
+    if (sqlite3_prepare_v2(db_, "SELECT track_id, COALESCE(filepath, '') FROM session_queue ORDER BY position ASC;",
                            -1, &q_stmt, nullptr) == SQLITE_OK) {
         while (sqlite3_step(q_stmt) == SQLITE_ROW) {
-            out_state.queue_track_ids.push_back(static_cast<uint64_t>(sqlite3_column_int64(q_stmt, 0)));
+            DbSessionQueueItem item;
+            item.track_id = static_cast<uint64_t>(sqlite3_column_int64(q_stmt, 0));
+            item.filepath = safe_column_text(q_stmt, 1);
+            if (item.track_id != 0) {
+                out_state.queue_track_ids.push_back(item.track_id);
+            }
+            if (item.track_id != 0 || !item.filepath.empty()) {
+                out_state.queue_items.push_back(std::move(item));
+            }
         }
         sqlite3_finalize(q_stmt);
     }

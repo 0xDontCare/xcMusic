@@ -10,8 +10,10 @@
 #include <ctime>
 #include <filesystem>
 #include <map>
+#include <random>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace xcm {
 
@@ -158,6 +160,32 @@ void populate_derived_path_fields(UiTrack& t) {
     t.extension = std::move(ext);
 }
 
+std::string escape_query_quoted(const std::string& val) {
+    std::string out;
+    out.reserve(val.size() + 4);
+    for (char c : val) {
+        if (c == '\\' || c == '"') {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+UiTrack make_placeholder_ephemeral_track(const std::string& filepath) {
+    UiTrack t;
+    t.track_id   = 0;
+    t.in_library = false;
+    t.filepath   = filepath;
+    populate_derived_path_fields(t);
+    std::filesystem::path p(filepath);
+    t.title  = p.stem().string();
+    if (t.title.empty()) t.title = t.filename.empty() ? filepath : t.filename;
+    t.artist = "(Missing File)";
+    t.album  = "";
+    return t;
+}
+
 UiTrack db_record_to_ui_track(const DbTrackRecord& r, bool in_lib = true) {
     UiTrack t;
     t.track_id        = r.track_id;
@@ -289,13 +317,21 @@ void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr, Databas
 
     all_tracks.clear();
     queue_track_indices.clear();
+    selected_queue_mask.clear();
     reset_shuffle_history();
     active_queue_pos = 0;
     selected_queue_pos = 0;
+    last_clicked_queue_pos = 0;
+    has_cached_active_track = false;
+    cached_active_track = UiTrack{};
     elapsed_sec = 0.0;
+    marquee_scroll_sec = 0.0;
     seek_bar_dragging = false;
     seek_preview_sec = 0.0f;
     playback_status = PlaybackStatus::Stopped;
+    selected_playlist_row = 0;
+    selected_history_row = 0;
+    change_path_modal = ChangePathModalState{};
     table_column_mask = kDefaultTrackTableColMask;
     tracks_table_layout = DbTableLayout{};
     tracks_table_layout.visibility_mask = kDefaultTrackTableColMask;
@@ -381,23 +417,39 @@ void UiState::reload_from_database() {
         return;
     }
 
-    // Preserve currently queued tracks (both tracked by track_id and untracked by filepath)
+    // Preserve currently queued tracks (both tracked by track_id and untracked by filepath) & selection
     struct SavedQueueEntry {
         uint64_t    track_id = 0;
         std::string filepath;
         bool        in_library = true;
+        bool        was_selected = false;
         UiTrack     ephemeral_copy{};
     };
 
+    const bool had_active_playing =
+        (playback_status == PlaybackStatus::Playing || playback_status == PlaybackStatus::Paused);
+    const bool had_cached_before = has_cached_active_track;
+    UiTrack active_snapshot{};
+    bool has_active_snapshot = false;
+    if (had_active_playing && !had_cached_before) {
+        if (const UiTrack* cur = current_track()) {
+            active_snapshot     = *cur;
+            has_active_snapshot = true;
+        }
+    }
+
     int prev_active_pos = active_queue_pos;
+    int prev_sel_pos    = selected_queue_pos;
     std::vector<SavedQueueEntry> prev_queue;
     prev_queue.reserve(queue_track_indices.size());
-    for (int idx : queue_track_indices) {
+    for (size_t qi = 0; qi < queue_track_indices.size(); ++qi) {
+        int idx = queue_track_indices[qi];
         if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
             SavedQueueEntry e;
-            e.track_id   = all_tracks[idx].track_id;
-            e.filepath   = all_tracks[idx].filepath;
-            e.in_library = all_tracks[idx].in_library;
+            e.track_id     = all_tracks[idx].track_id;
+            e.filepath     = all_tracks[idx].filepath;
+            e.in_library   = all_tracks[idx].in_library;
+            e.was_selected = (qi < selected_queue_mask.size() && selected_queue_mask[qi] != 0);
             if (!e.in_library) e.ephemeral_copy = all_tracks[idx];
             prev_queue.push_back(std::move(e));
         }
@@ -425,9 +477,11 @@ void UiState::reload_from_database() {
         all_tracks.push_back(db_record_to_ui_track(r, true));
     }
 
-    // Rebuild queue indices mapped to new all_tracks vector (preserving untracked ephemeral items too)
+    // Rebuild queue indices mapped to new all_tracks vector (preserving untracked ephemeral items & selection)
     queue_track_indices.clear();
-    int restored_active_pos = 0;
+    selected_queue_mask.clear();
+    int restored_active_pos = -1;
+    int restored_sel_pos    = -1;
     for (size_t qi = 0; qi < prev_queue.size(); ++qi) {
         const auto& e = prev_queue[qi];
         int mapped_idx = -1;
@@ -445,14 +499,54 @@ void UiState::reload_from_database() {
             all_tracks.push_back(e.ephemeral_copy);
         }
         if (mapped_idx >= 0) {
+            int new_qpos = static_cast<int>(queue_track_indices.size());
             if (static_cast<int>(qi) == prev_active_pos) {
-                restored_active_pos = static_cast<int>(queue_track_indices.size());
+                restored_active_pos = new_qpos;
+            }
+            if (static_cast<int>(qi) == prev_sel_pos) {
+                restored_sel_pos = new_qpos;
             }
             queue_track_indices.push_back(mapped_idx);
+            selected_queue_mask.push_back(e.was_selected ? 1 : 0);
         }
     }
-    active_queue_pos = restored_active_pos;
-    selected_queue_pos = std::clamp(selected_queue_pos, 0, std::max(0, static_cast<int>(queue_track_indices.size()) - 1));
+
+    if (had_cached_before) {
+        // Refresh cached track metadata if it still exists in DB/all_tracks, but remain cached until EOF or new play
+        if (cached_active_track.track_id != 0) {
+            auto it = id_to_idx.find(cached_active_track.track_id);
+            if (it != id_to_idx.end()) {
+                cached_active_track = all_tracks[it->second];
+            } else {
+                cached_active_track.in_library = false;
+                cached_active_track.track_id   = 0;
+            }
+        }
+        active_queue_pos = -1;
+    } else if (restored_active_pos >= 0) {
+        active_queue_pos = restored_active_pos;
+    } else if (has_active_snapshot) {
+        // Active playing/paused track disappeared from queue/DB: keep it cached until EOF
+        cached_active_track = std::move(active_snapshot);
+        if (cached_active_track.track_id != 0 && id_to_idx.find(cached_active_track.track_id) == id_to_idx.end()) {
+            cached_active_track.in_library = false;
+            cached_active_track.track_id   = 0;
+        }
+        has_cached_active_track = true;
+        active_queue_pos        = -1;
+    } else {
+        active_queue_pos = 0;
+    }
+
+    if (queue_track_indices.empty()) {
+        selected_queue_pos     = 0;
+        last_clicked_queue_pos = 0;
+    } else {
+        selected_queue_pos     = (restored_sel_pos >= 0)
+                                     ? restored_sel_pos
+                                     : std::clamp(selected_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
+        last_clicked_queue_pos = std::clamp(last_clicked_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
+    }
     reset_shuffle_history();
 
     // Reload playlists & history
@@ -544,7 +638,8 @@ void UiState::rebuild_autodj_planner_pool() {
     if (autodj_source_idx == 0 && !queue_track_indices.empty()) {
         filter_ids.reserve(queue_track_indices.size());
         for (int idx : queue_track_indices) {
-            if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
+            if (idx >= 0 && idx < static_cast<int>(all_tracks.size()) &&
+                all_tracks[idx].in_library && all_tracks[idx].track_id != 0) {
                 filter_ids.push_back(all_tracks[idx].track_id);
             }
         }
@@ -554,7 +649,8 @@ void UiState::rebuild_autodj_planner_pool() {
     } else if (autodj_source_idx == 2 && !filtered_track_indices.empty()) {
         filter_ids.reserve(filtered_track_indices.size());
         for (int idx : filtered_track_indices) {
-            if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
+            if (idx >= 0 && idx < static_cast<int>(all_tracks.size()) &&
+                all_tracks[idx].in_library && all_tracks[idx].track_id != 0) {
                 filter_ids.push_back(all_tracks[idx].track_id);
             }
         }
@@ -576,6 +672,7 @@ void UiState::compute_autodj_next_plan(bool commit_step) {
 
     autodj_deck_a_track = std::clamp(autodj_deck_a_track, 0, static_cast<int>(all_tracks.size()) - 1);
     const UiTrack& trk_a = all_tracks[autodj_deck_a_track];
+    if (!trk_a.in_library || trk_a.track_id == 0) return;
     uint64_t deck_a_tid = trk_a.track_id;
 
     TransitionPlanResult plan = autodj_planner.plan_next_transition(deck_a_tid, commit_step, false);
@@ -585,7 +682,7 @@ void UiState::compute_autodj_next_plan(bool commit_step) {
     autodj_tracks_played_in_arc = plan.arc_step;
 
     for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
-        if (all_tracks[i].track_id == plan.command.incoming_track_id) {
+        if (all_tracks[i].in_library && all_tracks[i].track_id == plan.command.incoming_track_id) {
             autodj_deck_b_track = i;
             break;
         }
@@ -617,11 +714,20 @@ void UiState::compute_autodj_next_plan(bool commit_step) {
 
 void UiState::trigger_autodj_transition_now() {
     if (all_tracks.empty()) return;
-    autodj_enabled = true;
-    if (!queue_track_indices.empty()) {
-        int qpos = std::clamp(active_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
-        autodj_deck_a_track = std::clamp(queue_track_indices[qpos], 0, static_cast<int>(all_tracks.size()) - 1);
+    if (!queue_track_indices.empty() && active_queue_pos >= 0 &&
+        active_queue_pos < static_cast<int>(queue_track_indices.size())) {
+        int tidx = std::clamp(queue_track_indices[active_queue_pos], 0, static_cast<int>(all_tracks.size()) - 1);
+        if (!all_tracks[tidx].in_library || all_tracks[tidx].track_id == 0) {
+            library_status_msg = "AutoDJ cannot mix untracked external queue files.";
+            return;
+        }
+        autodj_deck_a_track = tidx;
     }
+    if (autodj_deck_a_track < 0 || autodj_deck_a_track >= static_cast<int>(all_tracks.size()) ||
+        !all_tracks[autodj_deck_a_track].in_library || all_tracks[autodj_deck_a_track].track_id == 0) {
+        return;
+    }
+    autodj_enabled = true;
     if (!autodj_planner.last_plan().valid ||
         autodj_planner.last_plan().command.outgoing_track_id != all_tracks[autodj_deck_a_track].track_id) {
         compute_autodj_next_plan(false);
@@ -648,19 +754,135 @@ void UiState::clear_library_database() {
     if (!db_manager) return;
     transport_stop();
     queue_track_indices.clear();
+    selected_queue_mask.clear();
+    active_queue_pos = 0;
+    selected_queue_pos = 0;
+    last_clicked_queue_pos = 0;
     reset_shuffle_history();
     db_manager->clear_all_tracks();
     reload_from_database();
     library_status_msg = "Cleared all tracks from SQLite database.";
 }
 
+int UiState::remove_tracks_from_library(const std::vector<int>& track_indices) {
+    if (!db_manager || track_indices.empty()) return 0;
+
+    std::vector<uint64_t> tids;
+    tids.reserve(track_indices.size());
+    std::unordered_set<uint64_t> seen;
+    for (int tidx : track_indices) {
+        if (tidx < 0 || tidx >= static_cast<int>(all_tracks.size())) continue;
+        const UiTrack& t = all_tracks[tidx];
+        if (t.in_library && t.track_id != 0 && seen.insert(t.track_id).second) {
+            tids.push_back(t.track_id);
+        }
+    }
+    if (tids.empty()) return 0;
+
+    int deleted = db_manager->delete_tracks(tids);
+    reload_from_database();
+
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "Removed %d track(s) from library database (files kept on disk).", deleted);
+    library_status_msg = buf;
+    return deleted;
+}
+
 void UiState::set_track_rating(int track_idx, int rating) {
     if (track_idx < 0 || track_idx >= static_cast<int>(all_tracks.size())) return;
+    // Strictly respect tracked-DB rules: untracked files cannot store DB ratings
+    if (!all_tracks[track_idx].in_library || all_tracks[track_idx].track_id == 0) return;
+
     int clamped = std::clamp(rating, 0, 5);
     all_tracks[track_idx].rating = clamped;
-    if (db_manager && all_tracks[track_idx].in_library && all_tracks[track_idx].track_id != 0) {
+    if (has_cached_active_track &&
+        cached_active_track.in_library &&
+        cached_active_track.track_id == all_tracks[track_idx].track_id) {
+        cached_active_track.rating = clamped;
+    }
+    if (db_manager) {
         db_manager->update_track_rating(all_tracks[track_idx].track_id, clamped);
     }
+}
+
+void UiState::set_current_track_rating(int rating) {
+    const UiTrack* cur = current_track();
+    if (!cur || !cur->in_library || cur->track_id == 0) return;
+    int clamped = std::clamp(rating, 0, 5);
+    if (has_cached_active_track) {
+        cached_active_track.rating = clamped;
+        for (auto& t : all_tracks) {
+            if (t.in_library && t.track_id == cached_active_track.track_id) {
+                t.rating = clamped;
+            }
+        }
+        if (db_manager) {
+            db_manager->update_track_rating(cached_active_track.track_id, clamped);
+        }
+        return;
+    }
+    if (!queue_track_indices.empty() &&
+        active_queue_pos >= 0 &&
+        active_queue_pos < static_cast<int>(queue_track_indices.size())) {
+        set_track_rating(queue_track_indices[active_queue_pos], clamped);
+    }
+}
+
+void UiState::add_tracks_to_playlist(int playlist_idx, const std::vector<int>& track_indices) {
+    if (!db_manager || playlist_idx < 0 || playlist_idx >= static_cast<int>(playlists.size())) return;
+    auto tids = db_manager->load_playlist_tracks(playlists[playlist_idx].playlist_id);
+    size_t added = 0;
+    for (int tidx : track_indices) {
+        if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size()) &&
+            all_tracks[tidx].in_library && all_tracks[tidx].track_id != 0) {
+            tids.push_back(all_tracks[tidx].track_id);
+            added++;
+        }
+    }
+    if (added == 0) return;
+    db_manager->save_playlist_tracks(playlists[playlist_idx].playlist_id, tids);
+    playlists = db_manager->list_playlists();
+    refresh_selected_playlist_tracks();
+    library_status_msg = "Added " + std::to_string(added) + " track(s) to playlist '" +
+                         playlists[std::min(playlist_idx, static_cast<int>(playlists.size()) - 1)].name + "'.";
+}
+
+void UiState::search_library_artist(const std::string& artist) {
+    if (artist.empty()) return;
+    std::string q = "?artist=\"" + escape_query_quoted(artist) + "\"";
+    std::snprintf(search_query, sizeof(search_query), "%s", q.c_str());
+    reset_library_filter_selections();
+    rebuild_library_filters();
+    workspace_tab = WorkspaceTab::MediaLibrary;
+    library_nav   = LibraryNavNode::LocalMedia;
+}
+
+void UiState::search_library_album(const std::string& album) {
+    if (album.empty()) return;
+    std::string q = "?album=\"" + escape_query_quoted(album) + "\"";
+    std::snprintf(search_query, sizeof(search_query), "%s", q.c_str());
+    reset_library_filter_selections();
+    rebuild_library_filters();
+    workspace_tab = WorkspaceTab::MediaLibrary;
+    library_nav   = LibraryNavNode::LocalMedia;
+}
+
+int UiState::find_track_index_by_id_or_path(uint64_t track_id, const std::string& filepath) const {
+    if (track_id != 0) {
+        for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+            if (all_tracks[i].in_library && all_tracks[i].track_id == track_id) {
+                return i;
+            }
+        }
+    }
+    if (!filepath.empty()) {
+        for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+            if (all_tracks[i].filepath == filepath) {
+                return i;
+            }
+        }
+    }
+    return -1;
 }
 
 // =============================================================================
@@ -970,6 +1192,11 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
             if (db_manager->load_track_by_id(t.track_id, refreshed)) {
                 t = db_record_to_ui_track(refreshed, true);
             }
+            if (has_cached_active_track &&
+                ((t.in_library && t.track_id != 0 && cached_active_track.track_id == t.track_id) ||
+                 cached_active_track.filepath == t.filepath)) {
+                cached_active_track = t;
+            }
             if (t.filepath == active_filepath) active_track_updated = true;
             saved_count++;
         } else {
@@ -1049,6 +1276,11 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
                     audio_engine->set_deck_a_beat_grid(t.bpm, pn->beat_timestamps, pn->is_downbeat);
                 }
             }
+            if (has_cached_active_track &&
+                ((t.in_library && t.track_id != 0 && cached_active_track.track_id == t.track_id) ||
+                 cached_active_track.filepath == t.filepath)) {
+                cached_active_track = t;
+            }
             if (t.filepath == active_filepath) active_track_updated = true;
             saved_count++;
         }
@@ -1119,6 +1351,9 @@ bool UiState::metadata_editor_clear_db_overrides() {
             DbTrackRecord refreshed;
             if (db_manager->load_track_by_id(t.track_id, refreshed)) {
                 t = db_record_to_ui_track(refreshed, true);
+                if (has_cached_active_track && cached_active_track.track_id == t.track_id) {
+                    cached_active_track = t;
+                }
             }
         }
     }
@@ -1139,7 +1374,8 @@ void UiState::create_new_playlist(const std::string& name, bool from_current_que
         std::vector<uint64_t> tids;
         tids.reserve(queue_track_indices.size());
         for (int idx : queue_track_indices) {
-            if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
+            if (idx >= 0 && idx < static_cast<int>(all_tracks.size()) &&
+                all_tracks[idx].in_library && all_tracks[idx].track_id != 0) {
                 tids.push_back(all_tracks[idx].track_id);
             }
         }
@@ -1200,7 +1436,12 @@ void UiState::load_selected_playlist_to_queue(bool auto_play) {
     queue_track_indices = selected_playlist_track_indices;
     active_queue_pos = 0;
     selected_queue_pos = 0;
+    last_clicked_queue_pos = 0;
+    selected_queue_mask.assign(queue_track_indices.size(), 0);
+    if (!selected_queue_mask.empty()) selected_queue_mask[0] = 1;
+    has_cached_active_track = false;
     reset_shuffle_history();
+    rebuild_autodj_planner_pool();
     load_active_queue_track(auto_play);
 }
 
@@ -1210,7 +1451,8 @@ void UiState::save_current_queue_to_selected_playlist() {
     std::vector<uint64_t> tids;
     tids.reserve(queue_track_indices.size());
     for (int tidx : queue_track_indices) {
-        if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size())) {
+        if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size()) &&
+            all_tracks[tidx].in_library && all_tracks[tidx].track_id != 0) {
             tids.push_back(all_tracks[tidx].track_id);
         }
     }
@@ -1247,7 +1489,7 @@ bool UiState::import_m3u8_to_queue(const std::string& m3u_path, bool auto_play) 
         path_map[all_tracks[i].filepath] = i;
     }
 
-    std::vector<DbTrackRecord> newly_scanned;
+    std::vector<DbTrackRecord> newly_scanned_tracked;
     std::vector<int> new_queue;
     for (const auto& fp : filepaths) {
         auto it = path_map.find(fp);
@@ -1256,25 +1498,40 @@ bool UiState::import_m3u8_to_queue(const std::string& m3u_path, bool auto_play) 
         } else {
             DbTrackRecord rec;
             if (LibraryScanner::scan_single_file(fp, rec)) {
-                newly_scanned.push_back(rec);
+                auto it2 = path_map.find(rec.filepath);
+                if (it2 != path_map.end()) {
+                    new_queue.push_back(it2->second);
+                    continue;
+                }
+                const bool tracked = is_path_in_watched_folders(rec.filepath);
+                if (tracked) {
+                    newly_scanned_tracked.push_back(rec);
+                } else {
+                    rec.track_id = 0;
+                }
                 int new_idx = static_cast<int>(all_tracks.size());
-                all_tracks.push_back(db_record_to_ui_track(rec));
+                all_tracks.push_back(db_record_to_ui_track(rec, tracked));
                 path_map[rec.filepath] = new_idx;
                 new_queue.push_back(new_idx);
             }
         }
     }
 
-    if (db_manager && !newly_scanned.empty()) {
-        db_manager->upsert_tracks_batch(newly_scanned);
+    if (db_manager && !newly_scanned_tracked.empty()) {
+        db_manager->upsert_tracks_batch(newly_scanned_tracked);
     }
 
     if (!new_queue.empty()) {
         queue_track_indices = std::move(new_queue);
         active_queue_pos = 0;
         selected_queue_pos = 0;
+        last_clicked_queue_pos = 0;
+        selected_queue_mask.assign(queue_track_indices.size(), 0);
+        selected_queue_mask[0] = 1;
+        has_cached_active_track = false;
         reset_shuffle_history();
         rebuild_library_filters();
+        rebuild_autodj_planner_pool();
         load_active_queue_track(auto_play);
         library_status_msg = "Imported " + std::to_string(queue_track_indices.size()) + " tracks from " + m3u_path;
         return true;
@@ -1331,10 +1588,17 @@ void UiState::record_shuffle_visit(int queue_pos) {
 }
 
 void UiState::load_active_queue_track(bool auto_play) {
+    // Switching to an active queue track replaces any previously cached removed track
+    has_cached_active_track = false;
+    if (!queue_track_indices.empty()) {
+        active_queue_pos = std::clamp(active_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
+    }
+
     const UiTrack* cur = current_track();
     if (!cur) {
         playback_status = PlaybackStatus::Stopped;
         elapsed_sec = 0.0;
+        marquee_scroll_sec = 0.0;
         cover_art_rgba.clear();
         cover_art_width = 0;
         cover_art_height = 0;
@@ -1345,13 +1609,17 @@ void UiState::load_active_queue_track(bool auto_play) {
     }
 
     elapsed_sec = 0.0;
+    marquee_scroll_sec = 0.0;
     seek_bar_dragging = false;
     seek_preview_sec = 0.0f;
     autodj_prefetch_triggered = false;
 
     if (!queue_track_indices.empty()) {
         int qpos = std::clamp(active_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
-        autodj_deck_a_track = std::clamp(queue_track_indices[qpos], 0, std::max(0, static_cast<int>(all_tracks.size()) - 1));
+        int tidx = std::clamp(queue_track_indices[qpos], 0, std::max(0, static_cast<int>(all_tracks.size()) - 1));
+        if (all_tracks[tidx].in_library) {
+            autodj_deck_a_track = tidx;
+        }
     }
 
     if (audio_engine) {
@@ -1370,9 +1638,11 @@ void UiState::load_active_queue_track(bool auto_play) {
             return;
         }
 
-        const PlannerTrackNode* pn_a = autodj_planner.find_node(cur->track_id);
-        if (pn_a) {
-            audio_engine->set_deck_a_beat_grid(pn_a->nominal_bpm, pn_a->beat_timestamps, pn_a->is_downbeat);
+        if (cur->in_library && cur->track_id != 0) {
+            const PlannerTrackNode* pn_a = autodj_planner.find_node(cur->track_id);
+            if (pn_a) {
+                audio_engine->set_deck_a_beat_grid(pn_a->nominal_bpm, pn_a->beat_timestamps, pn_a->is_downbeat);
+            }
         }
 
         AudioStreamInfo sinfo = audio_engine->active_stream_info();
@@ -1386,7 +1656,7 @@ void UiState::load_active_queue_track(bool auto_play) {
             }
         }
 
-        if (autodj_enabled) {
+        if (autodj_enabled && cur->in_library && cur->track_id != 0) {
             compute_autodj_next_plan(false);
         }
     }
@@ -1411,13 +1681,22 @@ void UiState::load_active_queue_track(bool auto_play) {
 }
 
 void UiState::transport_play() {
+    if (has_cached_active_track && playback_status != PlaybackStatus::Stopped) {
+        playback_status = PlaybackStatus::Playing;
+        if (audio_engine) {
+            audio_engine->set_playing(true);
+        }
+        return;
+    }
     if (queue_track_indices.empty()) {
         // If queue is empty but library has tracks, enqueue selected or first track
         if (!filtered_track_indices.empty()) {
             int row = std::clamp(selected_library_row, 0, static_cast<int>(filtered_track_indices.size()) - 1);
             queue_track_indices.push_back(filtered_track_indices[row]);
+            selected_queue_mask.assign(1, 1);
             active_queue_pos = 0;
             selected_queue_pos = 0;
+            last_clicked_queue_pos = 0;
             reset_shuffle_history();
             load_active_queue_track(true);
         }
@@ -1457,7 +1736,12 @@ void UiState::transport_play_pause_toggle() {
 
 void UiState::transport_stop() {
     playback_status = PlaybackStatus::Stopped;
+    has_cached_active_track = false;
+    if (!queue_track_indices.empty() && active_queue_pos < 0) {
+        active_queue_pos = 0;
+    }
     elapsed_sec = 0.0;
+    marquee_scroll_sec = 0.0;
     seek_bar_dragging = false;
     seek_preview_sec = 0.0f;
     if (audio_engine) {
@@ -1466,9 +1750,22 @@ void UiState::transport_stop() {
 }
 
 void UiState::transport_prev() {
-    if (queue_track_indices.empty()) return;
-    if (elapsed_sec > 4.0) {
+    if (elapsed_sec > 4.0 && (has_cached_active_track || !queue_track_indices.empty())) {
         transport_seek(0.0);
+        return;
+    }
+    if (queue_track_indices.empty()) {
+        if (has_cached_active_track) {
+            transport_seek(0.0);
+        }
+        return;
+    }
+    if (has_cached_active_track) {
+        const bool was_playing = (playback_status == PlaybackStatus::Playing);
+        has_cached_active_track = false;
+        active_queue_pos = 0;
+        select_queue_pos(active_queue_pos, false, false);
+        load_active_queue_track(was_playing);
         return;
     }
 
@@ -1479,7 +1776,7 @@ void UiState::transport_prev() {
         int prev_pos = shuffle_history[shuffle_history_cursor];
         if (prev_pos >= 0 && prev_pos < static_cast<int>(queue_track_indices.size())) {
             active_queue_pos   = prev_pos;
-            selected_queue_pos = active_queue_pos;
+            select_queue_pos(active_queue_pos, false, false);
             load_active_queue_track(playback_status == PlaybackStatus::Playing);
             return;
         }
@@ -1490,12 +1787,25 @@ void UiState::transport_prev() {
     } else if (repeat_mode == RepeatMode::All) {
         active_queue_pos = static_cast<int>(queue_track_indices.size()) - 1;
     }
-    selected_queue_pos = active_queue_pos;
+    select_queue_pos(active_queue_pos, false, false);
     load_active_queue_track(playback_status == PlaybackStatus::Playing);
 }
 
 void UiState::transport_next() {
-    if (queue_track_indices.empty()) return;
+    if (queue_track_indices.empty()) {
+        if (has_cached_active_track) {
+            transport_stop();
+        }
+        return;
+    }
+    if (has_cached_active_track) {
+        const bool was_playing = (playback_status == PlaybackStatus::Playing);
+        has_cached_active_track = false;
+        active_queue_pos = 0;
+        select_queue_pos(active_queue_pos, false, false);
+        load_active_queue_track(was_playing);
+        return;
+    }
 
     if (shuffle_enabled && queue_track_indices.size() > 1) {
         // Ensure current track is in shuffle_history
@@ -1509,8 +1819,8 @@ void UiState::transport_next() {
             shuffle_history_cursor++;
             int next_pos = shuffle_history[shuffle_history_cursor];
             if (next_pos >= 0 && next_pos < static_cast<int>(queue_track_indices.size())) {
-                active_queue_pos   = next_pos;
-                selected_queue_pos = active_queue_pos;
+                active_queue_pos = next_pos;
+                select_queue_pos(active_queue_pos, false, false);
                 load_active_queue_track(playback_status == PlaybackStatus::Playing);
                 return;
             }
@@ -1553,7 +1863,7 @@ void UiState::transport_next() {
         return;
     }
 
-    selected_queue_pos = active_queue_pos;
+    select_queue_pos(active_queue_pos, false, false);
     load_active_queue_track(playback_status == PlaybackStatus::Playing);
 }
 
@@ -1581,16 +1891,18 @@ void UiState::sync_active_replaygain() {
     }
 }
 
-void UiState::play_external_file(const std::string& filepath) {
+int UiState::enqueue_external_file(const std::string& filepath, bool play_now) {
     DbTrackRecord rec;
     std::string err_msg;
     if (!LibraryScanner::scan_single_file(filepath, rec, &err_msg)) {
-        playback_error_msg = err_msg.empty()
-                                 ? ("Cannot play incompatible or corrupted file: " + filepath)
-                                 : err_msg;
-        library_status_msg        = playback_error_msg;
-        show_playback_error_modal = true;
-        return;
+        if (play_now) {
+            playback_error_msg = err_msg.empty()
+                                     ? ("Cannot play incompatible or corrupted file: " + filepath)
+                                     : err_msg;
+            library_status_msg        = playback_error_msg;
+            show_playback_error_modal = true;
+        }
+        return -1;
     }
 
     // Check if track already exists in all_tracks (tracked or untracked)
@@ -1603,6 +1915,7 @@ void UiState::play_external_file(const std::string& filepath) {
         }
     }
 
+    bool library_changed = false;
     if (found_idx >= 0) {
         // Refresh tracked track from DB if tracked (preserves DB overrides!)
         if (all_tracks[found_idx].in_library && db_manager && all_tracks[found_idx].track_id != 0) {
@@ -1627,6 +1940,7 @@ void UiState::play_external_file(const std::string& filepath) {
             }
             found_idx = static_cast<int>(all_tracks.size());
             all_tracks.push_back(db_record_to_ui_track(rec, true));
+            library_changed = true;
         } else {
             // External / untracked file: never insert into xcmusic.db tracks!
             rec.track_id = 0;
@@ -1636,11 +1950,594 @@ void UiState::play_external_file(const std::string& filepath) {
     }
 
     queue_track_indices.push_back(found_idx);
-    active_queue_pos = static_cast<int>(queue_track_indices.size()) - 1;
-    selected_queue_pos = active_queue_pos;
+    sync_queue_selection_size();
+    const int new_qpos = static_cast<int>(queue_track_indices.size()) - 1;
 
-    rebuild_library_filters();
+    if (library_changed) {
+        rebuild_library_filters();
+    }
+    rebuild_autodj_planner_pool();
+
+    if (play_now) {
+        active_queue_pos = new_qpos;
+        select_queue_pos(new_qpos, false, false);
+        load_active_queue_track(true);
+    }
+    return found_idx;
+}
+
+void UiState::play_external_file(const std::string& filepath) {
+    enqueue_external_file(filepath, true);
+}
+
+size_t UiState::add_files_to_queue(const std::vector<std::string>& filepaths) {
+    size_t added = 0;
+    size_t skipped = 0;
+    for (const auto& fp : filepaths) {
+        if (fp.empty()) continue;
+        if (enqueue_external_file(fp, false) >= 0) {
+            added++;
+        } else {
+            skipped++;
+        }
+    }
+    if (added > 0) {
+        char buf[160];
+        if (skipped > 0) {
+            std::snprintf(buf, sizeof(buf), "Added %zu file(s) to queue (%zu unsupported/skipped).", added, skipped);
+        } else {
+            std::snprintf(buf, sizeof(buf), "Added %zu file(s) to queue.", added);
+        }
+        library_status_msg = buf;
+    } else if (skipped > 0) {
+        library_status_msg = "No supported audio files were added to queue.";
+    }
+    return added;
+}
+
+size_t UiState::add_directory_to_queue(const std::string& dir_path) {
+    if (dir_path.empty()) return 0;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(dir_path, ec) || !fs::is_directory(dir_path, ec)) {
+        library_status_msg = "Directory does not exist: " + dir_path;
+        return 0;
+    }
+
+    std::vector<std::string> candidate_files;
+    for (const auto& entry : fs::recursive_directory_iterator(
+             dir_path, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        if (!entry.is_regular_file(ec)) continue;
+        std::string p = entry.path().string();
+        if (LibraryScanner::is_supported_audio_file(p)) {
+            candidate_files.push_back(std::move(p));
+        }
+    }
+    std::sort(candidate_files.begin(), candidate_files.end(),
+              [](const std::string& a, const std::string& b) {
+                  return compare_case_insensitive(a, b) < 0;
+              });
+
+    size_t added = add_files_to_queue(candidate_files);
+    if (added > 0) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "Added %zu track(s) from directory to queue.", added);
+        library_status_msg = buf;
+    }
+    return added;
+}
+
+// =============================================================================
+// Active Queue Multi-Selection, Cached Playback & Queue Operations (Phase 8)
+// =============================================================================
+void UiState::sync_queue_selection_size() {
+    if (selected_queue_mask.size() != queue_track_indices.size()) {
+        selected_queue_mask.resize(queue_track_indices.size(), 0);
+    }
+    if (queue_track_indices.empty()) {
+        selected_queue_pos     = 0;
+        last_clicked_queue_pos = 0;
+    } else {
+        int max_pos = static_cast<int>(queue_track_indices.size()) - 1;
+        selected_queue_pos     = std::clamp(selected_queue_pos, 0, max_pos);
+        last_clicked_queue_pos = std::clamp(last_clicked_queue_pos, 0, max_pos);
+    }
+}
+
+bool UiState::is_queue_pos_selected(int qpos) const {
+    if (qpos < 0 || qpos >= static_cast<int>(queue_track_indices.size())) return false;
+    if (qpos < static_cast<int>(selected_queue_mask.size())) {
+        return selected_queue_mask[qpos] != 0;
+    }
+    return selected_queue_pos == qpos;
+}
+
+void UiState::select_queue_pos(int qpos, bool ctrl_held, bool shift_held) {
+    const int n = static_cast<int>(queue_track_indices.size());
+    if (qpos < 0 || qpos >= n) return;
+    if (static_cast<int>(selected_queue_mask.size()) != n) {
+        selected_queue_mask.assign(static_cast<size_t>(n), 0);
+    }
+
+    if (shift_held) {
+        int anchor = std::clamp(last_clicked_queue_pos, 0, n - 1);
+        if (!ctrl_held) {
+            std::fill(selected_queue_mask.begin(), selected_queue_mask.end(), 0);
+        }
+        int lo = std::min(anchor, qpos);
+        int hi = std::max(anchor, qpos);
+        for (int p = lo; p <= hi; ++p) {
+            selected_queue_mask[p] = 1;
+        }
+        selected_queue_pos = qpos;
+    } else if (ctrl_held) {
+        selected_queue_mask[qpos] = (selected_queue_mask[qpos] == 0) ? 1 : 0;
+        last_clicked_queue_pos    = qpos;
+        selected_queue_pos        = qpos;
+    } else {
+        std::fill(selected_queue_mask.begin(), selected_queue_mask.end(), 0);
+        selected_queue_mask[qpos] = 1;
+        last_clicked_queue_pos    = qpos;
+        selected_queue_pos        = qpos;
+    }
+}
+
+void UiState::queue_select_all() {
+    selected_queue_mask.assign(queue_track_indices.size(), 1);
+    if (!queue_track_indices.empty()) {
+        selected_queue_pos = std::clamp(selected_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
+    }
+}
+
+void UiState::queue_select_none() {
+    selected_queue_mask.assign(queue_track_indices.size(), 0);
+}
+
+void UiState::queue_invert_selection() {
+    sync_queue_selection_size();
+    for (uint8_t& v : selected_queue_mask) {
+        v = (v == 0) ? 1 : 0;
+    }
+    for (int i = 0; i < static_cast<int>(selected_queue_mask.size()); ++i) {
+        if (selected_queue_mask[i] != 0) {
+            selected_queue_pos = i;
+            break;
+        }
+    }
+}
+
+std::vector<int> UiState::get_selected_queue_positions() const {
+    std::vector<int> out;
+    const int n = static_cast<int>(queue_track_indices.size());
+    if (static_cast<int>(selected_queue_mask.size()) == n) {
+        for (int i = 0; i < n; ++i) {
+            if (selected_queue_mask[i] != 0) {
+                out.push_back(i);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<int> UiState::get_selected_queue_track_indices() const {
+    std::vector<int> out;
+    auto positions = get_selected_queue_positions();
+    out.reserve(positions.size());
+    for (int qpos : positions) {
+        if (qpos >= 0 && qpos < static_cast<int>(queue_track_indices.size())) {
+            int tidx = queue_track_indices[qpos];
+            if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size())) {
+                out.push_back(tidx);
+            }
+        }
+    }
+    return out;
+}
+
+void UiState::cache_active_track_if_playing() {
+    if (has_cached_active_track) return;
+    if (playback_status == PlaybackStatus::Playing || playback_status == PlaybackStatus::Paused) {
+        if (const UiTrack* cur = current_track()) {
+            cached_active_track     = *cur;
+            has_cached_active_track = true;
+            active_queue_pos        = -1;
+        }
+    }
+}
+
+void UiState::queue_clear() {
+    cache_active_track_if_playing();
+    queue_track_indices.clear();
+    selected_queue_mask.clear();
+    active_queue_pos       = has_cached_active_track ? -1 : 0;
+    selected_queue_pos     = 0;
+    last_clicked_queue_pos = 0;
+    reset_shuffle_history();
+    rebuild_autodj_planner_pool();
+}
+
+int UiState::queue_remove_positions(const std::vector<int>& positions_to_remove) {
+    const int n = static_cast<int>(queue_track_indices.size());
+    if (n == 0 || positions_to_remove.empty()) return 0;
+    sync_queue_selection_size();
+
+    std::vector<uint8_t> remove_flag(static_cast<size_t>(n), 0);
+    int to_remove_cnt = 0;
+    int first_removed = n;
+    for (int p : positions_to_remove) {
+        if (p >= 0 && p < n && remove_flag[p] == 0) {
+            remove_flag[p] = 1;
+            to_remove_cnt++;
+            if (p < first_removed) first_removed = p;
+        }
+    }
+    if (to_remove_cnt == 0) return 0;
+
+    // If currently playing/paused track is being removed, keep it cached so playback finishes cleanly to EOF
+    if (!has_cached_active_track &&
+        active_queue_pos >= 0 && active_queue_pos < n &&
+        remove_flag[active_queue_pos] != 0) {
+        cache_active_track_if_playing();
+    }
+
+    std::vector<int>     new_queue;
+    std::vector<uint8_t> new_mask;
+    new_queue.reserve(static_cast<size_t>(n - to_remove_cnt));
+    new_mask.reserve(static_cast<size_t>(n - to_remove_cnt));
+
+    int new_active_pos = has_cached_active_track ? -1 : -1;
+    int new_sel_pos    = -1;
+    int new_anchor_pos = -1;
+
+    for (int i = 0; i < n; ++i) {
+        if (remove_flag[i] != 0) continue;
+        int new_idx = static_cast<int>(new_queue.size());
+        if (!has_cached_active_track && i == active_queue_pos) {
+            new_active_pos = new_idx;
+        }
+        if (i == selected_queue_pos) {
+            new_sel_pos = new_idx;
+        }
+        if (i == last_clicked_queue_pos) {
+            new_anchor_pos = new_idx;
+        }
+        new_queue.push_back(queue_track_indices[i]);
+        new_mask.push_back(selected_queue_mask[i]);
+    }
+
+    queue_track_indices = std::move(new_queue);
+    selected_queue_mask = std::move(new_mask);
+
+    const int new_n = static_cast<int>(queue_track_indices.size());
+    if (has_cached_active_track) {
+        active_queue_pos = -1;
+    } else if (new_active_pos >= 0) {
+        active_queue_pos = new_active_pos;
+    } else if (new_n > 0) {
+        active_queue_pos = std::clamp(first_removed, 0, new_n - 1);
+    } else {
+        active_queue_pos = 0;
+    }
+
+    if (new_n == 0) {
+        selected_queue_pos     = 0;
+        last_clicked_queue_pos = 0;
+    } else {
+        selected_queue_pos     = (new_sel_pos >= 0) ? new_sel_pos : std::clamp(first_removed, 0, new_n - 1);
+        last_clicked_queue_pos = (new_anchor_pos >= 0) ? new_anchor_pos : selected_queue_pos;
+    }
+
+    reset_shuffle_history();
+    rebuild_autodj_planner_pool();
+    return to_remove_cnt;
+}
+
+int UiState::queue_remove_selected() {
+    auto sel = get_selected_queue_positions();
+    if (sel.empty()) return 0;
+    int removed = queue_remove_positions(sel);
+    if (removed > 0) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "Removed %d item(s) from queue.", removed);
+        library_status_msg = buf;
+    }
+    return removed;
+}
+
+int UiState::queue_crop_selection() {
+    const int n = static_cast<int>(queue_track_indices.size());
+    if (n == 0) return 0;
+    sync_queue_selection_size();
+
+    bool any_selected = false;
+    for (uint8_t v : selected_queue_mask) {
+        if (v != 0) { any_selected = true; break; }
+    }
+    if (!any_selected) return 0;
+
+    std::vector<int> to_remove;
+    to_remove.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        if (selected_queue_mask[i] == 0) {
+            to_remove.push_back(i);
+        }
+    }
+    int removed = queue_remove_positions(to_remove);
+    if (removed > 0) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "Cropped queue to %zu selected item(s).", queue_track_indices.size());
+        library_status_msg = buf;
+    }
+    return removed;
+}
+
+int UiState::queue_remove_missing_items() {
+    std::vector<int> missing_pos;
+    std::error_code ec;
+    for (int i = 0; i < static_cast<int>(queue_track_indices.size()); ++i) {
+        int tidx = queue_track_indices[i];
+        if (tidx < 0 || tidx >= static_cast<int>(all_tracks.size())) {
+            missing_pos.push_back(i);
+            continue;
+        }
+        const std::string& fp = all_tracks[tidx].filepath;
+        if (fp.empty() || !std::filesystem::exists(fp, ec)) {
+            missing_pos.push_back(i);
+        }
+    }
+    int removed = queue_remove_positions(missing_pos);
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Removed %d missing item(s) from queue.", removed);
+    library_status_msg = buf;
+    return removed;
+}
+
+int UiState::queue_remove_duplicates() {
+    const int n = static_cast<int>(queue_track_indices.size());
+    if (n <= 1) return 0;
+    sync_queue_selection_size();
+
+    // Map unique key (filepath) -> first surviving queue position
+    std::unordered_map<std::string, int> first_seen_old_pos;
+    first_seen_old_pos.reserve(static_cast<size_t>(n));
+    std::vector<int> dup_positions;
+
+    for (int i = 0; i < n; ++i) {
+        int tidx = queue_track_indices[i];
+        std::string key;
+        if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size())) {
+            key = all_tracks[tidx].filepath;
+        } else {
+            key = "__invalid_" + std::to_string(tidx);
+        }
+        auto it = first_seen_old_pos.find(key);
+        if (it == first_seen_old_pos.end()) {
+            first_seen_old_pos.emplace(std::move(key), i);
+        } else {
+            // If the active playing item is a duplicate, keep it attached to the surviving first occurrence!
+            if (!has_cached_active_track && i == active_queue_pos) {
+                active_queue_pos = it->second;
+            }
+            if (selected_queue_mask[i] != 0) {
+                selected_queue_mask[it->second] = 1;
+            }
+            dup_positions.push_back(i);
+        }
+    }
+
+    int removed = queue_remove_positions(dup_positions);
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Removed %d duplicate entry(ies) from queue.", removed);
+    library_status_msg = buf;
+    return removed;
+}
+
+void UiState::queue_sort(QueueSortMode mode) {
+    const int n = static_cast<int>(queue_track_indices.size());
+    if (n <= 1) return;
+    sync_queue_selection_size();
+
+    struct QItem {
+        int     old_pos  = 0;
+        int     tidx     = 0;
+        uint8_t selected = 0;
+    };
+    std::vector<QItem> items;
+    items.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        items.push_back(QItem{i, queue_track_indices[i], selected_queue_mask[i]});
+    }
+
+    switch (mode) {
+        case QueueSortMode::ByTitle:
+            std::stable_sort(items.begin(), items.end(), [&](const QItem& a, const QItem& b) {
+                const UiTrack& ta = all_tracks[a.tidx];
+                const UiTrack& tb = all_tracks[b.tidx];
+                int c = compare_case_insensitive(ta.title, tb.title);
+                if (c != 0) return c < 0;
+                c = compare_case_insensitive(ta.artist, tb.artist);
+                if (c != 0) return c < 0;
+                return compare_case_insensitive(ta.filepath, tb.filepath) < 0;
+            });
+            break;
+        case QueueSortMode::ByFilename:
+            std::stable_sort(items.begin(), items.end(), [&](const QItem& a, const QItem& b) {
+                const UiTrack& ta = all_tracks[a.tidx];
+                const UiTrack& tb = all_tracks[b.tidx];
+                int c = compare_case_insensitive(ta.filename, tb.filename);
+                if (c != 0) return c < 0;
+                return compare_case_insensitive(ta.filepath, tb.filepath) < 0;
+            });
+            break;
+        case QueueSortMode::ByPathAndFilename:
+            std::stable_sort(items.begin(), items.end(), [&](const QItem& a, const QItem& b) {
+                const UiTrack& ta = all_tracks[a.tidx];
+                const UiTrack& tb = all_tracks[b.tidx];
+                return compare_case_insensitive(ta.filepath, tb.filepath) < 0;
+            });
+            break;
+        case QueueSortMode::Reverse:
+            std::reverse(items.begin(), items.end());
+            break;
+        case QueueSortMode::Randomize: {
+            std::random_device rd;
+            uint32_t seed = rd() ^ shuffle_prng_state ^ static_cast<uint32_t>(std::time(nullptr));
+            shuffle_prng_state = shuffle_prng_state * 1664525U + 1013904223U;
+            std::mt19937 rng(seed);
+            std::shuffle(items.begin(), items.end(), rng);
+            break;
+        }
+    }
+
+    int prev_active = active_queue_pos;
+    int prev_sel    = selected_queue_pos;
+    int prev_anchor = last_clicked_queue_pos;
+
+    for (int i = 0; i < n; ++i) {
+        queue_track_indices[i] = items[i].tidx;
+        selected_queue_mask[i] = items[i].selected;
+        if (!has_cached_active_track && items[i].old_pos == prev_active) {
+            active_queue_pos = i;
+        }
+        if (items[i].old_pos == prev_sel) {
+            selected_queue_pos = i;
+        }
+        if (items[i].old_pos == prev_anchor) {
+            last_clicked_queue_pos = i;
+        }
+    }
+
+    reset_shuffle_history();
+    rebuild_autodj_planner_pool();
+}
+
+void UiState::queue_play_tracks(const std::vector<int>& track_indices) {
+    if (track_indices.empty()) return;
+    queue_track_indices.clear();
+    queue_track_indices.reserve(track_indices.size());
+    for (int tidx : track_indices) {
+        if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size())) {
+            queue_track_indices.push_back(tidx);
+        }
+    }
+    if (queue_track_indices.empty()) return;
+    has_cached_active_track = false;
+    active_queue_pos        = 0;
+    selected_queue_pos      = 0;
+    last_clicked_queue_pos  = 0;
+    selected_queue_mask.assign(queue_track_indices.size(), 0);
+    selected_queue_mask[0]  = 1;
+    reset_shuffle_history();
+    rebuild_autodj_planner_pool();
     load_active_queue_track(true);
+}
+
+void UiState::queue_jump_to(int qpos) {
+    if (qpos < 0 || qpos >= static_cast<int>(queue_track_indices.size())) return;
+    has_cached_active_track = false;
+    active_queue_pos        = qpos;
+    select_queue_pos(qpos, false, false);
+    load_active_queue_track(true);
+}
+
+void UiState::queue_enqueue_tracks(const std::vector<int>& track_indices) {
+    bool added = false;
+    for (int tidx : track_indices) {
+        if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size())) {
+            queue_track_indices.push_back(tidx);
+            added = true;
+        }
+    }
+    if (added) {
+        sync_queue_selection_size();
+        rebuild_autodj_planner_pool();
+    }
+}
+
+void UiState::open_change_path_modal(int qpos) {
+    if (qpos < 0 || qpos >= static_cast<int>(queue_track_indices.size())) return;
+    int tidx = queue_track_indices[qpos];
+    if (tidx < 0 || tidx >= static_cast<int>(all_tracks.size())) return;
+
+    change_path_modal.queue_pos      = qpos;
+    change_path_modal.current_path   = all_tracks[tidx].filepath;
+    std::snprintf(change_path_modal.new_path, sizeof(change_path_modal.new_path),
+                  "%s", all_tracks[tidx].filepath.c_str());
+    change_path_modal.error_msg.clear();
+    change_path_modal.open_requested = true;
+}
+
+bool UiState::queue_change_entry_path(int qpos, const std::string& new_path, std::string* out_error) {
+    if (qpos < 0 || qpos >= static_cast<int>(queue_track_indices.size())) {
+        if (out_error) *out_error = "Invalid queue entry index.";
+        return false;
+    }
+
+    std::string trimmed = trim_str(new_path);
+    if (trimmed.empty()) {
+        if (out_error) *out_error = "New file path cannot be empty.";
+        return false;
+    }
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::string resolved = trimmed;
+    bool file_exists = fs::exists(trimmed, ec) && fs::is_regular_file(trimmed, ec);
+    if (file_exists) {
+        fs::path canon = fs::weakly_canonical(trimmed, ec);
+        if (!ec) resolved = canon.string();
+    }
+
+    // Updates ONLY the local active queue entry — NEVER writes to xcmusic.db!
+    int target_idx = -1;
+
+    if (file_exists) {
+        DbTrackRecord rec;
+        std::string scan_err;
+        if (!LibraryScanner::scan_single_file(resolved, rec, &scan_err)) {
+            if (out_error) {
+                *out_error = scan_err.empty()
+                                 ? ("Unsupported or unreadable audio file: " + resolved)
+                                 : scan_err;
+            }
+            return false;
+        }
+        // Check if this path already exists in all_tracks (tracked or ephemeral)
+        for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+            if (all_tracks[i].filepath == rec.filepath) {
+                target_idx = i;
+                break;
+            }
+        }
+        if (target_idx < 0) {
+            // Create local ephemeral UiTrack without inserting into SQLite DB
+            rec.track_id = 0;
+            target_idx = static_cast<int>(all_tracks.size());
+            all_tracks.push_back(db_record_to_ui_track(rec, false));
+        }
+    } else {
+        // File not currently present on disk: point local queue entry to placeholder ephemeral track
+        target_idx = static_cast<int>(all_tracks.size());
+        all_tracks.push_back(make_placeholder_ephemeral_track(resolved));
+    }
+
+    queue_track_indices[qpos] = target_idx;
+    rebuild_autodj_planner_pool();
+
+    // If this entry is the currently active playing/paused queue item and exists, reload it cleanly
+    if (!has_cached_active_track && qpos == active_queue_pos &&
+        playback_status != PlaybackStatus::Stopped && file_exists) {
+        load_active_queue_track(playback_status == PlaybackStatus::Playing);
+    }
+
+    library_status_msg = file_exists
+                             ? ("Updated queue entry path: " + all_tracks[target_idx].filename)
+                             : ("Updated queue entry path (file not found on disk): " + resolved);
+    return true;
 }
 
 // =============================================================================
@@ -1887,13 +2784,25 @@ std::vector<int> UiState::get_selected_library_track_indices() const {
     return out;
 }
 
+void UiState::library_select_all() {
+    selected_library_mask.assign(filtered_track_indices.size(), 1);
+    if (!filtered_track_indices.empty()) {
+        selected_library_row = std::clamp(selected_library_row, 0, static_cast<int>(filtered_track_indices.size()) - 1);
+    }
+}
+
 void UiState::play_filtered_tracks_from_row(int row) {
     if (filtered_track_indices.empty()) return;
     int target = std::clamp(row, 0, static_cast<int>(filtered_track_indices.size()) - 1);
-    queue_track_indices = filtered_track_indices;
-    active_queue_pos    = target;
-    selected_queue_pos  = target;
+    queue_track_indices     = filtered_track_indices;
+    has_cached_active_track = false;
+    active_queue_pos        = target;
+    selected_queue_pos      = target;
+    last_clicked_queue_pos  = target;
+    selected_queue_mask.assign(queue_track_indices.size(), 0);
+    selected_queue_mask[target] = 1;
     reset_shuffle_history();
+    rebuild_autodj_planner_pool();
     load_active_queue_track(true);
 }
 
@@ -2489,9 +3398,20 @@ void UiState::save_session_to_db() {
     s.albums_table_layout  = albums_table_layout.serialize();
 
     s.queue_track_ids.reserve(queue_track_indices.size());
+    s.queue_items.reserve(queue_track_indices.size());
     for (int idx : queue_track_indices) {
-        if (idx >= 0 && idx < static_cast<int>(all_tracks.size()) && all_tracks[idx].in_library && all_tracks[idx].track_id != 0) {
-            s.queue_track_ids.push_back(all_tracks[idx].track_id);
+        if (idx < 0 || idx >= static_cast<int>(all_tracks.size())) continue;
+        const UiTrack& t = all_tracks[idx];
+        DbSessionQueueItem qi;
+        if (t.in_library && t.track_id != 0) {
+            qi.track_id = t.track_id;
+            s.queue_track_ids.push_back(t.track_id);
+            s.queue_items.push_back(std::move(qi));
+        } else if (!t.filepath.empty()) {
+            // Untracked / ephemeral queue item: persisted in session_queue by filepath only
+            qi.track_id = 0;
+            qi.filepath = t.filepath;
+            s.queue_items.push_back(std::move(qi));
         }
     }
 
@@ -2604,33 +3524,84 @@ void UiState::load_session_from_db() {
         audio_engine->set_replaygain_enabled(replaygain_enabled);
     }
 
-    // Restore queue & active track + seek position
+    // Restore queue (tracked by track_id + untracked lazily parsed from filepath only) & active track
     std::unordered_map<uint64_t, int> id_to_idx;
+    std::unordered_map<std::string, int> path_to_idx;
     id_to_idx.reserve(all_tracks.size());
+    path_to_idx.reserve(all_tracks.size());
     for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
         if (all_tracks[i].in_library && all_tracks[i].track_id != 0) {
             id_to_idx[all_tracks[i].track_id] = i;
         }
-    }
-
-    queue_track_indices.clear();
-    for (uint64_t tid : s.queue_track_ids) {
-        auto it = id_to_idx.find(tid);
-        if (it != id_to_idx.end()) {
-            queue_track_indices.push_back(it->second);
+        if (!all_tracks[i].filepath.empty()) {
+            path_to_idx[all_tracks[i].filepath] = i;
         }
     }
 
+    queue_track_indices.clear();
+    if (!s.queue_items.empty()) {
+        for (const auto& qi : s.queue_items) {
+            if (qi.track_id != 0) {
+                auto it = id_to_idx.find(qi.track_id);
+                if (it != id_to_idx.end()) {
+                    queue_track_indices.push_back(it->second);
+                }
+            } else if (!qi.filepath.empty()) {
+                auto pit = path_to_idx.find(qi.filepath);
+                if (pit != path_to_idx.end()) {
+                    queue_track_indices.push_back(pit->second);
+                    continue;
+                }
+                // Lazily parse untracked file metadata in-player on startup/load without writing to tracks DB
+                DbTrackRecord rec;
+                int new_idx = -1;
+                if (LibraryScanner::scan_single_file(qi.filepath, rec)) {
+                    auto pit2 = path_to_idx.find(rec.filepath);
+                    if (pit2 != path_to_idx.end()) {
+                        new_idx = pit2->second;
+                    } else {
+                        rec.track_id = 0;
+                        new_idx = static_cast<int>(all_tracks.size());
+                        all_tracks.push_back(db_record_to_ui_track(rec, false));
+                        path_to_idx[rec.filepath] = new_idx;
+                        path_to_idx[qi.filepath]  = new_idx;
+                    }
+                } else {
+                    new_idx = static_cast<int>(all_tracks.size());
+                    all_tracks.push_back(make_placeholder_ephemeral_track(qi.filepath));
+                    path_to_idx[qi.filepath] = new_idx;
+                }
+                queue_track_indices.push_back(new_idx);
+            }
+        }
+    } else {
+        for (uint64_t tid : s.queue_track_ids) {
+            auto it = id_to_idx.find(tid);
+            if (it != id_to_idx.end()) {
+                queue_track_indices.push_back(it->second);
+            }
+        }
+    }
+
+    has_cached_active_track = false;
+    selected_queue_mask.assign(queue_track_indices.size(), 0);
     reset_shuffle_history();
     if (!queue_track_indices.empty()) {
-        int max_pos        = static_cast<int>(queue_track_indices.size()) - 1;
-        active_queue_pos   = std::clamp(s.active_queue_pos, 0, max_pos);
-        selected_queue_pos = std::clamp(s.selected_queue_pos, 0, max_pos);
+        int max_pos            = static_cast<int>(queue_track_indices.size()) - 1;
+        active_queue_pos       = std::clamp(s.active_queue_pos, 0, max_pos);
+        selected_queue_pos     = std::clamp(s.selected_queue_pos, 0, max_pos);
+        last_clicked_queue_pos = selected_queue_pos;
+        selected_queue_mask[selected_queue_pos] = 1;
         load_active_queue_track(false);
         if (s.elapsed_sec > 0.0) {
             transport_seek(s.elapsed_sec);
         }
+    } else {
+        active_queue_pos       = 0;
+        selected_queue_pos     = 0;
+        last_clicked_queue_pos = 0;
     }
+    rebuild_autodj_planner_pool();
     sync_active_replaygain();
 }
 
@@ -2661,6 +3632,9 @@ void UiState::apply_eq_preset(int preset_idx) {
 
 void UiState::tick(double dt_sec) {
     anim_time_sec += dt_sec;
+    if (playback_status == PlaybackStatus::Playing) {
+        marquee_scroll_sec += dt_sec;
+    }
     session_autosave_timer += dt_sec;
     if (session_autosave_timer >= 5.0) {
         session_autosave_timer = 0.0;
@@ -2721,10 +3695,13 @@ void UiState::tick(double dt_sec) {
                 active_queue_pos = found_qpos;
             } else {
                 queue_track_indices.push_back(autodj_deck_a_track);
+                sync_queue_selection_size();
                 active_queue_pos = static_cast<int>(queue_track_indices.size()) - 1;
             }
-            selected_queue_pos = active_queue_pos;
+            has_cached_active_track = false;
+            select_queue_pos(active_queue_pos, false, false);
             elapsed_sec = audio_engine->playback_pos_sec();
+            marquee_scroll_sec = 0.0;
 
             if (const UiTrack* promoted = current_track()) {
                 LibraryScanner::extract_cover_art_rgba(
@@ -2750,7 +3727,15 @@ void UiState::tick(double dt_sec) {
         }
 
         if (audio_engine->consume_track_finished()) {
-            if (autodj_enabled && !all_tracks.empty()) {
+            if (has_cached_active_track) {
+                // Removed track was kept cached until EOF — stop cleanly now (unless Repeat One)
+                if (repeat_mode == RepeatMode::One) {
+                    transport_seek(0.0);
+                    transport_play();
+                } else {
+                    transport_stop();
+                }
+            } else if (autodj_enabled && !all_tracks.empty()) {
                 // If Deck A finished while AutoDJ is enabled, advance to planned Deck B track
                 autodj_deck_a_track = std::clamp(autodj_deck_b_track, 0, static_cast<int>(all_tracks.size()) - 1);
                 int found_qpos = -1;
@@ -2764,9 +3749,10 @@ void UiState::tick(double dt_sec) {
                     active_queue_pos = found_qpos;
                 } else {
                     queue_track_indices.push_back(autodj_deck_a_track);
+                    sync_queue_selection_size();
                     active_queue_pos = static_cast<int>(queue_track_indices.size()) - 1;
                 }
-                selected_queue_pos = active_queue_pos;
+                select_queue_pos(active_queue_pos, false, false);
                 load_active_queue_track(true);
                 compute_autodj_next_plan(true);
             } else if (repeat_mode == RepeatMode::One) {
@@ -2781,7 +3767,13 @@ void UiState::tick(double dt_sec) {
         if (playback_status == PlaybackStatus::Playing && cur) {
             elapsed_sec += dt_sec;
             if (elapsed_sec >= cur->duration_sec) {
-                if (repeat_mode == RepeatMode::One) {
+                if (has_cached_active_track) {
+                    if (repeat_mode == RepeatMode::One) {
+                        elapsed_sec = 0.0;
+                    } else {
+                        transport_stop();
+                    }
+                } else if (repeat_mode == RepeatMode::One) {
                     elapsed_sec = 0.0;
                 } else {
                     transport_next();
@@ -2860,17 +3852,19 @@ void UiState::refresh_browser_dir(const std::string& path) {
 }
 
 const UiTrack* UiState::current_track() const {
+    if (has_cached_active_track) return &cached_active_track;
     if (queue_track_indices.empty() || all_tracks.empty()) return nullptr;
-    int pos = std::clamp(active_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
-    int track_idx = queue_track_indices[pos];
+    if (active_queue_pos < 0 || active_queue_pos >= static_cast<int>(queue_track_indices.size())) return nullptr;
+    int track_idx = queue_track_indices[active_queue_pos];
     if (track_idx < 0 || track_idx >= static_cast<int>(all_tracks.size())) return nullptr;
     return &all_tracks[track_idx];
 }
 
 UiTrack* UiState::current_track_mut() {
+    if (has_cached_active_track) return &cached_active_track;
     if (queue_track_indices.empty() || all_tracks.empty()) return nullptr;
-    int pos = std::clamp(active_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
-    int track_idx = queue_track_indices[pos];
+    if (active_queue_pos < 0 || active_queue_pos >= static_cast<int>(queue_track_indices.size())) return nullptr;
+    int track_idx = queue_track_indices[active_queue_pos];
     if (track_idx < 0 || track_idx >= static_cast<int>(all_tracks.size())) return nullptr;
     return &all_tracks[track_idx];
 }

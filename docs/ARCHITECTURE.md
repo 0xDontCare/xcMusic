@@ -193,6 +193,12 @@ CREATE TABLE IF NOT EXISTS play_history (
     played_at       INTEGER NOT NULL,
     autodj_session  INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS session_queue (
+    position        INTEGER PRIMARY KEY,
+    track_id        INTEGER NOT NULL DEFAULT 0, -- Non-zero for tracked library files; 0 for untracked queue items
+    filepath        TEXT NOT NULL DEFAULT ''    -- Non-empty only for untracked queue items (persisted by filepath only)
+);
 ```
 
 ---
@@ -208,4 +214,4 @@ CREATE TABLE IF NOT EXISTS play_history (
 3. **Row 3 (`1fr` remaining height — Main Workspace)**:
    - **Left Workspace (`1fr`)**: Mode switcher tabs (`[Media Library]`, `[AutoDJ]`, `[Visualizations]`, `[Browser / File Info]`).
      - In `[Media Library]`: Left Tree Navigation (`200px`: `Local Media`, `Playlists`, `Devices / Portables`, `History`, `[Library Actions / Manage]`) + Right Content Area (Search bar, dual Artist/Album filter panes at `42%` height, virtualized Track Table View, and bottom status/action bar).
-   - **Right Docked Pane (`300px`, collapsible)**: Playlist Editor / Current Queue with active track indicator, bottom `[+Add] [-Rem] [Sel] [Misc]`, queue duration, and `[List Opts]`.
+   - **Right Docked Pane (`300px`, collapsible)**: Playlist Editor / Current Queue with `Ctrl+Click`/`Shift+Click` multi-selection, cached active playback if the playing/paused track is removed from the queue, persistent untracked external queue entries (stored in `session_queue` by `filepath` only), bottom dropdowns (`[+Add]` native `SDL_ShowOpenFileDialog` / `SDL_ShowOpenFolderDialog`, `[-Rem]`, `[Sel]`, `[Misc]` with `File Info & Path` + `Sort Queue` hover submenus), queue duration, `[List Opts]`, and a unified track right-click context menu shared across Local Media, Active Queue, Playlists, and History (including `Explore Item Folder` via `org.freedesktop.FileManager1` / `SDL_OpenURL`).

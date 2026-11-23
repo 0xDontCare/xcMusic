@@ -136,27 +136,27 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 8 (`v0.5.0`): Active Queue Expansion, Unified Track Context Menus & Marquee Fix
-- [ ] **1. Multi-Selection, Persistent Untracked Queue Items & Cached Active Playback (`src/ui/ui_state.*`, `src/db/database.*`)**:
-  - [ ] Implement `Ctrl+Click` / `Shift+Click` multi-selection for both the **Active Queue** (`selected_queue_mask`) and **Media Library Track Table** (`selected_library_mask`).
-  - [ ] Support untracked / ephemeral queue items (`in_library = false`) for files/folders added outside `watched_folders`: never inserted into `xcmusic.db` `tracks`, strictly disallowed from AutoDJ mix pools and DB-only metadata writes, and persisted across restarts in `session_queue` **by `filepath` only** (lazily parsing metadata in-player on startup/load).
-  - [ ] Keep an active playing/paused track **cached** in the player if removed from the queue (via `Clear Playlist`, `Remove Selected`, or `Crop Selection`) so playback continues cleanly until EOF before stopping.
-  - [ ] Keep `active_queue_pos` and selection masks synchronized across queue insertions, removals, cropping, deduplication, and sorting.
-- [ ] **2. Active Queue Action Bar Expansion (`src/ui/app_window.cpp`)**:
-  - [ ] **`+ Add` Dropdown**: `Add File(s)...` and `Add Directory...` using native Wayland/portal dialogs (`SDL_ShowOpenFileDialog` / `SDL_ShowOpenFolderDialog`) independent of Media Library, enforcing tracked-path DB & AutoDJ exclusion rules.
-  - [ ] **`- Rem` Dropdown**: `Remove Selected` (also `Delete` key when Queue is focused), `Crop Selection`, `Clear Playlist`, `Remove Missing Items`, and `Remove Duplicate Entries`.
-  - [ ] **`Sel` Dropdown**: `Select All` (also `Ctrl+A` when Queue is focused), `Select None`, and `Invert Selection` (also `Ctrl+I` when Queue is focused).
-  - [ ] **`Misc` Dropdown (Two Hover Submenus)**:
+- [x] **1. Multi-Selection, Persistent Untracked Queue Items & Cached Active Playback (`src/ui/ui_state.*`, `src/db/database.*`)**:
+  - [x] Implement `Ctrl+Click` / `Shift+Click` multi-selection for both the **Active Queue** (`selected_queue_mask`) and **Media Library Track Table** (`selected_library_mask`).
+  - [x] Support untracked / ephemeral queue items (`in_library = false`) for files/folders added outside `watched_folders`: never inserted into `xcmusic.db` `tracks`, strictly disallowed from AutoDJ mix pools and DB-only metadata writes, and persisted across restarts in `session_queue` **by `filepath` only** (lazily parsing metadata in-player on startup/load).
+  - [x] Keep an active playing/paused track **cached** in the player if removed from the queue (via `Clear Playlist`, `Remove Selected`, or `Crop Selection`) so playback continues cleanly until EOF before stopping.
+  - [x] Keep `active_queue_pos` and selection masks synchronized across queue insertions, removals, cropping, deduplication, and sorting.
+- [x] **2. Active Queue Action Bar Expansion (`src/ui/app_window.cpp`)**:
+  - [x] **`+ Add` Dropdown**: `Add File(s)...` and `Add Directory...` using native Wayland/portal dialogs (`SDL_ShowOpenFileDialog` / `SDL_ShowOpenFolderDialog`) independent of Media Library, enforcing tracked-path DB & AutoDJ exclusion rules.
+  - [x] **`- Rem` Dropdown**: `Remove Selected` (also `Delete` key when Queue is focused), `Crop Selection`, `Clear Playlist`, `Remove Missing Items`, and `Remove Duplicate Entries`.
+  - [x] **`Sel` Dropdown**: `Select All` (also `Ctrl+A` when Queue is focused), `Select None`, and `Invert Selection` (also `Ctrl+I` when Queue is focused).
+  - [x] **`Misc` Dropdown (Two Hover Submenus)**:
     - *File Info & Path*: `File info...` (opens Metadata Editor) and `Change Entry Path...` (modal showing current path + new path input; updates **only the local active queue entry** without writing to the DB, reloading displayed metadata if pointed to a new track).
     - *Sort Queue*: `Sort by Title`, `Sort by Filename`, `Sort by Path and Filename`, plus `Reverse List` and `Randomize List`.
-- [ ] **3. Unified Track Right-Click Context Menu (`src/ui/app_window.cpp`)**:
-  - [ ] Implement a shared, separator-grouped right-click context menu across Local Media, Active Queue, Playlists, and History:
+- [x] **3. Unified Track Right-Click Context Menu (`src/ui/app_window.cpp`)**:
+  - [x] Implement a shared, separator-grouped right-click context menu across Local Media, Active Queue, Playlists, and History:
     - *Playback*: `Play` (replaces active queue with selection and plays from first entry), plus `Jump to File` when opened in Queue.
     - *Queue & Library*: `Enqueue` / `Add to Playlist` / `Send to AutoDJ Deck B` (disabled for untracked items) / `Remove from Library` (Local Media — deletes from DB only); `Remove Selection` / `Crop Selection` (Queue).
     - *Metadata*: `Set Rating` (`0..5` stars, respecting tracked-DB rules) and `File Info...` (Metadata Editor).
     - *Discovery & System*: `Search Artist` and `Search Album` (populates focused `?artist="..."` / `?album="..."` query in Local Media and switches to Local Media tab), plus `Explore Item Folder` (opens default file manager at track location via `org.freedesktop.FileManager1` / `SDL_OpenURL`).
-- [ ] **4. Top Deck Scrolling Marquee Fix (`src/ui/app_window.cpp`)**:
-  - [ ] Fix scrolling track title marquee in `render_top_deck_center` so titles travel cleanly across the full marquee box width (and wrap/tile seamlessly when shorter than the container) without popping into existence inside empty space.
-- [ ] **Release `v0.5.0` Checkpoint**: Bump `version.hpp` to `v0.5.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+- [x] **4. Top Deck Scrolling Marquee Fix (`src/ui/app_window.cpp`)**:
+  - [x] Fix scrolling track title marquee in `render_top_deck_center` so titles travel cleanly across the full marquee box width (and wrap/tile seamlessly when shorter than the container) without popping into existence inside empty space.
+- [x] **Release `v0.5.0` Checkpoint**: Bump `version.hpp` to `v0.5.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
 
 ---
 
