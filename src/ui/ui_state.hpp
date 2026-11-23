@@ -230,12 +230,15 @@ struct MetadataEditorState {
     int              rating                     = 0;
 
     // ReplayGain 2.0 (EBU R128 / BS.1770-4) calculated values ready for Save (Phase 13)
-    bool                          batch_track_gains_pending = false;
+    bool                           batch_track_gains_pending = false;
     std::unordered_map<int, float> calculated_track_gains;
     std::unordered_map<int, float> calculated_track_peaks;
-    bool                          has_calculated_album_peak = false;
-    float                         calculated_album_peak     = 0.0f;
-    std::string                   rg_summary_msg;
+    bool                           batch_album_gains_pending = false;
+    std::unordered_map<int, float> calculated_album_gains;
+    std::unordered_map<int, float> calculated_album_peaks;
+    bool                           has_calculated_album_peak = false;
+    float                          calculated_album_peak     = 0.0f;
+    std::string                    rg_summary_msg;
 
     // Single-track artwork preview
     std::vector<uint8_t> art_rgba;

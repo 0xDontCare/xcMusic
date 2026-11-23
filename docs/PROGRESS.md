@@ -5,13 +5,26 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 13 (`v0.7.1`) Completed & Released** — All currently planned roadmap phases (`0` through `13`) are complete, verified, and merged to `main` (`v0.7.1`). Ready for next roadmap planning cycle on `develop`.
-- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.7.1`).
-- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all 18 verification checks including SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain 2.0 (EBU R128 / ITU-R BS.1770-4) loudness & 4× true-peak scanning with pooled Album Loudness & Opus `R128_*` tags, structured `?field="..."` query search, 28-column persistent table layouts (with full-table auto-fit resizing), unified parent-aligned dropdown & submenu placement, Phase 8 Active Queue expansion, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, Phase 9 Mix Pool integrity & subset MIR readiness gating, Phase 10 stereo/beat DSP tap, 6-mode Visualization Studio, Phase 11 progressive Music Squares waypoint pathfinding, debounced drag, AutoDJ out-cue skip, sample-accurate gapless splicing, standard queue crossfade, EOF playback continuity, Phase 12 modular UI architecture & external INI `.theme` engine (5 bundled themes + custom `.theme` loader + Explorer-style Aero Glass), MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks across all themes, panels, and studio modes.
+- **Current Phase**: **Phase 13 + Patch `v0.7.2` Completed & Released** — All currently planned roadmap phases (`0` through `13`) plus patch `v0.7.2` (per-album ReplayGain grouping for multi-album / partial-album selections) are complete, verified, and merged to `main` (`v0.7.2`). Ready for next roadmap planning cycle on `develop`.
+- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.7.2`).
+- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all 18 verification checks including per-album EBU R128 grouping across multi-album and partial-album selections.
 
 ---
 
 ## Session Log
+
+### Session 19 — 2026-11-23: Patch `v0.7.2` — Per-Album Grouping for ReplayGain 2.0 Album Gain Calculation
+- **Completed**:
+  1. **Per-Album EBU R128 Grouping in `ReplayGainScanner` (`src/audio/replaygain_scanner.{hpp,cpp}`)**:
+     - Added `ReplayGainScanItem` (`filepath`, `track_idx`, `album_group_id`, `is_target`) and `ReplayGainScanner::compute_albums_by_group` so a single background scan computes independent pooled EBU R128 Album Loudness & Album Peak results (`ReplayGainBatchResult::albums`) per distinct `album_group_id` without ever merging tracks from different albums.
+  2. **Strict Per-Album Sibling Pooling & Multi-Album Metadata Editor Handling (`src/ui/ui_state.{hpp,cpp}`, `src/ui/panels/modals.cpp`)**:
+     - Updated `UiState::metadata_editor_calculate_replaygain(AlbumOnly)` so every selected track is grouped strictly with tracks belonging to **its own album** (matching album + `album_artist`/artist, or identical directory for compilations missing `album_artist`). For tracked library tracks, unselected sibling tracks from each selected track's album are automatically included in that album's EBU R128 block pool so Album Loudness always reflects the complete album, while tracks lacking an album tag (`""` / `"Unknown Album"`) remain isolated in 1-track groups and are never merged.
+     - Added per-album batch staging to `MetadataEditorState` (`batch_album_gains_pending`, `calculated_album_gains`, `calculated_album_peaks`), mirroring per-track batch gain handling: single-album selections populate `Album Gain:` directly, while multi-album selections show `<calculated per-album gains ready — click Save>` and persist each selected track's own album gain & peak cleanly on `Save to Database`, `Write to File`, or `Save Both` (never touching unselected sibling tracks).
+  3. **Verification & `v0.7.2` Release (`src/main.cpp`, `src/core/version.hpp`, `CMakeLists.txt`, `docs/PROGRESS.md`)**:
+     - Added verification tests in `--verify-init` proving partial multi-album selection (`alpha_02` from Album Alpha + `beta_01` from Album Beta) pulls in unselected siblings per album independently (`-8.00 dB` vs `+4.00 dB`), persists distinct per-album gains to DB & TagLib tags, leaves unselected siblings unmodified, and never pools `"Unknown Album"` tracks together.
+     - Bumped version to `v0.7.2`, verified clean `Release` and `Debug` builds + `--verify-init`, merged `develop` into `main`, and tagged `v0.7.2`.
+- **Immediate Next Steps for Next Session**:
+  - Await new roadmap items / user notes for Phase 14+.
 
 ### Session 18 — 2026-11-23: Phase 13 (`v0.7.1`) — Standards-Compliant ReplayGain 2.0 (EBU R128 / ITU-R BS.1770-4) Scanner
 - **Completed**:

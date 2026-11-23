@@ -710,19 +710,25 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary), "*");
             }
 
-            // Album Gain input
+            // Album Gain input (supports calculated per-album batch gains cleanly)
             ImGui::AlignTextToFramePadding();
             ImGui::Text("%-14s", "Album Gain:");
             ImGui::SameLine(125.0f * s);
             ImGui::SetNextItemWidth(field_w);
-            if (ImGui::InputTextWithHint("##EdAlbGain", hint_for(OVR_ALBUM_GAIN, "e.g. -5.80 (blank to clear)"),
+            const char* alb_gain_hint = ed.batch_album_gains_pending
+                                            ? "<calculated per-album gains ready — click Save>"
+                                            : hint_for(OVR_ALBUM_GAIN, "e.g. -5.80 (blank to clear)");
+            if (ImGui::InputTextWithHint("##EdAlbGain", alb_gain_hint,
                                          ed.album_gain_str, sizeof(ed.album_gain_str))) {
                 ed.dirty_field_mask |= OVR_ALBUM_GAIN;
                 ed.multi_value_mask &= ~OVR_ALBUM_GAIN;
+                ed.batch_album_gains_pending = false;
+                ed.calculated_album_gains.clear();
+                ed.calculated_album_peaks.clear();
                 ed.has_calculated_album_peak = false;
                 ed.calculated_album_peak     = 0.0f;
             }
-            if (is_batch && (ed.dirty_field_mask & OVR_ALBUM_GAIN)) {
+            if ((is_batch && (ed.dirty_field_mask & OVR_ALBUM_GAIN)) || ed.batch_album_gains_pending) {
                 ImGui::SameLine();
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary), "*");
             }
@@ -743,11 +749,9 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
                 state_.metadata_editor_calculate_replaygain(ReplayGainScanMode::AlbumOnly);
             }
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                ImGui::SetTooltip("%s", is_batch
-                                            ? "Pools EBU R128 gated loudness blocks across all selected tracks\n"
-                                              "simultaneously to compute exact Album Gain and Album True Peak."
-                                            : "Pools EBU R128 gated loudness blocks across all library tracks\n"
-                                              "sharing this album (or this file alone if untracked/single).");
+                ImGui::SetTooltip("Groups tracks strictly by their own album (including unselected library\n"
+                                  "tracks from each selected album) and pools EBU R128 blocks per album\n"
+                                  "independently. Distinct albums receive separate per-album gains.");
             }
             ImGui::EndDisabled();
 
