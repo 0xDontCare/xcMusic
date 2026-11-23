@@ -1709,6 +1709,139 @@ int run_headless_verification() {
     }
     std::printf("  [OK] Phase 9 AutoDJ Overhaul (Strict Pool Gate, Subset MIR, Multi-Band Waveform, Arousal/Valence, Music Squares Bias)\n");
 
+    // 5f. Verify Phase 10 (v0.6.1): Stereo/Beat FftAnalyzer Tap, Decoupled MiniVisMode vs FullVisMode,
+    //     6 Classical DSP Studio Modes, Legacy MiniVisMode::Both Migration & Windows 7 Aero Glass Theme
+    {
+        xcm::FftAnalyzer stereo_fft;
+        if (!stereo_fft.init(44100.0f)) {
+            std::fprintf(stderr, "[FAIL] Phase 10 FftAnalyzer init failed.\n");
+            return 1;
+        }
+        xcm_spsc_ring_t vis_ring{};
+        if (!xcm_spsc_init(&vis_ring, 4096, 2)) {
+            std::fprintf(stderr, "[FAIL] Phase 10 SPSC ring init failed.\n");
+            return 1;
+        }
+
+        auto push_stereo_sine = [&](float amp_l, float amp_r, float freq_hz, size_t frames) {
+            std::vector<float> pcm(frames * 2, 0.0f);
+            for (size_t i = 0; i < frames; ++i) {
+                float ph = 2.0f * 3.14159265f * freq_hz * static_cast<float>(i) / 44100.0f;
+                pcm[2 * i]     = amp_l * std::sin(ph);
+                pcm[2 * i + 1] = amp_r * std::sin(ph);
+            }
+            xcm_spsc_push(&vis_ring, pcm.data(), frames);
+            return stereo_fft.consume_and_compute(&vis_ring);
+        };
+
+        // (a) In-phase stereo bass signal (100 Hz): phase_correlation ~ +1.0, strong bass_energy & RMS
+        if (push_stereo_sine(0.60f, 0.60f, 100.0f, 2048) < 2048) {
+            std::fprintf(stderr, "[FAIL] Phase 10 FftAnalyzer failed to consume 2048 in-phase stereo frames.\n");
+            xcm_spsc_free(&vis_ring);
+            return 1;
+        }
+        const auto tel_inphase = stereo_fft.telemetry();
+        if (tel_inphase.rms_left < 0.35f || tel_inphase.rms_right < 0.35f ||
+            tel_inphase.peak_left < 0.55f || tel_inphase.phase_correlation < 0.98f ||
+            tel_inphase.bass_energy < 0.10f) {
+            std::fprintf(stderr, "[FAIL] Phase 10 in-phase stereo metrics invalid (rmsL=%.3f, corr=%.3f, bass=%.3f).\n",
+                         tel_inphase.rms_left, tel_inphase.phase_correlation, tel_inphase.bass_energy);
+            xcm_spsc_free(&vis_ring);
+            return 1;
+        }
+
+        // (b) Out-of-phase inverted stereo signal: phase_correlation ~ -1.0
+        push_stereo_sine(0.55f, -0.55f, 440.0f, 2048);
+        const auto tel_outphase = stereo_fft.telemetry();
+        if (tel_outphase.phase_correlation > -0.98f) {
+            std::fprintf(stderr, "[FAIL] Phase 10 inverted-phase correlation expected <= -0.98 (got %.3f).\n",
+                         tel_outphase.phase_correlation);
+            xcm_spsc_free(&vis_ring);
+            return 1;
+        }
+
+        // (c) Hard-panned Left-only signal: rms_left high, rms_right ~ 0, scope_left != scope_right
+        push_stereo_sine(0.50f, 0.0f, 440.0f, 2048);
+        const auto tel_left = stereo_fft.telemetry();
+        float max_l_scope = 0.0f, max_r_scope = 0.0f;
+        for (size_t i = 0; i < xcm::FftAnalyzer::kScopeSize; ++i) {
+            max_l_scope = std::max(max_l_scope, std::fabs(stereo_fft.scope_left()[i]));
+            max_r_scope = std::max(max_r_scope, std::fabs(stereo_fft.scope_right()[i]));
+        }
+        if (tel_left.rms_left < 0.30f || tel_left.rms_right > 0.01f ||
+            max_l_scope < 0.40f || max_r_scope > 0.01f) {
+            std::fprintf(stderr, "[FAIL] Phase 10 stereo channel separation failed (rmsL=%.3f, rmsR=%.3f).\n",
+                         tel_left.rms_left, tel_left.rms_right);
+            xcm_spsc_free(&vis_ring);
+            return 1;
+        }
+        xcm_spsc_free(&vis_ring);
+
+        // (d) Legacy MiniVisMode::Both (2) migration -> Spectrum (0), decoupled FullVisMode & Aero session persistence
+        xcm::DatabaseManager p10_db;
+        if (!p10_db.open(":memory:")) return 1;
+        xcm::DbSessionState leg_vis{};
+        leg_vis.mini_vis_mode      = 2; // Legacy Combined (Spectrum + Oscilloscope)
+        leg_vis.full_vis_mode      = static_cast<int>(xcm::FullVisMode::Vectorscope);
+        leg_vis.theme_id           = static_cast<int>(xcm::ThemeId::Windows7Aero);
+        leg_vis.aero_tint_preset   = 2; // Cobalt
+        leg_vis.aero_glass_opacity = 0.54f;
+        p10_db.save_session_state(leg_vis);
+
+        xcm::UiState p10_ui;
+        p10_ui.init_defaults(&audio.master_eq(), nullptr, &p10_db);
+        if (p10_ui.mini_vis_mode != xcm::MiniVisMode::Spectrum ||
+            p10_ui.full_vis_mode != xcm::FullVisMode::Vectorscope ||
+            p10_ui.theme_id != xcm::ThemeId::Windows7Aero ||
+            p10_ui.aero_tint_preset != 2 ||
+            std::fabs(p10_ui.aero_glass_opacity - 0.54f) > 1e-3f) {
+            std::fprintf(stderr, "[FAIL] Phase 10 session restore/migration failed (mini=%d, full=%d, theme=%d, tint=%d, op=%.2f).\n",
+                         static_cast<int>(p10_ui.mini_vis_mode),
+                         static_cast<int>(p10_ui.full_vis_mode),
+                         static_cast<int>(p10_ui.theme_id),
+                         p10_ui.aero_tint_preset, p10_ui.aero_glass_opacity);
+            return 1;
+        }
+
+        // Verify spectrogram rolling buffer advances while playing and VU/beat telemetry updates
+        p10_ui.playback_status = xcm::PlaybackStatus::Playing;
+        const int col_before = p10_ui.spectrogram_write_col;
+        for (int f = 0; f < 5; ++f) {
+            p10_ui.tick(1.0 / 30.0);
+        }
+        if (p10_ui.spectrogram_write_col == col_before ||
+            p10_ui.vu_rms_left <= 0.0f || p10_ui.vu_peak_hold_left <= 0.0f) {
+            std::fprintf(stderr, "[FAIL] Phase 10 visualization studio tick failed to advance spectrogram/VU meters.\n");
+            return 1;
+        }
+
+        // (e) Verify Windows 7 Aero Glass palette emits translucent alpha while all 4 non-Aero themes stay 100% opaque
+        const xcm::ThemePalette aero_pal = xcm::get_theme_palette(xcm::ThemeId::Windows7Aero, 0, 0.62f);
+        const uint32_t aero_main_a  = (aero_pal.bg_main  >> 24) & 0xFFu;
+        const uint32_t aero_panel_a = (aero_pal.bg_panel >> 24) & 0xFFu;
+        if (aero_main_a >= 255u || aero_panel_a >= 255u || aero_main_a == 0u) {
+            std::fprintf(stderr, "[FAIL] Phase 10 Windows 7 Aero palette alpha invalid (main_a=%u, panel_a=%u).\n",
+                         aero_main_a, aero_panel_a);
+            return 1;
+        }
+        for (int tid = 0; tid < 4; ++tid) {
+            const xcm::ThemePalette opq = xcm::get_theme_palette(static_cast<xcm::ThemeId>(tid));
+            if (((opq.bg_main >> 24) & 0xFFu) != 255u || ((opq.bg_panel >> 24) & 0xFFu) != 255u) {
+                std::fprintf(stderr, "[FAIL] Phase 10 non-Aero theme %d is not 100%% opaque.\n", tid);
+                return 1;
+            }
+        }
+
+        // Verify WaylandBackdropBlur safely reports Kawase fallback when uninitialized
+        xcm::WaylandBackdropBlur headless_blur;
+        if (headless_blur.has_compositor_blur() ||
+            std::string(headless_blur.backend_name()) != "In-App Kawase GL") {
+            std::fprintf(stderr, "[FAIL] Phase 10 headless WaylandBackdropBlur fallback check failed.\n");
+            return 1;
+        }
+    }
+    std::printf("  [OK] Phase 10 Visualization Studio & Aero Glass (Stereo/Beat Tap, 6 Studio Modes, Aero Translucent Palette & Blur Fallback)\n");
+
     // 6. Verify Phase 4 & 4.5 MPRIS2 D-Bus (including mpris:artUrl & xesam:discNumber) + System Tray
     xcm_mpris_service_t* mpris_test = xcm_mpris_create();
     if (!mpris_test) {
@@ -1769,7 +1902,7 @@ int run_headless_verification() {
         std::fprintf(stderr, "[FAIL] Empty-library headless UI layout verification failed.\n");
         return 1;
     }
-    std::printf("  [OK] Dear ImGui full layout pass (4 Workspace Tabs, 4 Library Views, 4 Color Themes, Populated + Empty DB)\n");
+    std::printf("  [OK] Dear ImGui full layout pass (4 Workspace Tabs, 4 Library Views, 5 Color Themes incl. Aero Glass, 6 Studio Vis Modes)\n");
 
     fs::remove_all(tmp_dir, ec);
     std::printf("[xcMusic] All core subsystems verified successfully.\n");

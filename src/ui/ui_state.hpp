@@ -7,6 +7,7 @@
 #include "db/database.hpp"
 #include "db/library_scanner.hpp"
 #include "dsp/dsp_primitives.h"
+#include "dsp/fft_analyzer.hpp"
 #include "mpris/mpris_service.h"
 
 #include <cstdint>
@@ -22,7 +23,8 @@ enum class ThemeId : int {
     ClassicDark    = 0,
     WinampRetro    = 1,
     AmberCrt       = 2,
-    WireframeLight = 3
+    WireframeLight = 3,
+    Windows7Aero   = 4
 };
 
 enum class WorkspaceTab : int {
@@ -52,8 +54,16 @@ enum class RepeatMode : int {
 
 enum class MiniVisMode : int {
     Spectrum     = 0,
-    Oscilloscope = 1,
-    Both         = 2
+    Oscilloscope = 1
+};
+
+enum class FullVisMode : int {
+    Spectrum     = 0, // 64-Band FFT Spectrum Analyzer
+    Oscilloscope = 1, // Dual-Trace Stereo Oscilloscope
+    CircularBeat = 2, // Circular 64-Band Radial Beat Visualizer
+    Vectorscope  = 3, // Stereo Vectorscope (Goniometer Lissajous)
+    Spectrogram  = 4, // Scrolling Waterfall Spectrogram Heatmap
+    VuPeakPhase  = 5  // Dual Stereo VU / Peak Meter + Phase Correlation Bar
 };
 
 enum class LibraryNavNode : int {
@@ -307,6 +317,8 @@ struct AutoDjPoolStatus {
 struct UiState {
     // Window, scaling & modal state
     ThemeId         theme_id = ThemeId::ClassicDark;
+    int             aero_tint_preset = 0;     // 0=Sky, 1=Frost, 2=Cobalt, 3=Graphite, 4=Emerald
+    float           aero_glass_opacity = 0.62f; // [0.25, 0.90] Windows 7 Aero Glass opacity
     WorkspaceTab    workspace_tab = WorkspaceTab::MediaLibrary;
     TopDeckRightTab top_deck_tab = TopDeckRightTab::Equalizer;
     LibraryNavNode  library_nav = LibraryNavNode::LocalMedia;
@@ -446,12 +458,31 @@ struct UiState {
     MusicSquareBias      music_square_bias{};
     AutoDjTelemetry      autodj_telemetry{};
 
-    // Full Visualizations tab state
-    int   full_vis_mode = 0; // 0=Spectrum, 1=Oscilloscope, 2=Vectorscope, 3=Spectrogram
-    float vis_smoothing = 0.72f;
-    float spectrum_bars[64] = {0.0f};
-    float spectrum_peaks[64] = {0.0f};
-    float scope_samples[256] = {0.0f};
+    // Full Visualizations studio state (decoupled from Top Deck MiniVisMode)
+    static constexpr int kSpectrogramCols = 192;
+    FullVisMode       full_vis_mode = FullVisMode::Spectrum;
+    float             vis_smoothing = 0.72f;
+    float             spectrum_bars[64]  = {0.0f};
+    float             spectrum_peaks[64] = {0.0f};
+    float             scope_samples[256] = {0.0f};
+    float             scope_left[256]    = {0.0f};
+    float             scope_right[256]   = {0.0f};
+    VisAudioTelemetry vis_telemetry{};
+    float             vu_rms_left          = 0.0f;
+    float             vu_rms_right         = 0.0f;
+    float             vu_peak_left         = 0.0f;
+    float             vu_peak_right        = 0.0f;
+    float             vu_peak_hold_left    = 0.0f;
+    float             vu_peak_hold_right   = 0.0f;
+    double            vu_peak_hold_timer_l = 0.0;
+    double            vu_peak_hold_timer_r = 0.0;
+    float             vu_phase_corr        = 0.0f;
+    float             vis_beat_pulse       = 0.0f;
+    uint8_t           prev_autodj_beat_bar = 255;
+    std::vector<float> spectrogram_history; // kSpectrogramCols * 64 normalized [0..1]
+    int               spectrogram_write_col = 0;
+    double            spectrogram_accum_sec = 0.0;
+    bool              spectrogram_dirty     = true;
 
     // File Browser / Info state
     std::string browser_current_dir;

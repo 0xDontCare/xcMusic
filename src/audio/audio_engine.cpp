@@ -535,10 +535,16 @@ bool AudioEngine::update_visualizer(float out_bars_64[64],
                                     float out_peaks_64[64],
                                     float out_scope_256[256],
                                     float smoothing,
-                                    double dt_sec) {
+                                    double dt_sec,
+                                    float out_scope_left_256[256],
+                                    float out_scope_right_256[256],
+                                    VisAudioTelemetry* out_telemetry) {
     size_t consumed = fft_analyzer_.consume_and_compute(&visualizer_ring_);
-    const float* raw_bands = fft_analyzer_.bands_64();
-    const float* raw_scope = fft_analyzer_.scope_samples();
+    const float* raw_bands   = fft_analyzer_.bands_64();
+    const float* raw_scope   = fft_analyzer_.scope_samples();
+    const float* raw_scope_l = fft_analyzer_.scope_left();
+    const float* raw_scope_r = fft_analyzer_.scope_right();
+    const VisAudioTelemetry& raw_tel = fft_analyzer_.telemetry();
 
     const bool is_play = target_playing_.load(std::memory_order_relaxed);
     const float alpha  = std::clamp(smoothing, 0.1f, 0.95f);
@@ -553,13 +559,33 @@ bool AudioEngine::update_visualizer(float out_bars_64[64],
         }
     }
 
-    if (out_scope_256) {
+    auto copy_or_decay = [is_play](float* dst, const float* src) {
+        if (!dst) return;
         if (is_play) {
-            std::memcpy(out_scope_256, raw_scope, 256 * sizeof(float));
+            std::memcpy(dst, src, 256 * sizeof(float));
         } else {
             for (int i = 0; i < 256; ++i) {
-                out_scope_256[i] *= 0.85f;
+                dst[i] *= 0.85f;
             }
+        }
+    };
+    copy_or_decay(out_scope_256,       raw_scope);
+    copy_or_decay(out_scope_left_256,  raw_scope_l);
+    copy_or_decay(out_scope_right_256, raw_scope_r);
+
+    if (out_telemetry) {
+        if (is_play) {
+            *out_telemetry = raw_tel;
+        } else {
+            out_telemetry->rms_left          *= 0.82f;
+            out_telemetry->rms_right         *= 0.82f;
+            out_telemetry->peak_left         *= 0.82f;
+            out_telemetry->peak_right        *= 0.82f;
+            out_telemetry->phase_correlation *= 0.85f;
+            out_telemetry->bass_energy       *= 0.82f;
+            out_telemetry->mid_energy        *= 0.82f;
+            out_telemetry->high_energy       *= 0.82f;
+            out_telemetry->beat_onset        *= 0.78f;
         }
     }
 

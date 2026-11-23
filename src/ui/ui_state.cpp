@@ -364,6 +364,18 @@ void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr, Databas
     music_square_bias = MusicSquareBias{};
     autodj_planner.set_music_square_bias(music_square_bias);
 
+    vu_rms_left = vu_rms_right = 0.0f;
+    vu_peak_left = vu_peak_right = 0.0f;
+    vu_peak_hold_left = vu_peak_hold_right = 0.0f;
+    vu_peak_hold_timer_l = vu_peak_hold_timer_r = 0.0;
+    vu_phase_corr = 0.0f;
+    vis_beat_pulse = 0.0f;
+    prev_autodj_beat_bar = 255;
+    spectrogram_history.assign(static_cast<size_t>(kSpectrogramCols * 64), 0.02f);
+    spectrogram_write_col = 0;
+    spectrogram_accum_sec = 0.0;
+    spectrogram_dirty     = true;
+
     if (db_manager) {
         auto folder_recs = db_manager->list_library_folders();
         watched_folders.clear();
@@ -3582,6 +3594,9 @@ void UiState::save_session_to_db() {
     s.music_square_valence   = std::clamp(music_square_bias.target_valence, 0.0f, 1.0f);
     s.music_square_arousal   = std::clamp(music_square_bias.target_arousal, 0.0f, 1.0f);
     s.music_square_sharpness = std::clamp(music_square_bias.sharpness,      0.0f, 1.0f);
+    s.full_vis_mode          = std::clamp(static_cast<int>(full_vis_mode), 0, 5);
+    s.aero_tint_preset       = std::clamp(aero_tint_preset, 0, 4);
+    s.aero_glass_opacity     = std::clamp(aero_glass_opacity, 0.25f, 0.90f);
 
     s.queue_track_ids.reserve(queue_track_indices.size());
     s.queue_items.reserve(queue_track_indices.size());
@@ -3617,9 +3632,13 @@ void UiState::load_session_from_db() {
     repeat_mode          = static_cast<RepeatMode>(std::clamp(s.repeat_mode, 0, 2));
     shuffle_enabled      = s.shuffle_enabled;
     clock_show_remaining = s.clock_show_remaining;
-    mini_vis_mode        = static_cast<MiniVisMode>(std::clamp(s.mini_vis_mode, 0, 2));
+    // Migrate legacy MiniVisMode::Both (2) cleanly to Spectrum (0)
+    mini_vis_mode        = (s.mini_vis_mode == 1) ? MiniVisMode::Oscilloscope : MiniVisMode::Spectrum;
+    full_vis_mode        = static_cast<FullVisMode>(std::clamp(s.full_vis_mode, 0, 5));
     vis_smoothing        = std::clamp(s.vis_smoothing, 0.1f, 0.95f);
-    theme_id             = static_cast<ThemeId>(std::clamp(s.theme_id, 0, 3));
+    theme_id             = static_cast<ThemeId>(std::clamp(s.theme_id, 0, 4));
+    aero_tint_preset     = std::clamp(s.aero_tint_preset, 0, 4);
+    aero_glass_opacity   = std::clamp(s.aero_glass_opacity, 0.25f, 0.90f);
     workspace_tab        = static_cast<WorkspaceTab>(std::clamp(s.workspace_tab, 0, 3));
     top_deck_tab         = static_cast<TopDeckRightTab>(std::clamp(s.top_deck_tab, 0, 2));
     library_nav          = static_cast<LibraryNavNode>(std::clamp(s.library_nav, 0, 3));
@@ -4007,23 +4026,26 @@ void UiState::tick(double dt_sec) {
         }
     }
 
-    // Update FFT spectrum bars & oscilloscope waveform from real AudioEngine DSP stream
+    // Update FFT spectrum bars, stereo/mono oscilloscope waveforms & stereo/beat telemetry
     bool updated_from_fft = false;
     if (audio_engine) {
         updated_from_fft = audio_engine->update_visualizer(
-            spectrum_bars, spectrum_peaks, scope_samples, vis_smoothing, dt_sec
+            spectrum_bars, spectrum_peaks, scope_samples, vis_smoothing, dt_sec,
+            scope_left, scope_right, &vis_telemetry
         );
     }
 
     if (!updated_from_fft && !audio_engine) {
+        const bool is_play = (playback_status == PlaybackStatus::Playing);
+        float bass_sum = 0.0f;
         for (int i = 0; i < 64; ++i) {
-            float target = 0.03f;
-            if (playback_status == PlaybackStatus::Playing) {
+            float target = 0.02f;
+            if (is_play) {
                 float freq_norm = static_cast<float>(i) / 63.0f;
-                float beat_pulse = 0.5f + 0.5f * std::sin(static_cast<float>(anim_time_sec * 8.2) - freq_norm * 2.5f);
-                float sub_harm   = 0.5f + 0.5f * std::cos(static_cast<float>(anim_time_sec * 13.7) + i * 0.6f);
-                float tilt       = 1.0f - 0.55f * freq_norm;
-                target = std::clamp((0.25f + 0.45f * beat_pulse * beat_pulse + 0.28f * sub_harm) * tilt, 0.04f, 0.98f);
+                float beat_wave = 0.5f + 0.5f * std::sin(static_cast<float>(anim_time_sec * 8.2) - freq_norm * 2.5f);
+                float sub_harm  = 0.5f + 0.5f * std::cos(static_cast<float>(anim_time_sec * 13.7) + i * 0.6f);
+                float tilt      = 1.0f - 0.55f * freq_norm;
+                target = std::clamp((0.25f + 0.45f * beat_wave * beat_wave + 0.28f * sub_harm) * tilt, 0.04f, 0.98f);
             }
             spectrum_bars[i] = spectrum_bars[i] * vis_smoothing + target * (1.0f - vis_smoothing);
             if (spectrum_bars[i] > spectrum_peaks[i]) {
@@ -4031,6 +4053,99 @@ void UiState::tick(double dt_sec) {
             } else {
                 spectrum_peaks[i] = std::max(0.02f, spectrum_peaks[i] - static_cast<float>(dt_sec * 0.32));
             }
+            if (i < 14) bass_sum += spectrum_bars[i];
+        }
+        double sum_l2 = 0.0, sum_r2 = 0.0, sum_lr = 0.0;
+        float pl = 0.0f, pr = 0.0f;
+        const float amp = is_play ? 0.55f : 0.0f;
+        for (int i = 0; i < 256; ++i) {
+            float t  = static_cast<float>(i) / 255.0f;
+            float ph = static_cast<float>(anim_time_sec * 9.0) + t * 12.56637f;
+            float l  = amp * (0.65f * std::sin(ph) + 0.25f * std::sin(ph * 2.1f + 0.4f));
+            float r  = amp * (0.62f * std::sin(ph + 0.35f) + 0.28f * std::cos(ph * 2.1f - 0.2f));
+            scope_left[i]    = l;
+            scope_right[i]   = r;
+            scope_samples[i] = 0.5f * (l + r);
+            sum_l2 += l * l;
+            sum_r2 += r * r;
+            sum_lr += l * r;
+            pl = std::max(pl, std::fabs(l));
+            pr = std::max(pr, std::fabs(r));
+        }
+        vis_telemetry.rms_left   = static_cast<float>(std::sqrt(sum_l2 / 256.0));
+        vis_telemetry.rms_right  = static_cast<float>(std::sqrt(sum_r2 / 256.0));
+        vis_telemetry.peak_left  = pl;
+        vis_telemetry.peak_right = pr;
+        double denom = std::sqrt(sum_l2 * sum_r2);
+        vis_telemetry.phase_correlation = (denom > 1e-8) ? static_cast<float>(std::clamp(sum_lr / denom, -1.0, 1.0)) : 0.0f;
+        vis_telemetry.bass_energy = bass_sum / 14.0f;
+        vis_telemetry.beat_onset  = is_play ? std::clamp(0.5f + 0.5f * std::sin(static_cast<float>(anim_time_sec * 8.2)), 0.0f, 1.0f) : 0.0f;
+    }
+
+    // Smooth Stereo VU / Peak Hold / Phase Correlation & Beat Pulse for Visualization Studio
+    const float vu_attack  = 1.0f - std::exp(-static_cast<float>(dt_sec) / 0.025f);
+    const float vu_release = 1.0f - std::exp(-static_cast<float>(dt_sec) / 0.160f);
+    auto smooth_meter = [&](float cur, float tgt) -> float {
+        float k = (tgt > cur) ? vu_attack : vu_release;
+        return cur + (tgt - cur) * k;
+    };
+    vu_rms_left   = smooth_meter(vu_rms_left,   vis_telemetry.rms_left);
+    vu_rms_right  = smooth_meter(vu_rms_right,  vis_telemetry.rms_right);
+    vu_peak_left  = smooth_meter(vu_peak_left,  vis_telemetry.peak_left);
+    vu_peak_right = smooth_meter(vu_peak_right, vis_telemetry.peak_right);
+
+    if (vis_telemetry.peak_left >= vu_peak_hold_left) {
+        vu_peak_hold_left    = vis_telemetry.peak_left;
+        vu_peak_hold_timer_l = 1.15;
+    } else if (vu_peak_hold_timer_l > 0.0) {
+        vu_peak_hold_timer_l -= dt_sec;
+    } else {
+        vu_peak_hold_left = std::max(0.0f, vu_peak_hold_left - static_cast<float>(dt_sec * 0.55));
+    }
+
+    if (vis_telemetry.peak_right >= vu_peak_hold_right) {
+        vu_peak_hold_right   = vis_telemetry.peak_right;
+        vu_peak_hold_timer_r = 1.15;
+    } else if (vu_peak_hold_timer_r > 0.0) {
+        vu_peak_hold_timer_r -= dt_sec;
+    } else {
+        vu_peak_hold_right = std::max(0.0f, vu_peak_hold_right - static_cast<float>(dt_sec * 0.55));
+    }
+
+    const float corr_k = 1.0f - std::exp(-static_cast<float>(dt_sec) / 0.090f);
+    vu_phase_corr += (vis_telemetry.phase_correlation - vu_phase_corr) * corr_k;
+
+    // Beat pulse driven by classical bass-flux onset + optional AutoDJ beat phase
+    float beat_trigger = vis_telemetry.beat_onset;
+    if (playback_status == PlaybackStatus::Playing && autodj_enabled) {
+        const uint8_t beat_bar = autodj_telemetry.beat_in_bar % 4U;
+        if (beat_bar != prev_autodj_beat_bar) {
+            prev_autodj_beat_bar = beat_bar;
+            beat_trigger = std::max(beat_trigger, (beat_bar == 0) ? 1.0f : 0.72f);
+        }
+    } else {
+        prev_autodj_beat_bar = 255;
+    }
+    if (beat_trigger > vis_beat_pulse) {
+        vis_beat_pulse = vis_beat_pulse * 0.25f + beat_trigger * 0.75f;
+    } else {
+        vis_beat_pulse = std::max(0.0f, vis_beat_pulse - static_cast<float>(dt_sec * 3.2));
+    }
+
+    // Push rolling columns into Waterfall Spectrogram buffer (~45 columns/sec while playing)
+    if (spectrogram_history.size() != static_cast<size_t>(kSpectrogramCols * 64)) {
+        spectrogram_history.assign(static_cast<size_t>(kSpectrogramCols * 64), 0.02f);
+        spectrogram_write_col = 0;
+    }
+    if (playback_status == PlaybackStatus::Playing) {
+        spectrogram_accum_sec += dt_sec;
+        constexpr double kSpecStepSec = 1.0 / 45.0;
+        while (spectrogram_accum_sec >= kSpecStepSec) {
+            spectrogram_accum_sec -= kSpecStepSec;
+            float* col_dst = &spectrogram_history[static_cast<size_t>(spectrogram_write_col) * 64];
+            std::memcpy(col_dst, spectrum_bars, 64 * sizeof(float));
+            spectrogram_write_col = (spectrogram_write_col + 1) % kSpectrogramCols;
+            spectrogram_dirty     = true;
         }
     }
 }

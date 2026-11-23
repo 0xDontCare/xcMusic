@@ -1,7 +1,9 @@
 #pragma once
 
+#include "ui/aero_glass.hpp"
 #include "ui/theme.hpp"
 #include "ui/ui_state.hpp"
+#include "ui/wayland_blur.hpp"
 #include <SDL3/SDL.h>
 #include <mutex>
 #include <string>
@@ -83,6 +85,7 @@ private:
     float compute_effective_ui_scale(float vp_w, float vp_h) const;
     void update_cover_art_texture();
     void update_editor_art_texture();
+    void update_spectrogram_texture();
     void handle_keyboard_shortcuts();
     void render_frame(double dt_sec);
     void render_title_bar(float width, const ThemePalette& pal);
@@ -111,8 +114,13 @@ private:
     SDL_Window*              window_                   = nullptr;
     SDL_GLContext            gl_context_               = nullptr;
     xcm_mpris_service_t*     mpris_                    = nullptr;
+    WaylandBackdropBlur      wayland_blur_{};
+    AeroGlassRenderer        aero_glass_{};
     unsigned int             cover_art_gl_tex_         = 0;
     unsigned int             editor_art_gl_tex_        = 0;
+    unsigned int             spectrogram_gl_tex_       = 0;
+    ThemeId                  spectrogram_last_theme_   = ThemeId::ClassicDark;
+    bool                     window_transparent_       = false;
     bool                     running_                  = false;
     bool                     window_hidden_to_tray_    = false;
     bool                     queue_pane_focused_       = false;
