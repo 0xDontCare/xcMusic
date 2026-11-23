@@ -80,6 +80,9 @@ bool                 xcm_mpris_is_connected(const xcm_mpris_service_t *svc);
 bool                 xcm_mpris_is_tray_registered(const xcm_mpris_service_t *svc);
 bool                 xcm_mpris_verify_loopback(xcm_mpris_service_t *svc);
 
+// Reveal a file in the desktop file manager via org.freedesktop.FileManager1.ShowItems
+bool                 xcm_mpris_show_item_in_file_manager(xcm_mpris_service_t *svc, const char *filepath);
+
 #ifdef __cplusplus
 }
 #endif

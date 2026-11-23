@@ -1207,6 +1207,78 @@ bool xcm_mpris_verify_loopback(xcm_mpris_service_t *svc) {
     return ok;
 }
 
+static bool build_file_uri(const char *filepath, char *out_uri, size_t out_cap) {
+    if (!filepath || filepath[0] == '\0' || !out_uri || out_cap < 16) return false;
+    static const char kHex[] = "0123456789ABCDEF";
+    size_t pos = 0;
+    const char *prefix = (filepath[0] == '/') ? "file://" : "file:///";
+    size_t plen = strlen(prefix);
+    if (plen >= out_cap) return false;
+    memcpy(out_uri, prefix, plen);
+    pos = plen;
+
+    for (const unsigned char *p = (const unsigned char *)filepath; *p != '\0'; ++p) {
+        unsigned char c = *p;
+        bool unreserved = (c >= 'A' && c <= 'Z') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') ||
+                          c == '/' || c == '-' || c == '.' || c == '_' || c == '~';
+        if (unreserved) {
+            if (pos + 2 > out_cap) return false;
+            out_uri[pos++] = (char)c;
+        } else {
+            if (pos + 4 > out_cap) return false;
+            out_uri[pos++] = '%';
+            out_uri[pos++] = kHex[(c >> 4) & 0x0F];
+            out_uri[pos++] = kHex[c & 0x0F];
+        }
+    }
+    out_uri[pos] = '\0';
+    return true;
+}
+
+bool xcm_mpris_show_item_in_file_manager(xcm_mpris_service_t *svc, const char *filepath) {
+    if (!filepath || filepath[0] == '\0') return false;
+
+    char uri[2048];
+    if (!build_file_uri(filepath, uri, sizeof(uri))) {
+        return false;
+    }
+
+    sd_bus *bus = (svc && svc->bus) ? svc->bus : NULL;
+    sd_bus *tmp_bus = NULL;
+    if (!bus) {
+        if (sd_bus_open_user(&tmp_bus) < 0 || !tmp_bus) {
+            return false;
+        }
+        bus = tmp_bus;
+    }
+
+    sd_bus_message *msg = NULL;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    bool ok = false;
+
+    int r = sd_bus_message_new_method_call(bus, &msg,
+                                           "org.freedesktop.FileManager1",
+                                           "/org/freedesktop/FileManager1",
+                                           "org.freedesktop.FileManager1",
+                                           "ShowItems");
+    if (r >= 0 && msg) {
+        r = sd_bus_message_append(msg, "ass", 1, uri, "");
+        if (r >= 0) {
+            r = sd_bus_call(bus, msg, 1500000ULL, &err, NULL);
+            ok = (r >= 0);
+        }
+        sd_bus_message_unref(msg);
+    }
+    sd_bus_error_free(&err);
+
+    if (tmp_bus) {
+        sd_bus_unref(tmp_bus);
+    }
+    return ok;
+}
+
 void xcm_mpris_destroy(xcm_mpris_service_t *svc) {
     if (!svc) {
         return;

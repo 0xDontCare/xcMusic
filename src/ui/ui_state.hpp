@@ -174,6 +174,22 @@ enum class MetadataSaveMode : int {
     Both         = 2
 };
 
+enum class QueueSortMode : int {
+    ByTitle           = 0,
+    ByFilename        = 1,
+    ByPathAndFilename = 2,
+    Reverse           = 3,
+    Randomize         = 4
+};
+
+struct ChangePathModalState {
+    bool        open_requested = false;
+    int         queue_pos      = -1;
+    std::string current_path;
+    char        new_path[1024] = {0};
+    std::string error_msg;
+};
+
 struct MetadataEditorState {
     bool             open_requested             = false;
     bool             is_open                    = false;
@@ -299,6 +315,7 @@ struct UiState {
     bool            clock_show_remaining = false;
     MiniVisMode     mini_vis_mode = MiniVisMode::Spectrum;
     double          anim_time_sec = 0.0;
+    double          marquee_scroll_sec = 0.0;
 
     // Equalizer, Audio Engine, MPRIS2 & SQLite Database binding
     bool                 eq_auto = false;
@@ -360,8 +377,9 @@ struct UiState {
     bool                                 albums_layout_apply_pending = false;
     double                               session_autosave_timer = 0.0;
 
-    // Tabbed Metadata Editor modal state (Phase 7)
+    // Tabbed Metadata Editor modal state (Phase 7) & Queue Change Entry Path modal (Phase 8)
     MetadataEditorState                  metadata_editor{};
+    ChangePathModalState                 change_path_modal{};
 
     // Watched Library Folders & Scanner UI state
     std::vector<std::string> watched_folders;
@@ -372,21 +390,27 @@ struct UiState {
     std::vector<DbPlaylistRecord> playlists;
     int                           selected_playlist_idx = 0;
     std::vector<int>              selected_playlist_track_indices;
+    int                           selected_playlist_row = 0;
     char                          playlist_name_input[128] = "My Mix";
     char                          m3u8_path_input[512] = "playlist.m3u8";
 
     // Play History & Portable Devices state
     std::vector<DbHistoryRecord>  history_records;
+    int                           selected_history_row = 0;
     std::vector<std::string>      portable_mounts;
     int                           selected_device_idx = 0;
 
-    // Active Queue (Playlist Editor) & Shuffle History state
-    std::vector<int> queue_track_indices; // Indices into all_tracks
-    int              active_queue_pos = 0;
-    int              selected_queue_pos = 0;
-    std::vector<int> shuffle_history;     // Visited queue positions for replayable Shuffle Prev/Next
-    int              shuffle_history_cursor = -1;
-    uint32_t         shuffle_prng_state = 0x9E3779B9U;
+    // Active Queue (Playlist Editor), Multi-Selection, Cached Active Playback & Shuffle History
+    std::vector<int>     queue_track_indices; // Indices into all_tracks
+    std::vector<uint8_t> selected_queue_mask; // Multi-row selection aligned to queue_track_indices
+    int                  active_queue_pos = 0;
+    int                  selected_queue_pos = 0;
+    int                  last_clicked_queue_pos = 0;
+    bool                 has_cached_active_track = false; // Playing/paused track kept cached after queue removal until EOF
+    UiTrack              cached_active_track{};
+    std::vector<int>     shuffle_history;     // Visited queue positions for replayable Shuffle Prev/Next
+    int                  shuffle_history_cursor = -1;
+    uint32_t             shuffle_prng_state = 0x9E3779B9U;
 
     // AutoDJ state
     bool                 autodj_enabled = false;
@@ -428,7 +452,13 @@ struct UiState {
     void trigger_autodj_transition_now();
     void prune_library_missing_files();
     void clear_library_database();
+    int  remove_tracks_from_library(const std::vector<int>& track_indices);
     void set_track_rating(int track_idx, int rating);
+    void set_current_track_rating(int rating);
+    void add_tracks_to_playlist(int playlist_idx, const std::vector<int>& track_indices);
+    void search_library_artist(const std::string& artist);
+    void search_library_album(const std::string& album);
+    int  find_track_index_by_id_or_path(uint64_t track_id, const std::string& filepath) const;
 
     // Tabbed Metadata Editor actions (Phase 7)
     void open_metadata_editor(const std::vector<int>& track_indices);
@@ -469,11 +499,39 @@ struct UiState {
     void select_artist_item(int idx, bool ctrl_held, bool shift_held);
     void select_album_item(int idx, bool ctrl_held, bool shift_held);
     void select_library_row(int row, bool ctrl_held, bool shift_held);
+    void library_select_all();
     void reset_library_filter_selections();
     std::vector<int> get_tracks_for_artist_selection() const;
     std::vector<int> get_tracks_for_album_selection() const;
     std::vector<int> get_selected_library_track_indices() const;
     void play_filtered_tracks_from_row(int row);
+
+    // Active Queue Multi-Selection, Management, Sorting & Untracked File Handling (Phase 8)
+    void sync_queue_selection_size();
+    bool is_queue_pos_selected(int qpos) const;
+    void select_queue_pos(int qpos, bool ctrl_held, bool shift_held);
+    void queue_select_all();
+    void queue_select_none();
+    void queue_invert_selection();
+    std::vector<int> get_selected_queue_positions() const;
+    std::vector<int> get_selected_queue_track_indices() const;
+
+    void cache_active_track_if_playing();
+    void queue_clear();
+    int  queue_remove_positions(const std::vector<int>& positions_to_remove);
+    int  queue_remove_selected();
+    int  queue_crop_selection();
+    int  queue_remove_missing_items();
+    int  queue_remove_duplicates();
+    void queue_sort(QueueSortMode mode);
+    void queue_play_tracks(const std::vector<int>& track_indices);
+    void queue_jump_to(int qpos);
+    void queue_enqueue_tracks(const std::vector<int>& track_indices);
+    int  enqueue_external_file(const std::string& filepath, bool play_now = false);
+    size_t add_files_to_queue(const std::vector<std::string>& filepaths);
+    size_t add_directory_to_queue(const std::string& dir_path);
+    void open_change_path_modal(int qpos);
+    bool queue_change_entry_path(int qpos, const std::string& new_path, std::string* out_error = nullptr);
 
     void reset_shuffle_history();
     void record_shuffle_visit(int queue_pos);

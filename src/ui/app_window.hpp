@@ -3,8 +3,18 @@
 #include "ui/theme.hpp"
 #include "ui/ui_state.hpp"
 #include <SDL3/SDL.h>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace xcm {
+
+enum class TrackContextSource : int {
+    LocalMedia  = 0,
+    ActiveQueue = 1,
+    Playlist    = 2,
+    History     = 3
+};
 
 class AppWindow {
 public:
@@ -33,6 +43,15 @@ public:
 
 private:
     static SDL_HitTestResult SDLCALL hit_test_callback(SDL_Window* win, const SDL_Point* area, void* data);
+    static void SDLCALL on_add_files_dialog(void* userdata, const char* const* filelist, int filter);
+    static void SDLCALL on_add_folder_dialog(void* userdata, const char* const* filelist, int filter);
+    static void SDLCALL on_change_path_dialog(void* userdata, const char* const* filelist, int filter);
+
+    void open_add_files_dialog();
+    void open_add_folder_dialog();
+    void open_change_path_browse_dialog();
+    void drain_pending_dialogs();
+    void explore_item_folder(const std::string& filepath);
 
     float compute_effective_ui_scale(float vp_w, float vp_h) const;
     void update_cover_art_texture();
@@ -52,18 +71,30 @@ private:
     void render_visualizations_tab(float width, float height, const ThemePalette& pal);
     void render_browser_tab(float width, float height, const ThemePalette& pal);
     void render_playlist_queue(float width, float height, const ThemePalette& pal);
+    void render_track_context_menu(TrackContextSource source,
+                                   const std::vector<int>& target_track_indices,
+                                   int primary_track_idx,
+                                   int queue_pos = -1,
+                                   const std::vector<int>& selected_queue_positions = {});
+    void render_change_path_modal(const ThemePalette& pal);
     void render_metadata_editor_modal(const ThemePalette& pal);
     void render_modals(const ThemePalette& pal);
 
-    SDL_Window*          window_                 = nullptr;
-    SDL_GLContext        gl_context_             = nullptr;
-    xcm_mpris_service_t* mpris_                  = nullptr;
-    unsigned int         cover_art_gl_tex_       = 0;
-    unsigned int         editor_art_gl_tex_      = 0;
-    bool                 running_                = false;
-    bool                 window_hidden_to_tray_  = false;
-    uint64_t             last_ticks_             = 0;
-    UiState              state_{};
+    SDL_Window*              window_                   = nullptr;
+    SDL_GLContext            gl_context_               = nullptr;
+    xcm_mpris_service_t*     mpris_                    = nullptr;
+    unsigned int             cover_art_gl_tex_         = 0;
+    unsigned int             editor_art_gl_tex_        = 0;
+    bool                     running_                  = false;
+    bool                     window_hidden_to_tray_    = false;
+    bool                     queue_pane_focused_       = false;
+    bool                     library_table_focused_    = false;
+    uint64_t                 last_ticks_               = 0;
+    std::mutex               pending_dialog_mutex_;
+    std::vector<std::string> pending_add_files_;
+    std::vector<std::string> pending_add_dirs_;
+    std::string              pending_change_path_file_;
+    UiState                  state_{};
 };
 
 } // namespace xcm
