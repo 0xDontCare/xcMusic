@@ -5,13 +5,36 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 8 (`v0.5.0`) Completed & Released** — Phases `0` through `8` are verified and merged to `main` (`v0.5.0`). Next up: **Phase 9 (`v0.6.0`) — AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias**.
-- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.5.0`).
-- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 29-column persistent table layouts, Phase 8 Active Queue expansion (multi-selection, untracked filepath-only session persistence, cached active playback until EOF, sorting/cropping/dedup/path-change, unified track context menu actions), Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks.
+- **Current Phase**: **Phase 8 + Patch `v0.5.1` Completed & Released** — Phases `0` through `8` (including `v0.5.1` UI/Table refinements) are verified and merged to `main` (`v0.5.1`). Next up: **Phase 9 (`v0.6.0`) — AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias**.
+- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.5.1`).
+- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 28-column persistent table layouts (with legacy 29-to-28 migration and full-table auto-fit resizing), aligned submenu placement, Phase 8 Active Queue expansion, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks.
 
 ---
 
 ## Session Log
+
+### Session 13 — 2026-11-23: Patch `v0.5.1` — Submenu Alignment, Local Media Track Table Refinements & Search Query Reference
+- **Completed**:
+  1. **Parent-Aligned Subdropdown Menus (`src/ui/app_window.*`)**:
+     - Implemented `compute_aligned_submenu_pos` and `begin_aligned_submenu` for all vertical submenus (`UI Scale`, `Add to SQLite Playlist`, `Add to Playlist`, `Set Rating`, `File Info & Path`, `Sort Queue`).
+     - Submenus open flush to the right of the parent menu with their **first entry** aligned to the parent item when space permits, flip cleanly to the left when horizontal space is exhausted, and open upward with their **last entry** aligned to the parent item when vertical space below is insufficient.
+  2. **Removed Ordinal `#` Column from Local Media Track Table (`src/ui/ui_state.*`, `src/ui/app_window.cpp`, `src/db/database.*`)**:
+     - Removed `COL_ROW_INDEX` (`#`) from `TrackTableColId` (now 28 metadata/file columns, default `sort_column_idx = -1`) and added automatic `29 -> 28` column-layout migration in `UiState::load_session_from_db` so saved `v0.4.0`/`v0.5.0` layouts restore seamlessly.
+     - Emitted full-row `ImGui::Selectable("##TrackRowSel", ...)` (`SpanAllColumns | AllowDoubleClick`) and unified `TrackRowCtx` on the first visible column of every row so selection, double-click, and right-click work reliably regardless of column hiding, reordering, or horizontal scrolling.
+  3. **Full-Table Column Auto-Fit Resizing (`src/ui/app_window.cpp`)**:
+     - Added `apply_full_table_autofit` + full-dataset column width measurement (`measure_track_table_column_width`, `measure_artist_table_column_width`, `measure_album_table_column_width`) across all three Local Media tables (`Artists`, `Albums`, `Tracks`).
+     - Selecting `"Size column to fit"` / `"Size all columns to fit"` (or double-clicking a column divider) now measures the longest entry across the **entire** table dataset rather than only the `ImGuiListClipper`-visible viewport rows.
+  4. **Search Query Reference Modal (`src/ui/ui_state.hpp`, `src/ui/app_window.*`)**:
+     - Removed the hover tooltip from the Local Media Search input field.
+     - Added `Help -> Search Query Reference...` opening `render_search_help_modal`, documenting free-text vs `?field="value"` syntax (`&` chaining, quoting/escaping) and all 18 structured query keywords/aliases with descriptions and examples.
+  5. **Verification & `v0.5.1` Release (`src/main.cpp`, `src/core/version.hpp`, `CMakeLists.txt`, `docs/PROGRESS.md`)**:
+     - Added `v0.5.1` verification checks to `--verify-init` covering all 4 submenu alignment quadrants (Right+Down, Left+Down, Right+Up, Left+Up), legacy `29 -> 28` column layout migration, `AppWindow::verify_full_table_autofit_headless()` proving off-screen row #99 drives full-table column resize past `ImGuiListClipper`, and `Search Query Reference` modal layout rendering.
+     - Bumped version to `v0.5.1`, verified clean `Release` and `Debug` builds + `--verify-init`, merged `develop` into `main`, and tagged `v0.5.1`.
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 9 (`v0.6.0` — AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias)** on `develop`:
+     - Fix `rebuild_autodj_planner_pool()` so `Current Queue` / `Active Filter View` with `< 2` tracks never silently fall back to `Entire Library`, enforce strict subset MIR readiness & `mir_version` freshness gating, and remove synthetic fallback cues from live AutoDJ playback.
+     - Extract and persist compact normalized multi-band RMS waveform (`waveform_blob`) and Zero-ML continuous `arousal` / `valence` descriptors during MIR indexing.
+     - Overhaul the `[AutoDJ]` workspace UI (remove manual transition override controls & Beam Search jargon, render real MIR waveforms with beat grids/cues/playhead, live read-only BPM/EQ visual faders, clean musical candidate table, and replace the sinusoidal energy arc with the **Music Squares** 2D bias model + Bias Sharpness slider).
 
 ### Session 12 — 2026-11-23: Phase 8 (`v0.5.0`) — Active Queue Expansion, Unified Track Context Menus & Marquee Fix
 - **Completed**:

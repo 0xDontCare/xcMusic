@@ -429,7 +429,7 @@ bool DatabaseManager::initialize_schema() {
             eq_preset_idx        INTEGER NOT NULL DEFAULT 0,
             preamp_db            REAL NOT NULL DEFAULT 0.0,
             eq_bands_blob        BLOB,
-            sort_column_idx      INTEGER NOT NULL DEFAULT 0,
+            sort_column_idx      INTEGER NOT NULL DEFAULT -1,
             sort_ascending       INTEGER NOT NULL DEFAULT 1,
             browser_current_dir  TEXT NOT NULL DEFAULT '',
             audio_backend_idx    INTEGER NOT NULL DEFAULT 0,

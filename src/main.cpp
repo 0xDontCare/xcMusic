@@ -976,7 +976,7 @@ int run_headless_verification() {
             return 1;
         }
     }
-    std::printf("  [OK] Phase 7 Extended Metadata Engine (29 Cols, DB Overrides, TagLib Write/Batch/RO, ReplayGain, ?field Query)\n");
+    std::printf("  [OK] Phase 7 Extended Metadata Engine (28 Cols, DB Overrides, TagLib Write/Batch/RO, ReplayGain, ?field Query)\n");
 
     // 5c. Verify Phase 8 (v0.5.0): Multi-Selection, Persistent Untracked Queue Items, Cached Active Playback,
     //     Expanded Queue Actions (-Rem/+Add/Sel/Misc Sort & Change Entry Path), Unified Context Menu Actions & Marquee
@@ -1290,6 +1290,95 @@ int run_headless_verification() {
         }
     }
     std::printf("  [OK] Phase 8 Active Queue Expansion (Multi-Sel, Untracked Session Persist, Cached Active Playback, Sort/Crop/Path, Context Menu)\n");
+
+    // 5d. Verify Phase 8.1 (v0.5.1) Patch: Submenu Alignment (4 quadrants), Ordinal '#' Removal + 29->28 Layout Migration, Full-Table Auto-Fit
+    {
+        const xcm::SubmenuRect outer{8.0f, 8.0f, 1272.0f, 712.0f};
+        const float pad_y  = 6.0f;
+        const float border = 1.0f;
+
+        // Quadrant 1: plenty of space right & below -> opens right, first entry aligned with parent item top
+        xcm::SubmenuPos p_rd = xcm::compute_aligned_submenu_pos(
+            {100.0f, 100.0f, 260.0f, 240.0f}, {106.0f, 140.0f, 254.0f, 156.0f},
+            180.0f, 100.0f, outer, pad_y, border);
+        if (p_rd.opened_left || p_rd.opened_up ||
+            std::fabs(p_rd.x - (260.0f - border)) > 0.5f ||
+            std::fabs((p_rd.y + pad_y) - 140.0f) > 0.5f) {
+            std::fprintf(stderr, "[FAIL] v0.5.1 submenu right+down alignment mismatch (x=%.1f, y=%.1f).\n", p_rd.x, p_rd.y);
+            return 1;
+        }
+
+        // Quadrant 2: near right edge -> flips left flush to parent left edge, first entry still aligned
+        xcm::SubmenuPos p_ld = xcm::compute_aligned_submenu_pos(
+            {1120.0f, 100.0f, 1265.0f, 240.0f}, {1126.0f, 140.0f, 1259.0f, 156.0f},
+            180.0f, 100.0f, outer, pad_y, border);
+        if (!p_ld.opened_left || p_ld.opened_up ||
+            std::fabs((p_ld.x + 180.0f) - (1120.0f + border)) > 0.5f ||
+            std::fabs((p_ld.y + pad_y) - 140.0f) > 0.5f) {
+            std::fprintf(stderr, "[FAIL] v0.5.1 submenu left+down alignment mismatch (x=%.1f, y=%.1f).\n", p_ld.x, p_ld.y);
+            return 1;
+        }
+
+        // Quadrant 3: near bottom-left -> opens right, flips upward with LAST entry bottom aligned to parent bottom
+        xcm::SubmenuPos p_ru = xcm::compute_aligned_submenu_pos(
+            {100.0f, 590.0f, 260.0f, 700.0f}, {106.0f, 670.0f, 254.0f, 686.0f},
+            180.0f, 120.0f, outer, pad_y, border);
+        if (p_ru.opened_left || !p_ru.opened_up ||
+            std::fabs(p_ru.x - (260.0f - border)) > 0.5f ||
+            std::fabs((p_ru.y + 120.0f - pad_y) - 686.0f) > 0.5f) {
+            std::fprintf(stderr, "[FAIL] v0.5.1 submenu right+up alignment mismatch (x=%.1f, y=%.1f).\n", p_ru.x, p_ru.y);
+            return 1;
+        }
+
+        // Quadrant 4: near bottom-right (e.g. Queue Misc menu) -> flips left AND upward with last entry aligned!
+        xcm::SubmenuPos p_lu = xcm::compute_aligned_submenu_pos(
+            {1120.0f, 590.0f, 1265.0f, 700.0f}, {1126.0f, 670.0f, 1259.0f, 686.0f},
+            180.0f, 120.0f, outer, pad_y, border);
+        if (!p_lu.opened_left || !p_lu.opened_up ||
+            std::fabs((p_lu.x + 180.0f) - (1120.0f + border)) > 0.5f ||
+            std::fabs((p_lu.y + 120.0f - pad_y) - 686.0f) > 0.5f) {
+            std::fprintf(stderr, "[FAIL] v0.5.1 submenu left+up alignment mismatch (x=%.1f, y=%.1f).\n", p_lu.x, p_lu.y);
+            return 1;
+        }
+
+        // Verify legacy 29-column tracks_table_layout (with removed '#' at index 0) migrates cleanly to 28 columns
+        xcm::DbTableLayout leg_layout;
+        leg_layout.visibility_mask = (1ULL << 0) | (1ULL << 3) | (1ULL << 4); // old #, Title(3), Artist(4)
+        leg_layout.sort_col_id     = 4; // old Artist(4) -> new COL_ARTIST(3)
+        leg_layout.sort_ascending  = false;
+        leg_layout.column_order.resize(29);
+        leg_layout.column_widths.resize(29, 80.0f);
+        for (int c = 0; c < 29; ++c) leg_layout.column_order[c] = static_cast<int16_t>(c);
+        leg_layout.column_widths[3] = 245.0f; // old Title(3) -> new COL_TITLE(2)
+
+        xcm::DatabaseManager mig_db;
+        if (!mig_db.open(":memory:")) return 1;
+        xcm::DbSessionState leg_s;
+        leg_s.sort_column_idx     = 4;
+        leg_s.sort_ascending      = false;
+        leg_s.tracks_table_layout = leg_layout.serialize();
+        mig_db.save_session_state(leg_s);
+
+        xcm::UiState mig_ui;
+        mig_ui.init_defaults(&audio.master_eq(), nullptr, &mig_db);
+        if (xcm::COL_COUNT != 28 ||
+            mig_ui.tracks_table_layout.column_order.size() != 28 ||
+            mig_ui.tracks_table_layout.column_widths.size() != 28 ||
+            std::fabs(mig_ui.tracks_table_layout.column_widths[xcm::COL_TITLE] - 245.0f) > 0.1f ||
+            mig_ui.sort_column_idx != xcm::COL_ARTIST ||
+            !mig_ui.is_column_visible(xcm::COL_TITLE) ||
+            !mig_ui.is_column_visible(xcm::COL_ARTIST)) {
+            std::fprintf(stderr, "[FAIL] v0.5.1 legacy 29->28 column layout migration failed.\n");
+            return 1;
+        }
+
+        // Verify Full-Table Column Auto-Fit expands column to longest OFF-SCREEN entry in clipped ImGuiTable
+        if (!xcm::AppWindow::verify_full_table_autofit_headless()) {
+            std::fprintf(stderr, "[FAIL] v0.5.1 full-table column auto-fit verification failed.\n");
+            return 1;
+        }
+    }
+    std::printf("  [OK] Patch v0.5.1 Refinements (Aligned Submenus, 28-Col Track Table w/o '#', Full-Table Auto-Fit, Help Search Query Ref)\n");
 
     // 6. Verify Phase 4 & 4.5 MPRIS2 D-Bus (including mpris:artUrl & xesam:discNumber) + System Tray
     xcm_mpris_service_t* mpris_test = xcm_mpris_create();

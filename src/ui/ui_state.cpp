@@ -3272,7 +3272,7 @@ void UiState::rebuild_library_filters() {
 }
 
 void UiState::apply_column_sort(int col_id, bool ascending) {
-    if (col_id <= COL_ROW_INDEX || col_id >= COL_COUNT) {
+    if (col_id < 0 || col_id >= COL_COUNT) {
         return;
     }
     sort_column_idx = col_id;
@@ -3301,9 +3301,9 @@ void UiState::apply_column_sort(int col_id, bool ascending) {
 
 void UiState::reset_track_sort() {
     sort_history.clear();
-    sort_column_idx = 0;
+    sort_column_idx = -1;
     sort_ascending  = true;
-    tracks_table_layout.sort_col_id    = 0;
+    tracks_table_layout.sort_col_id    = -1;
     tracks_table_layout.sort_ascending = true;
     rebuild_library_filters();
 }
@@ -3313,7 +3313,7 @@ void UiState::sort_filtered_tracks() {
         return;
     }
 
-    if (sort_history.empty() && sort_column_idx > COL_ROW_INDEX && sort_column_idx < COL_COUNT) {
+    if (sort_history.empty() && sort_column_idx >= 0 && sort_column_idx < COL_COUNT) {
         sort_history.emplace_back(sort_column_idx, sort_ascending);
     }
 
@@ -3329,12 +3329,12 @@ void UiState::sort_filtered_tracks() {
 
 bool UiState::is_column_visible(int col_id) const noexcept {
     if (col_id < 0 || col_id >= COL_COUNT) return false;
-    if (col_id == COL_ROW_INDEX || col_id == COL_TITLE) return true; // Keep # and Title always visible
+    if (col_id == COL_TITLE) return true; // Keep Title always visible
     return (table_column_mask & (1ULL << col_id)) != 0;
 }
 
 void UiState::set_column_visible(int col_id, bool visible) noexcept {
-    if (col_id <= COL_ROW_INDEX || col_id == COL_TITLE || col_id >= COL_COUNT) return;
+    if (col_id < 0 || col_id == COL_TITLE || col_id >= COL_COUNT) return;
     if (visible) {
         table_column_mask |= (1ULL << col_id);
     } else {
@@ -3449,12 +3449,9 @@ void UiState::load_session_from_db() {
         }
     }
 
-    sort_column_idx    = std::clamp(s.sort_column_idx, 0, COL_COUNT - 1);
+    sort_column_idx    = (s.sort_column_idx >= 0 && s.sort_column_idx < COL_COUNT) ? s.sort_column_idx : -1;
     sort_ascending     = s.sort_ascending;
     sort_history.clear();
-    if (sort_column_idx > COL_ROW_INDEX) {
-        sort_history.emplace_back(sort_column_idx, sort_ascending);
-    }
 
     audio_backend_idx  = std::clamp(s.audio_backend_idx, 0, 2);
     buffer_latency_ms  = std::clamp(s.buffer_latency_ms, 4, 40);
@@ -3463,14 +3460,30 @@ void UiState::load_session_from_db() {
     close_to_tray      = s.close_to_tray;
     ui_scale_mode      = std::clamp(s.ui_scale_mode, 0, 5);
     table_column_mask  = (s.table_column_mask != 0)
-                             ? ((s.table_column_mask & kAllTrackTableColMask) | (1ULL << COL_ROW_INDEX) | (1ULL << COL_TITLE))
+                             ? ((s.table_column_mask & kAllTrackTableColMask) | (1ULL << COL_TITLE))
                              : kDefaultTrackTableColMask;
 
     // Restore persistent column layouts (order, widths, visibility, sort) for Tracks, Artists, Albums
     if (DbTableLayout::deserialize(s.tracks_table_layout, tracks_table_layout)) {
+        // Migrate legacy 29-column layout (which included removed '#' COL_ROW_INDEX at slot 0) -> 28 columns
+        if (static_cast<int>(tracks_table_layout.column_order.size()) == COL_COUNT + 1) {
+            int16_t removed_disp_ord = tracks_table_layout.column_order[0];
+            tracks_table_layout.column_order.erase(tracks_table_layout.column_order.begin());
+            for (int16_t& ord : tracks_table_layout.column_order) {
+                if (ord > removed_disp_ord) --ord;
+            }
+            if (static_cast<int>(tracks_table_layout.column_widths.size()) == COL_COUNT + 1) {
+                tracks_table_layout.column_widths.erase(tracks_table_layout.column_widths.begin());
+            }
+            tracks_table_layout.visibility_mask = (tracks_table_layout.visibility_mask >> 1) & kAllTrackTableColMask;
+            tracks_table_layout.sort_col_id     = (tracks_table_layout.sort_col_id > 0)
+                                                      ? (tracks_table_layout.sort_col_id - 1)
+                                                      : -1;
+            sort_column_idx = tracks_table_layout.sort_col_id;
+        }
         if (tracks_table_layout.visibility_mask != 0) {
             table_column_mask = (tracks_table_layout.visibility_mask & kAllTrackTableColMask) |
-                                (1ULL << COL_ROW_INDEX) | (1ULL << COL_TITLE);
+                                (1ULL << COL_TITLE);
         }
         tracks_table_layout.visibility_mask = table_column_mask;
         tracks_layout_apply_pending = true;
@@ -3478,6 +3491,10 @@ void UiState::load_session_from_db() {
         tracks_table_layout = DbTableLayout{};
         tracks_table_layout.visibility_mask = table_column_mask;
         tracks_layout_apply_pending = true;
+    }
+
+    if (sort_column_idx >= 0 && sort_column_idx < COL_COUNT) {
+        sort_history.emplace_back(sort_column_idx, sort_ascending);
     }
 
     if (DbTableLayout::deserialize(s.artists_table_layout, artists_table_layout)) {
