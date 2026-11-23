@@ -181,6 +181,7 @@ void AutoDjPlanner::set_music_square_bias(const MusicSquareBias& bias) noexcept 
     music_square_bias_.target_valence = std::clamp(bias.target_valence, 0.0f, 1.0f);
     music_square_bias_.target_arousal = std::clamp(bias.target_arousal, 0.0f, 1.0f);
     music_square_bias_.sharpness      = std::clamp(bias.sharpness,      0.0f, 1.0f);
+    music_square_bias_.enabled        = bias.enabled;
 }
 
 void AutoDjPlanner::reset_session() {
@@ -232,6 +233,9 @@ void AutoDjPlanner::record_track_played(uint64_t track_id) {
 float AutoDjPlanner::compute_mood_distance(float valence,
                                            float arousal,
                                            const MusicSquareBias& bias) noexcept {
+    if (!bias.enabled) {
+        return 0.0f;
+    }
     const float s = std::clamp(bias.sharpness, 0.0f, 1.0f);
     if (s <= 1e-4f) {
         return 0.0f;
@@ -247,6 +251,46 @@ float AutoDjPlanner::compute_mood_distance(float valence,
     const float gamma = 0.5f + 11.5f * s * s;
     const float alpha = 1.25f * s;
     return alpha * (1.0f - std::exp(-gamma * d2));
+}
+
+int AutoDjPlanner::compute_progressive_waypoint(float start_valence,
+                                                float start_arousal,
+                                                const MusicSquareBias& bias,
+                                                int hop_d,
+                                                float& out_wp_valence,
+                                                float& out_wp_arousal) noexcept {
+    const float tv = std::clamp(bias.target_valence, 0.0f, 1.0f);
+    const float ta = std::clamp(bias.target_arousal, 0.0f, 1.0f);
+    out_wp_valence = tv;
+    out_wp_arousal = ta;
+
+    if (!bias.enabled || bias.sharpness <= 1e-4f) {
+        return 0;
+    }
+
+    const float sv = std::clamp(start_valence, 0.0f, 1.0f);
+    const float sa = std::clamp(start_arousal, 0.0f, 1.0f);
+    const float dv = tv - sv;
+    const float da = ta - sa;
+    const float dist = std::sqrt(dv * dv + da * da);
+
+    // Arrival radius derived from Gaussian kernel sigma, clamped to [0.18, 0.28]
+    const float s = std::clamp(bias.sharpness, 0.0f, 1.0f);
+    const float gamma = 0.5f + 11.5f * s * s;
+    const float sigma = 1.0f / std::sqrt(2.0f * gamma);
+    const float r_zone = std::clamp(sigma, 0.18f, 0.28f);
+
+    // Already inside the focused absolute target zone -> orbit directly around (tv, ta)
+    if (dist <= r_zone) {
+        return 1;
+    }
+
+    // Outside the target zone -> step smoothly over 2..4 transitions toward (tv, ta)
+    const int n_steps = std::clamp(static_cast<int>(std::lround(dist / 0.32f)), 2, 4);
+    const float tau = std::clamp(static_cast<float>(hop_d + 1) / static_cast<float>(n_steps), 0.0f, 1.0f);
+    out_wp_valence = std::clamp(sv + tau * dv, 0.0f, 1.0f);
+    out_wp_arousal = std::clamp(sa + tau * da, 0.0f, 1.0f);
+    return n_steps;
 }
 
 float AutoDjPlanner::compute_tempo_distance(float bpm_a, float bpm_b, float* out_delta) noexcept {
@@ -347,10 +391,13 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
                                                    const CuePoint& c_out,
                                                    const PlannerTrackNode& track_b,
                                                    const CuePoint& c_in,
-                                                   int step_index) const noexcept {
+                                                   int step_index,
+                                                   const MusicSquareBias* override_bias) const noexcept {
     CuePairEvaluation ev{};
     ev.out_cue = c_out;
     ev.in_cue  = c_in;
+
+    const MusicSquareBias& eff_bias = override_bias ? *override_bias : music_square_bias_;
 
     ev.d_bpm    = compute_tempo_distance(track_a.nominal_bpm, track_b.nominal_bpm, &ev.delta_bpm_rel);
     ev.d_key    = compute_harmonic_distance(c_out.camelot_key, c_in.camelot_key,
@@ -358,7 +405,7 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
                                             &ev.semitone_shift);
     ev.d_voc    = compute_vocal_penalty(c_out.vocal_activity, c_in.vocal_activity);
     ev.d_timbre = compute_timbral_distance(c_out.mfcc_mean, c_in.mfcc_mean);
-    ev.d_mood   = compute_mood_distance(track_b.valence, track_b.arousal, music_square_bias_);
+    ev.d_mood   = compute_mood_distance(track_b.valence, track_b.arousal, eff_bias);
 
     ev.base_edge_cost =
         weights_.w_bpm    * ev.d_bpm +
@@ -409,7 +456,8 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
 
 CuePairEvaluation AutoDjPlanner::select_best_cue_pair(const PlannerTrackNode& track_a,
                                                       const PlannerTrackNode& track_b,
-                                                      int step_index) const noexcept {
+                                                      int step_index,
+                                                      const MusicSquareBias* override_bias) const noexcept {
     // Collect candidate Out-Cues from Track A and In-Cues from Track B
     std::vector<const CuePoint*> out_candidates;
     std::vector<const CuePoint*> in_candidates;
@@ -462,7 +510,7 @@ CuePairEvaluation AutoDjPlanner::select_best_cue_pair(const PlannerTrackNode& tr
             // Prefer In-Cues near the beginning of Track B's intro/first phrase
             const float in_pos_pen = (dur_b >= 60.0) ? (0.45f * rel_in) : 0.0f;
 
-            CuePairEvaluation cand = evaluate_cue_pair(track_a, *co, track_b, *ci, step_index);
+            CuePairEvaluation cand = evaluate_cue_pair(track_a, *co, track_b, *ci, step_index, override_bias);
             float sel_score = cand.base_edge_cost + out_pos_pen + in_pos_pen;
             if (sel_score < best_selection_score) {
                 best_selection_score = sel_score;
@@ -543,9 +591,30 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
                                        : 1;
     const int eff_depth = std::clamp(static_cast<int>(unvisited_avail), 1, kBeamDepth);
 
+    // Progressive Waypoint Pathfinding (Phase 11): when Music Squares is enabled and the
+    // currently playing track sits outside the focused target zone, step smoothly over 2..4
+    // transitions toward (target_valence, target_arousal), then hover continuously inside it.
+    const float start_v = nodes_[v0_idx].valence;
+    const float start_a = nodes_[v0_idx].arousal;
+    {
+        float wp0_v = music_square_bias_.target_valence;
+        float wp0_a = music_square_bias_.target_arousal;
+        const int n_steps = compute_progressive_waypoint(start_v, start_a, music_square_bias_, 0, wp0_v, wp0_a);
+        res.has_progressive_waypoint = (music_square_bias_.enabled && n_steps >= 2);
+        res.waypoint_valence         = wp0_v;
+        res.waypoint_arousal         = wp0_a;
+        res.waypoint_steps_remaining = (n_steps >= 2) ? n_steps : 0;
+    }
+
     for (int d = 0; d < eff_depth; ++d) {
         const float discount = std::pow(kDiscountGamma, static_cast<float>(d));
         const int   step_idx = transition_count_ + d;
+
+        MusicSquareBias hop_bias = music_square_bias_;
+        if (hop_bias.enabled) {
+            compute_progressive_waypoint(start_v, start_a, music_square_bias_, d,
+                                         hop_bias.target_valence, hop_bias.target_arousal);
+        }
 
         std::vector<BeamState> next_beam;
         next_beam.reserve(active_beam.size() * kBeamWidth);
@@ -575,7 +644,7 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
                 }
                 if (already_in_path) continue;
 
-                CuePairEvaluation ev = select_best_cue_pair(track_u, nodes_[v_idx], step_idx);
+                CuePairEvaluation ev = select_best_cue_pair(track_u, nodes_[v_idx], step_idx, &hop_bias);
                 float cd_pen = cooldown_penalty_for(nodes_[v_idx], state.sim_artist_q, state.sim_album_q);
                 float step_j = ev.base_edge_cost + cd_pen;
                 local_cands.push_back({v_idx, ev, step_j});
@@ -585,7 +654,7 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
             if (local_cands.empty()) {
                 for (size_t v_idx = 0; v_idx < nodes_.size(); ++v_idx) {
                     if (v_idx == u_idx) continue;
-                    CuePairEvaluation ev = select_best_cue_pair(track_u, nodes_[v_idx], step_idx);
+                    CuePairEvaluation ev = select_best_cue_pair(track_u, nodes_[v_idx], step_idx, &hop_bias);
                     local_cands.push_back({v_idx, ev, ev.base_edge_cost});
                 }
             }
@@ -653,7 +722,13 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
 
     // Evaluate Dead-End Penalty P_deadend(v_D) = max(0, 4 - deg_viable(v_D)) * 2.5
     const int terminal_step = transition_count_ + eff_depth;
-    const float viable_thresh = kViableCostThresh + 0.50f * music_square_bias_.sharpness;
+    MusicSquareBias terminal_bias = music_square_bias_;
+    if (terminal_bias.enabled) {
+        compute_progressive_waypoint(start_v, start_a, music_square_bias_, eff_depth,
+                                     terminal_bias.target_valence, terminal_bias.target_arousal);
+    }
+    const float eff_sharp = music_square_bias_.enabled ? music_square_bias_.sharpness : 0.0f;
+    const float viable_thresh = kViableCostThresh + 0.50f * eff_sharp;
     res.top_beam_paths.reserve(active_beam.size());
 
     for (const auto& bs : active_beam) {
@@ -672,7 +747,7 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
             }
             if (in_path) continue;
 
-            CuePairEvaluation ev = select_best_cue_pair(track_vd, nodes_[u_idx], terminal_step);
+            CuePairEvaluation ev = select_best_cue_pair(track_vd, nodes_[u_idx], terminal_step, &terminal_bias);
             if (ev.base_edge_cost < viable_thresh) {
                 viable_deg++;
                 if (viable_deg >= 4) break;

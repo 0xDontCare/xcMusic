@@ -1605,11 +1605,12 @@ int run_headless_verification() {
 
         // (e) Verify Session Persistence of autodj_source_idx & MusicSquareBias
         p9_ui.set_autodj_source(2);
-        p9_ui.set_music_square_bias(0.82f, 0.28f, 0.65f);
+        p9_ui.set_music_square_bias(true, 0.82f, 0.28f, 0.65f, true);
         p9_ui.save_session_to_db();
         xcm::UiState p9_restored;
         p9_restored.init_defaults(&audio.master_eq(), nullptr, &p9_db);
         if (p9_restored.autodj_source_idx != 2 ||
+            !p9_restored.music_square_bias.enabled ||
             std::fabs(p9_restored.music_square_bias.target_valence - 0.82f) > 1e-3f ||
             std::fabs(p9_restored.music_square_bias.target_arousal - 0.28f) > 1e-3f ||
             std::fabs(p9_restored.music_square_bias.sharpness      - 0.65f) > 1e-3f) {
@@ -1619,8 +1620,9 @@ int run_headless_verification() {
 
         // (f) Verify Music Squares 2D Absolute Fuzzy Bias steering & non-exhaustion across 4 quadrants
         {
-            if (xcm::AutoDjPlanner::compute_mood_distance(0.1f, 0.9f, {0.9f, 0.1f, 0.0f}) != 0.0f) {
-                std::fprintf(stderr, "[FAIL] Phase 9 Music Square sharpness=0 must yield 0.0 mood penalty.\n");
+            if (xcm::AutoDjPlanner::compute_mood_distance(0.1f, 0.9f, {0.9f, 0.1f, 0.0f, true}) != 0.0f ||
+                xcm::AutoDjPlanner::compute_mood_distance(0.1f, 0.9f, {0.9f, 0.1f, 0.9f, false}) != 0.0f) {
+                std::fprintf(stderr, "[FAIL] Phase 9 Music Square off/sharpness=0 must yield 0.0 mood penalty.\n");
                 return 1;
             }
 
@@ -1661,7 +1663,7 @@ int run_headless_verification() {
 
             xcm::AutoDjPlanner ms_planner;
             ms_planner.set_track_pool(ms_pool);
-            ms_planner.set_music_square_bias({0.90f, 0.90f, 0.85f}); // Exciting · Joyful, focused
+            ms_planner.set_music_square_bias({0.90f, 0.90f, 0.85f, true}); // Exciting · Joyful, focused
 
             uint64_t cur = 1;
             int ej_hits_first_4 = 0;
@@ -1685,7 +1687,7 @@ int run_headless_verification() {
 
             // Now steer toward opposite quadrant (Calm · Passionate)
             ms_planner.reset_session();
-            ms_planner.set_music_square_bias({0.10f, 0.10f, 0.85f});
+            ms_planner.set_music_square_bias({0.10f, 0.10f, 0.85f, true});
             cur = 1;
             int cp_hits_first_4 = 0;
             for (int step = 0; step < 4; ++step) {
@@ -1841,6 +1843,274 @@ int run_headless_verification() {
         }
     }
     std::printf("  [OK] Phase 10 Visualization Studio & Aero Glass (Stereo/Beat Tap, 6 Studio Modes, Aero Translucent Palette & Blur Fallback)\n");
+
+    // 5g. Verify Phase 11 (v0.6.2): Progressive Music Squares Waypoint Pathfinding, On/Off + Debounced Drag,
+    //     AutoDJ Out-Cue Skip on Next, Sample-Accurate Gapless Playback, Standard Queue Crossfade & EOF Continuity
+    {
+        // (a) Progressive Waypoint Pathfinding + Zone Orbiting (2-4 step smooth mood journey)
+        auto make_p11_node = [](uint64_t id, float val, float aro) {
+            xcm::PlannerTrackNode n;
+            n.track_id           = id;
+            n.title              = "P11_" + std::to_string(id);
+            n.artist             = "P11_Artist_" + std::to_string(id);
+            n.album              = "P11_Album_" + std::to_string(id);
+            n.artist_hash        = static_cast<uint32_t>(id * 29U);
+            n.album_hash         = static_cast<uint32_t>(id * 53U);
+            n.duration_sec       = 200.0;
+            n.nominal_bpm        = 124.0f;
+            n.global_camelot_key = 7;
+            n.global_energy      = aro;
+            n.vocal_activity     = 0.12f;
+            n.valence            = val;
+            n.arousal            = aro;
+            n.mir_status         = 1;
+            n.mir_version        = xcm::kCurrentMirVersion;
+            CuePoint ci{}; ci.timestamp_sec = 18.0;  ci.type = SEC_INTRO; ci.phrase_length_bars = 8; ci.camelot_key = 7; ci.rms_low = 0.3f; ci.rms_mid = 0.3f;
+            CuePoint co{}; co.timestamp_sec = 162.0; co.type = SEC_OUTRO; co.phrase_length_bars = 8; co.camelot_key = 7; co.rms_low = 0.3f; co.rms_mid = 0.3f;
+            n.cues = {ci, co};
+            return n;
+        };
+
+        std::vector<xcm::PlannerTrackNode> wp_pool;
+        wp_pool.push_back(make_p11_node(100, 0.10f, 0.10f)); // Start: Calm · Passionate
+        wp_pool.push_back(make_p11_node(101, 0.32f, 0.32f)); // Stepping stone 1
+        wp_pool.push_back(make_p11_node(102, 0.56f, 0.56f)); // Stepping stone 2
+        wp_pool.push_back(make_p11_node(103, 0.74f, 0.74f)); // Stepping stone 3
+        wp_pool.push_back(make_p11_node(104, 0.88f, 0.88f)); // Target zone 1
+        wp_pool.push_back(make_p11_node(105, 0.91f, 0.89f)); // Target zone 2
+        wp_pool.push_back(make_p11_node(106, 0.93f, 0.92f)); // Target zone 3
+        wp_pool.push_back(make_p11_node(107, 0.89f, 0.94f)); // Target zone 4
+        wp_pool.push_back(make_p11_node(108, 0.12f, 0.88f)); // Off-axis decoy
+
+        xcm::AutoDjPlanner wp_planner;
+        wp_planner.set_track_pool(wp_pool);
+        wp_planner.set_music_square_bias({0.92f, 0.92f, 0.85f, true});
+
+        auto p_step0 = wp_planner.plan_next_transition(100, true, true);
+        const auto* chosen0 = wp_planner.find_node(p_step0.command.incoming_track_id);
+        if (!p_step0.valid || !p_step0.has_progressive_waypoint || p_step0.waypoint_steps_remaining < 2 ||
+            !chosen0 || chosen0->valence > 0.70f || chosen0->valence < 0.20f) {
+            std::fprintf(stderr, "[FAIL] Phase 11 progressive step 0 failed to select intermediate stepping stone (id=%llu, val=%.2f).\n",
+                         static_cast<unsigned long long>(p_step0.command.incoming_track_id),
+                         chosen0 ? chosen0->valence : -1.0f);
+            return 1;
+        }
+
+        // Advance until inside target zone (must arrive within 4 transitions and then hover/orbit cleanly!)
+        uint64_t wp_cur = p_step0.command.incoming_track_id;
+        bool reached_zone = false;
+        int  zone_orbit_hits = 0;
+        for (int step = 1; step < 10; ++step) {
+            auto pl = wp_planner.plan_next_transition(wp_cur, true, true);
+            const auto* ch = wp_planner.find_node(pl.command.incoming_track_id);
+            if (!pl.valid || !ch || ch->track_id == wp_cur) {
+                std::fprintf(stderr, "[FAIL] Phase 11 progressive waypoint planner stalled at step %d.\n", step);
+                return 1;
+            }
+            const float d_tgt = std::hypot(ch->valence - 0.92f, ch->arousal - 0.92f);
+            if (d_tgt <= 0.24f) {
+                reached_zone = true;
+                zone_orbit_hits++;
+            }
+            wp_cur = ch->track_id;
+        }
+        if (!reached_zone || zone_orbit_hits < 4) {
+            std::fprintf(stderr, "[FAIL] Phase 11 progressive waypoint failed to reach & orbit target zone (reached=%d, orbit=%d).\n",
+                         reached_zone ? 1 : 0, zone_orbit_hits);
+            return 1;
+        }
+
+        // (b) AutoDJ Out-Cue Skip on Next + Debounced Drag + Session Persistence
+        fs::path p11_dir = tmp_dir / "p11_audio";
+        fs::create_directories(p11_dir, ec);
+        std::string p11_w1 = (p11_dir / "p11_track1.wav").string();
+        std::string p11_w2 = (p11_dir / "p11_track2.wav").string();
+        write_test_wav_file(p11_w1, 44100, 6000, 124.0f, true);
+        write_test_wav_file(p11_w2, 44100, 6000, 124.0f, true);
+
+        xcm::DatabaseManager p11_db;
+        if (!p11_db.open(":memory:")) return 1;
+        p11_db.add_library_folder(p11_dir.string());
+        xcm::LibraryScanner p11_scan;
+        if (p11_scan.scan_directories_sync(p11_db, {p11_dir.string()}) != 2) {
+            std::fprintf(stderr, "[FAIL] Phase 11 scan did not index 2 test tracks.\n");
+            return 1;
+        }
+        xcm::MirIndexer p11_mir;
+        if (p11_mir.analyze_pending_sync(p11_db, true) != 2) {
+            std::fprintf(stderr, "[FAIL] Phase 11 MIR indexing failed.\n");
+            return 1;
+        }
+
+        xcm::AudioEngine p11_audio;
+        if (!p11_audio.init_dsp_buffers(44100.0f)) return 1;
+        xcm::UiState p11_ui;
+        p11_ui.init_defaults(&p11_audio.master_eq(), &p11_audio, &p11_db);
+        p11_ui.queue_play_tracks({0, 1});
+        p11_ui.set_autodj_source(0);
+
+        // Verify debounced Music Squares drag defers Beam Search until timer/release
+        p11_ui.set_music_square_bias(true, 0.78f, 0.81f, 0.62f, false);
+        if (!p11_ui.music_square_replan_pending || !p11_ui.music_square_bias.enabled) {
+            std::fprintf(stderr, "[FAIL] Phase 11 debounced drag did not mark replan pending.\n");
+            return 1;
+        }
+        p11_ui.tick(0.25);
+        if (p11_ui.music_square_replan_pending) {
+            std::fprintf(stderr, "[FAIL] Phase 11 debounced drag timer did not flush on tick.\n");
+            return 1;
+        }
+
+        // Verify AutoDJ Out-Cue Skip on transport_next()
+        if (!p11_ui.set_autodj_enabled(true) || !p11_ui.autodj_enabled) {
+            std::fprintf(stderr, "[FAIL] Phase 11 failed to enable AutoDJ on 2-track queue.\n");
+            return 1;
+        }
+        p11_audio.render_dsp_block(512);
+        const int pos_before_next = p11_ui.active_queue_pos;
+        const double scheduled_out = p11_ui.autodj_planner.last_plan().command.out_cue.timestamp_sec;
+        p11_ui.transport_next();
+        p11_audio.render_dsp_block(512);
+        const auto tel_after_skip = p11_audio.autodj_telemetry();
+        if (!tel_after_skip.transition_active ||
+            p11_ui.active_queue_pos != pos_before_next ||
+            (scheduled_out > 0.5 && tel_after_skip.deck_a_pos_sec < scheduled_out - 0.5)) {
+            std::fprintf(stderr, "[FAIL] Phase 11 AutoDJ Next did not jump to out_cue and engage transition (active=%d, pos=%.2f, out=%.2f).\n",
+                         tel_after_skip.transition_active ? 1 : 0, tel_after_skip.deck_a_pos_sec, scheduled_out);
+            return 1;
+        }
+        // Pressing Next a second time during active transition promotes Deck B cleanly
+        p11_ui.transport_next();
+        p11_ui.tick(0.016);
+        if (p11_ui.active_queue_pos == pos_before_next) {
+            std::fprintf(stderr, "[FAIL] Phase 11 second Next press during active AutoDJ transition failed to promote Deck B.\n");
+            return 1;
+        }
+        p11_ui.set_autodj_enabled(false);
+
+        // (c) Sample-Accurate Gapless Playback (non-512-aligned 44100-frame WAVs: 86*512 + 68 frames)
+        std::string gap_w1 = (p11_dir / "gapless_a.wav").string();
+        std::string gap_w2 = (p11_dir / "gapless_b.wav").string();
+        write_test_wav_file(gap_w1, 44100, 1000, 120.0f, true);  // 44100 frames (mid-block EOF at +68!)
+        write_test_wav_file(gap_w2, 44100, 1000, 128.0f, false); // 44100 frames
+
+        xcm::AudioEngine gap_audio;
+        if (!gap_audio.init_dsp_buffers(44100.0f)) return 1;
+        gap_audio.set_autodj_enabled(false);
+        gap_audio.set_gapless_enabled(true);
+        gap_audio.set_standard_crossfade_sec(0.0f);
+        if (!gap_audio.load_track(gap_w1, 120.0f, 7, 1.0, true) ||
+            !gap_audio.preload_next_queue_track(gap_w2, 0.0f)) {
+            std::fprintf(stderr, "[FAIL] Phase 11 Gapless test failed to load/preload WAV tracks.\n");
+            return 1;
+        }
+        bool gap_promoted = false;
+        for (int blk = 0; blk < 100; ++blk) {
+            size_t got = gap_audio.render_dsp_block(512);
+            if (got != 512) {
+                std::fprintf(stderr, "[FAIL] Phase 11 Gapless splice returned partial/zero block %zu at block %d.\n", got, blk);
+                return 1;
+            }
+            if (gap_audio.consume_queue_next_promoted()) {
+                gap_promoted = true;
+            }
+        }
+        if (!gap_promoted || gap_audio.consume_track_finished() || !gap_audio.is_playing()) {
+            std::fprintf(stderr, "[FAIL] Phase 11 Gapless handover did not promote seamlessly (promoted=%d, playing=%d).\n",
+                         gap_promoted ? 1 : 0, gap_audio.is_playing() ? 1 : 0);
+            return 1;
+        }
+        // Verify continuous non-zero PCM energy across the gapless seam via visualizer tap
+        float g_bars[64] = {0.0f}, g_peaks[64] = {0.0f}, g_scope[256] = {0.0f};
+        xcm::VisAudioTelemetry g_tel{};
+        gap_audio.update_visualizer(g_bars, g_peaks, g_scope, 0.5f, 0.016, nullptr, nullptr, &g_tel);
+        if (g_tel.rms_left <= 0.02f || g_tel.rms_right <= 0.02f) {
+            std::fprintf(stderr, "[FAIL] Phase 11 Gapless output audio energy dropped across track boundary.\n");
+            return 1;
+        }
+
+        // (d) Standard Queue Equal-Power Crossfade (exclusively outside AutoDJ)
+        std::string xf_w1 = (p11_dir / "xfade_a.wav").string();
+        std::string xf_w2 = (p11_dir / "xfade_b.wav").string();
+        write_test_wav_file(xf_w1, 44100, 1500, 120.0f, true);
+        write_test_wav_file(xf_w2, 44100, 1500, 126.0f, false);
+
+        xcm::AudioEngine xf_audio;
+        if (!xf_audio.init_dsp_buffers(44100.0f)) return 1;
+        xf_audio.set_autodj_enabled(false);
+        xf_audio.set_gapless_enabled(true);
+        xf_audio.set_standard_crossfade_sec(0.40f);
+        if (!xf_audio.load_track(xf_w1, 120.0f, 7, 1.5, true) ||
+            !xf_audio.preload_next_queue_track(xf_w2, 0.0f)) {
+            std::fprintf(stderr, "[FAIL] Phase 11 Standard Crossfade test failed to load/preload WAV tracks.\n");
+            return 1;
+        }
+        bool saw_std_xfade = false;
+        bool xf_promoted   = false;
+        for (int blk = 0; blk < 150; ++blk) {
+            size_t got = xf_audio.render_dsp_block(512);
+            if (got != 512) {
+                std::fprintf(stderr, "[FAIL] Phase 11 Standard Crossfade returned partial block %zu at block %d.\n", got, blk);
+                return 1;
+            }
+            if (xf_audio.is_standard_crossfade_active()) {
+                saw_std_xfade = true;
+            }
+            if (xf_audio.consume_queue_next_promoted()) {
+                xf_promoted = true;
+                break;
+            }
+        }
+        if (!saw_std_xfade || !xf_promoted || xf_audio.playback_pos_sec() < 0.25 || !xf_audio.is_playing()) {
+            std::fprintf(stderr, "[FAIL] Phase 11 Standard Crossfade failed (active=%d, promoted=%d, pos=%.2f).\n",
+                         saw_std_xfade ? 1 : 0, xf_promoted ? 1 : 0, xf_audio.playback_pos_sec());
+            return 1;
+        }
+
+        // Verify standard crossfade NEVER engages while AutoDJ is active
+        xf_audio.set_autodj_enabled(true);
+        xf_audio.load_track(xf_w1, 120.0f, 7, 1.5, true);
+        xf_audio.preload_next_queue_track(xf_w2, 0.0f);
+        for (int blk = 0; blk < 110; ++blk) {
+            xf_audio.render_dsp_block(512);
+            if (xf_audio.is_standard_crossfade_active()) {
+                std::fprintf(stderr, "[FAIL] Phase 11 Standard Crossfade engaged unexpectedly while AutoDJ was enabled.\n");
+                return 1;
+            }
+        }
+
+        // (e) Non-gapless EOF Playback Continuity + Session Persistence of new Phase 11 fields
+        p11_ui.gapless_playback       = false;
+        p11_ui.standard_crossfade_sec = 0.0f;
+        p11_ui.repeat_mode            = xcm::RepeatMode::All;
+        p11_ui.queue_play_tracks({0, 1});
+        // Jump near EOF of Track 0 and drain until EOF fires
+        p11_ui.transport_seek(5.90);
+        for (int blk = 0; blk < 30; ++blk) {
+            if (p11_audio.render_dsp_block(512) == 0) break;
+        }
+        p11_ui.tick(0.016);
+        if (p11_ui.active_queue_pos != 1 ||
+            p11_ui.playback_status != xcm::PlaybackStatus::Playing ||
+            !p11_audio.is_playing()) {
+            std::fprintf(stderr, "[FAIL] Phase 11 non-gapless EOF continuity stalled instead of advancing (pos=%d, status=%d, playing=%d).\n",
+                         p11_ui.active_queue_pos, static_cast<int>(p11_ui.playback_status),
+                         p11_audio.is_playing() ? 1 : 0);
+            return 1;
+        }
+
+        p11_ui.set_music_square_bias(true, 0.72f, 0.68f, 0.55f, true);
+        p11_ui.standard_crossfade_sec = 4.5f;
+        p11_ui.save_session_to_db();
+        xcm::UiState p11_restored;
+        p11_restored.init_defaults(&p11_audio.master_eq(), nullptr, &p11_db);
+        if (!p11_restored.music_square_bias.enabled ||
+            std::fabs(p11_restored.standard_crossfade_sec - 4.5f) > 1e-3f) {
+            std::fprintf(stderr, "[FAIL] Phase 11 session persistence of music_square_enabled & standard_crossfade_sec failed.\n");
+            return 1;
+        }
+    }
+    std::printf("  [OK] Phase 11 AutoDJ Music Squares Refinement & Playback Continuity (Progressive Waypoints, Debounced Drag, Out-Cue Skip, Gapless Splice, Std Crossfade)\n");
 
     // 6. Verify Phase 4 & 4.5 MPRIS2 D-Bus (including mpris:artUrl & xesam:discNumber) + System Tray
     xcm_mpris_service_t* mpris_test = xcm_mpris_create();

@@ -73,11 +73,42 @@ public:
     void set_autodj_manual_override(TransitionTemplateId tpl, float progress_0_to_1, bool active);
 
     /**
+     * Phase 11 AutoDJ Out-Cue Skip: seeks Deck A cleanly to its scheduled out_cue and
+     * immediately engages the planned T1-T4 transition into Deck B (or promotes Deck B
+     * immediately if a transition is already active). Returns true if handled.
+     */
+    bool skip_to_autodj_out_cue();
+
+    /**
      * Returns true once when an automated AutoDJ transition reaches p = 1.0 and promotes
      * Deck B directly into Deck A.
      */
     bool consume_autodj_transition_completed() noexcept {
         return autodj_transition_completed_.exchange(false, std::memory_order_acq_rel);
+    }
+
+    /**
+     * Standard Queue Continuity Controls (Phase 11 — active exclusively outside AutoDJ):
+     *  - True sample-accurate Gapless Playback (zero-sample splice at Deck A EOF)
+     *  - Equal-power Standard Queue Crossfade (0.0 = off, up to 12.0 seconds)
+     */
+    void  set_gapless_enabled(bool enabled) noexcept {
+        gapless_enabled_.store(enabled, std::memory_order_relaxed);
+    }
+    bool  is_gapless_enabled() const noexcept {
+        return gapless_enabled_.load(std::memory_order_relaxed);
+    }
+    void  set_standard_crossfade_sec(float seconds) noexcept;
+    float standard_crossfade_sec() const noexcept {
+        return standard_crossfade_sec_.load(std::memory_order_relaxed);
+    }
+    bool  preload_next_queue_track(const std::string& filepath, float replaygain_db);
+    void  clear_next_queue_track();
+    bool  consume_queue_next_promoted() noexcept {
+        return queue_next_promoted_.exchange(false, std::memory_order_acq_rel);
+    }
+    bool  is_standard_crossfade_active() const noexcept {
+        return std_xfade_active_.load(std::memory_order_relaxed);
     }
 
     AutoDjTelemetry autodj_telemetry() const;
@@ -169,8 +200,10 @@ private:
     AutoDjTelemetry       cached_telemetry_{};
     TrackDecoder          deck_a_;
     TrackDecoder          deck_b_;
+    TrackDecoder          queue_next_decoder_;
     std::string           deck_a_filepath_;
     std::string           deck_b_filepath_;
+    std::string           queue_next_filepath_;
     std::string           last_error_;
 
     ma_device*            ma_dev_              = nullptr;
@@ -193,6 +226,15 @@ private:
     std::atomic<bool>     crossfade_active_{false};
     std::atomic<bool>     autodj_enabled_{false};
     std::atomic<bool>     autodj_transition_completed_{false};
+    std::atomic<bool>     gapless_enabled_{true};
+    std::atomic<float>    standard_crossfade_sec_{0.0f};
+    std::atomic<float>    queue_next_rg_db_{0.0f};
+    std::atomic<bool>     queue_next_ready_{false};
+    std::atomic<bool>     queue_next_promoted_{false};
+    std::atomic<bool>     std_xfade_active_{false};
+    double                std_xfade_elapsed_sec_ = 0.0;
+    double                std_xfade_dur_sec_     = 0.0;
+    std::atomic<bool>     deck_a_eof_draining_{false};
     std::atomic<double>   playback_pos_sec_{0.0};
     std::atomic<double>   track_duration_sec_{0.0};
     std::atomic<bool>     track_finished_{false};

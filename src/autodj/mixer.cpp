@@ -462,6 +462,73 @@ void AutoDjMixer::trigger_transition_now(TrackDecoder& deck_a_decoder,
     manual_override_ = false;
 }
 
+bool AutoDjMixer::skip_to_out_cue_and_engage(TrackDecoder& deck_a_decoder,
+                                             TrackDecoder& deck_b_decoder,
+                                             bool& out_promote_immediately) {
+    out_promote_immediately = false;
+    if (!initialized_ || !deck_a_decoder.is_open() || !deck_b_decoder.is_open()) {
+        return false;
+    }
+
+    // Pressing Next a second time while a T1-T4 transition is already active promotes Deck B right away
+    if (transition_active_ && !manual_override_) {
+        out_promote_immediately = true;
+        return true;
+    }
+
+    // Cancel any residual post-transition glide before jumping Deck A to its out_cue
+    if (post_glide_active_ || post_glide_draining_) {
+        post_glide_active_   = false;
+        post_glide_draining_ = false;
+        if (stretcher_a_glide_) {
+            stretcher_a_glide_->reset();
+        }
+        telemetry_.post_glide_active   = false;
+        telemetry_.post_glide_progress = 0.0f;
+    }
+
+    const double dur_a = std::max(0.5, deck_a_decoder.duration_sec());
+    double target_out_sec = 0.0;
+    if (has_scheduled_cmd_ &&
+        scheduled_cmd_.out_cue.timestamp_sec > 0.1 &&
+        scheduled_cmd_.out_cue.timestamp_sec < dur_a - 0.5) {
+        target_out_sec = scheduled_cmd_.out_cue.timestamp_sec;
+    } else {
+        target_out_sec = std::max(0.0, dur_a - std::min(transition_dur_sec_, dur_a * 0.45));
+    }
+
+    // Seek Deck A cleanly to the scheduled out_cue so the user immediately hears the musical transition
+    deck_a_decoder.seek_to_second(target_out_sec);
+    const double pos_a = deck_a_decoder.current_time_sec();
+
+    double phi_a = 0.0;
+    double dt_a  = 0.48;
+    uint32_t beat_idx_a = 0;
+    uint8_t  beat_in_bar_a = 0;
+    clock_a_.evaluate(pos_a, phi_a, dt_a, beat_idx_a, beat_in_bar_a);
+
+    telemetry_.autodj_enabled     = true;
+    telemetry_.deck_a_pos_sec     = pos_a;
+    telemetry_.fractional_beat    = phi_a;
+    telemetry_.current_beat_index = beat_idx_a;
+    telemetry_.current_bar_index  = beat_idx_a / 4U;
+    telemetry_.beat_in_bar        = beat_in_bar_a;
+
+    if (!has_scheduled_cmd_) {
+        TransitionCommand cmd{};
+        cmd.template_id               = TRANS_T1_PHRASE_BLEND_BASS_SWAP;
+        cmd.overlap_bars              = 8;
+        cmd.out_cue.timestamp_sec     = pos_a;
+        cmd.in_cue.timestamp_sec      = 0.0;
+        cmd.in_cue.phrase_length_bars = 4;
+        schedule_transition(cmd, deck_b_decoder, true);
+    } else {
+        manual_override_ = false;
+        engage_transition_phase_locked(pos_a, phi_a, deck_b_decoder);
+    }
+    return true;
+}
+
 void AutoDjMixer::set_manual_override(TransitionTemplateId tpl, float progress_0_to_1, bool active) {
     manual_override_               = active;
     telemetry_.active_template     = tpl;

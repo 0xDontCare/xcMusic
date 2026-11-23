@@ -199,18 +199,18 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 11 (`v0.6.2`): AutoDJ Music Squares Refinement & Playback Continuity
-- [ ] **1. Music Squares Ergonomics, Performance & Progressive Waypoint Pathfinding (`src/autodj/planner.*`, `src/ui/ui_state.*`, `src/ui/app_window.cpp`, `src/db/database.*`)**:
-  - [ ] Fix **Bias Sharpness** slider jittering during dragging and decouple interactive UI drag updates from expensive Beam Search recomputations.
-  - [ ] Add an explicit **Music Squares On/Off toggle** button (persisted in `player_session`) clearly distinguishing neutral harmonic/BPM mixing (`Off`) from mood-guided selection (`On`).
-  - [ ] Eliminate main-thread CPU load spikes while dragging the target circle across the Music Square by debouncing/deferring planner recomputation until drag release (or throttled background planning) while keeping the visual Gaussian halo responsive at full frame rate.
-  - [ ] Implement **Progressive Waypoint Pathfinding** when Music Squares is `On`: smoothly step intermediate lookahead mood waypoints from the currently playing track's `(valence, arousal)` toward the selected target circle over ~2–4 transitions, then hover/orbit continuously inside the focused zone once reached without prematurely exhausting the pool.
-- [ ] **2. AutoDJ Out-Cue Skip on Next Track (`src/audio/audio_engine.*`, `src/autodj/mixer.*`, `src/ui/ui_state.*`)**:
-  - [ ] When AutoDJ is enabled and `Next` is invoked (Top Deck button, `N` / `Ctrl+Right`, or MPRIS2/Tray `Next`), seek Deck A cleanly to just before the scheduled `out_cue` (or arm/trigger the planned `T1`–`T4` transition into Deck B) instead of performing a hard cut.
-- [ ] **3. Sample-Accurate Gapless Playback & Standard Queue Crossfade (`src/audio/audio_engine.*`, `src/ui/ui_state.*`, `src/db/database.*`, `src/ui/app_window.cpp`)**:
-  - [ ] Audit and fix end-of-track playback stalls where playback stops after the active track despite remaining tracks in the Active Queue (eliminate `track_finished_` / `playing_` / `target_playing_` race conditions).
-  - [ ] Implement true **sample-accurate Gapless Playback** in `AudioEngine` when `gapless_playback` is enabled outside AutoDJ: pre-buffer the next queue track on Deck B before Deck A reaches EOF and seamlessly splice remaining block frames from Deck B with zero silence gap and automatic Deck B $\rightarrow$ Deck A promotion.
-  - [ ] Add a user-configurable **Queue Crossfade** setting (`0`–`12` seconds in `[Options]`, persisted in `player_session`, active exclusively outside AutoDJ mode) applying smooth equal-power Deck A $\rightarrow$ Deck B crossfading across track boundaries.
-- [ ] **Release `v0.6.2` Checkpoint**: Bump `version.hpp` to `v0.6.2`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+- [x] **1. Music Squares Ergonomics, Performance & Progressive Waypoint Pathfinding (`src/autodj/planner.*`, `src/ui/ui_state.*`, `src/ui/app_window.cpp`, `src/db/database.*`)**:
+  - [x] Fix **Bias Sharpness** slider jittering during dragging and decouple interactive UI drag updates from expensive Beam Search recomputations.
+  - [x] Add an explicit **Music Squares On/Off toggle** button (persisted in `player_session`) clearly distinguishing neutral harmonic/BPM mixing (`Off`) from mood-guided selection (`On`).
+  - [x] Eliminate main-thread CPU load spikes while dragging the target circle across the Music Square by debouncing/deferring planner recomputation until drag release (or throttled background planning) while keeping the visual Gaussian halo responsive at full frame rate.
+  - [x] Implement **Progressive Waypoint Pathfinding** when Music Squares is `On`: smoothly step intermediate lookahead mood waypoints from the currently playing track's `(valence, arousal)` toward the selected target circle over ~2–4 transitions, then hover/orbit continuously inside the focused zone once reached without prematurely exhausting the pool.
+- [x] **2. AutoDJ Out-Cue Skip on Next Track (`src/audio/audio_engine.*`, `src/autodj/mixer.*`, `src/ui/ui_state.*`)**:
+  - [x] When AutoDJ is enabled and `Next` is invoked (Top Deck button, `N` / `Ctrl+Right`, or MPRIS2/Tray `Next`), seek Deck A cleanly to just before the scheduled `out_cue` (or arm/trigger the planned `T1`–`T4` transition into Deck B) instead of performing a hard cut.
+- [x] **3. Sample-Accurate Gapless Playback & Standard Queue Crossfade (`src/audio/audio_engine.*`, `src/ui/ui_state.*`, `src/db/database.*`, `src/ui/app_window.cpp`)**:
+  - [x] Audit and fix end-of-track playback stalls where playback stops after the active track despite remaining tracks in the Active Queue (eliminate `track_finished_` / `playing_` / `target_playing_` race conditions).
+  - [x] Implement true **sample-accurate Gapless Playback** in `AudioEngine` when `gapless_playback` is enabled outside AutoDJ: pre-buffer the next queue track on Deck B before Deck A reaches EOF and seamlessly splice remaining block frames from Deck B with zero silence gap and automatic Deck B $\rightarrow$ Deck A promotion.
+  - [x] Add a user-configurable **Queue Crossfade** setting (`0`–`12` seconds in `[Options]`, persisted in `player_session`, active exclusively outside AutoDJ mode) applying smooth equal-power Deck A $\rightarrow$ Deck B crossfading across track boundaries.
+- [x] **Release `v0.6.2` Checkpoint**: Bump `version.hpp` to `v0.6.2`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
 
 ---
 

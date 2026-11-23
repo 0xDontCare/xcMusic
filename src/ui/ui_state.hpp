@@ -371,6 +371,7 @@ struct UiState {
     int             audio_backend_idx = 0; // 0=PipeWire, 1=PulseAudio, 2=ALSA
     int             buffer_latency_ms = 12;
     bool            gapless_playback = true;
+    float           standard_crossfade_sec = 0.0f; // 0.0=Off .. 12.0s queue crossfade (non-AutoDJ only)
     bool            replaygain_enabled = true;
     bool            close_to_tray = false;
 
@@ -442,7 +443,12 @@ struct UiState {
     UiTrack              cached_active_track{};
     std::vector<int>     shuffle_history;     // Visited queue positions for replayable Shuffle Prev/Next
     int                  shuffle_history_cursor = -1;
+    int                  pending_shuffle_next_pos = -1; // Pre-chosen next shuffle pos for Gapless/Crossfade continuity
     uint32_t             shuffle_prng_state = 0x9E3779B9U;
+
+    // Standard Queue Continuity pre-load tracking (Phase 11 — non-AutoDJ Gapless / Equal-Power Crossfade)
+    int                  preloaded_next_queue_pos = -1; // -1 = none, -2 = cached active track (Repeat One)
+    std::string          preloaded_next_filepath;
 
     // AutoDJ state
     bool                 autodj_enabled = false;
@@ -456,6 +462,8 @@ struct UiState {
     uint64_t             autodj_loaded_deck_b_id = 0;
     AutoDjPoolStatus     autodj_pool_status{};
     MusicSquareBias      music_square_bias{};
+    bool                 music_square_replan_pending = false;
+    double               music_square_replan_timer   = 0.0;
     AutoDjTelemetry      autodj_telemetry{};
 
     // Full Visualizations studio state (decoupled from Top Deck MiniVisMode)
@@ -505,7 +513,11 @@ struct UiState {
     bool set_autodj_enabled(bool enable);
     bool toggle_autodj_enabled();
     void set_autodj_source(int source_idx);
-    void set_music_square_bias(float valence, float arousal, float sharpness);
+    void set_music_square_bias(bool enabled,
+                               float valence,
+                               float arousal,
+                               float sharpness,
+                               bool immediate_replan = true);
     void compute_autodj_next_plan(bool commit_step = false, bool deterministic_preview = false);
     void prune_library_missing_files();
     void clear_library_database();
@@ -592,6 +604,9 @@ struct UiState {
 
     void reset_shuffle_history();
     void record_shuffle_visit(int queue_pos);
+    int  peek_next_queue_pos();
+    void invalidate_standard_next_preload();
+    void sync_standard_next_track_preload();
     void sync_active_replaygain();
 
     void save_session_to_db();

@@ -200,7 +200,9 @@ struct DbSessionState {
     int                              autodj_source_idx       = 0;     // 0=Current Queue, 1=Entire Library, 2=Active Filter View
     float                            music_square_valence    = 0.50f; // [0.0, 1.0] Passionate <-> Joyful
     float                            music_square_arousal    = 0.50f; // [0.0, 1.0] Calm <-> Exciting
-    float                            music_square_sharpness  = 0.35f; // [0.0, 1.0] Bias sharpness (0 = off/neutral)
+    float                            music_square_sharpness  = 0.35f; // [0.0, 1.0] Bias sharpness
+    bool                             music_square_enabled    = false; // Explicit On/Off toggle for Music Squares
+    float                            standard_crossfade_sec  = 0.0f;  // 0.0..12.0s queue crossfade (non-AutoDJ only)
     int                              full_vis_mode           = 0;     // 0..5 decoupled [Visualizations] studio mode
     int                              aero_tint_preset        = 0;     // 0=Sky, 1=Frost, 2=Cobalt, 3=Graphite, 4=Emerald
     float                            aero_glass_opacity      = 0.62f; // [0.25, 0.90] Windows 7 Aero Glass opacity
