@@ -1,0 +1,67 @@
+; xcMusic Built-in Theme: Winamp Retro (Green/Gold)
+
+[meta]
+id = winamp_retro
+name = Winamp Retro (Green/Gold)
+author = xcMusic
+description = Classic phosphor-green and gold player aesthetic inspired by 2000s media players.
+spectrogram_ramp = retro
+light_content = false
+
+[palette]
+bg_main = #12141CFF
+bg_panel = #1A1E2AFF
+bg_content = #1A1E2AFF
+bg_content_alt = #202534FF
+bg_recessed = #0A0E12FF
+bg_vis_canvas = #0A0E12FF
+bg_header = #242A3AFF
+bg_active_tab = #303E52FF
+bg_selection = #303E52FF
+bg_popup = #1D2230FF
+border_strong = #5F738CFF
+border_subtle = #3C4A5EFF
+border_dashed = #4B695AFF
+text_primary = #00F56EFF
+text_secondary = #A5C8AFFF
+text_chrome = #00F56EFF
+text_chrome_secondary = #A5C8AFFF
+text_on_accent = #0A0C10FF
+accent_primary = #F5B928FF
+accent_secondary = #00D75FFF
+vis_bar_low = #00DC55FF
+vis_bar_high = #FAC323FF
+vis_peak = #FF503CFF
+
+[metrics]
+window_rounding = 0.0
+child_rounding = 0.0
+frame_rounding = 1.0
+popup_rounding = 2.0
+scrollbar_rounding = 2.0
+grab_rounding = 1.0
+tab_rounding = 0.0
+window_border_size = 1.0
+child_border_size = 1.0
+frame_border_size = 1.0
+frame_pad_x = 5.0
+frame_pad_y = 3.0
+cell_pad_x = 5.0
+cell_pad_y = 3.0
+item_spacing_x = 5.0
+item_spacing_y = 4.0
+
+[glass]
+translucent_window = false
+compositor_blur = false
+kawase_blur = false
+allow_tint_presets = false
+tint_color = #1A1E2A
+glass_opacity = 1.0
+ambient_cover_refraction = false
+
+[chrome]
+double_bevel = false
+glossy_headers = false
+diagonal_streaks = false
+text_halo = false

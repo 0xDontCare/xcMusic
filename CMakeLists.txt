@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(xcMusic
-    VERSION 0.6.2
+    VERSION 0.7.0
     DESCRIPTION "High-density Linux/Wayland music player with Classical DSP AutoDJ Engine"
     LANGUAGES C CXX
 )
@@ -85,9 +85,20 @@ add_executable(xcMusic
     src/db/library_scanner.cpp
     src/mpris/mpris_service.c
     src/ui/ui_state.cpp
+    src/ui/theme_loader.cpp
     src/ui/theme.cpp
     src/ui/wayland_blur.cpp
     src/ui/aero_glass.cpp
+    src/ui/widgets/popup_helpers.cpp
+    src/ui/widgets/table_helpers.cpp
+    src/ui/panels/title_bar.cpp
+    src/ui/panels/top_deck.cpp
+    src/ui/panels/media_library_panel.cpp
+    src/ui/panels/autodj_panel.cpp
+    src/ui/panels/visualizations_panel.cpp
+    src/ui/panels/browser_panel.cpp
+    src/ui/panels/playlist_queue_panel.cpp
+    src/ui/panels/modals.cpp
     src/ui/app_window.cpp
 )
 

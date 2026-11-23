@@ -1,0 +1,68 @@
+; xcMusic Built-in Theme: Classic Dark (Pro Audio)
+; Copy this file to ~/.config/xcMusic/themes/ and edit to create your own custom theme.
+
+[meta]
+id = classic_dark
+name = Classic Dark (Pro Audio)
+author = xcMusic
+description = High-density dark studio theme with crisp cyan and emerald metering.
+spectrogram_ramp = studio
+light_content = false
+
+[palette]
+bg_main = #13161BFF
+bg_panel = #191D24FF
+bg_content = #191D24FF
+bg_content_alt = #1E232BFF
+bg_recessed = #0D0F13FF
+bg_vis_canvas = #0D0F13FF
+bg_header = #222832FF
+bg_active_tab = #2D3A4CFF
+bg_selection = #2D3A4CFF
+bg_popup = #1D222BFF
+border_strong = #586476FF
+border_subtle = #343C48FF
+border_dashed = #485466FF
+text_primary = #E8EEF5FF
+text_secondary = #98A4B4FF
+text_chrome = #E8EEF5FF
+text_chrome_secondary = #98A4B4FF
+text_on_accent = #0A0C10FF
+accent_primary = #38B2E2FF
+accent_secondary = #40CD91FF
+vis_bar_low = #30AFE1FF
+vis_bar_high = #50E6A5FF
+vis_peak = #FFC34BFF
+
+[metrics]
+window_rounding = 0.0
+child_rounding = 0.0
+frame_rounding = 1.0
+popup_rounding = 2.0
+scrollbar_rounding = 2.0
+grab_rounding = 1.0
+tab_rounding = 0.0
+window_border_size = 1.0
+child_border_size = 1.0
+frame_border_size = 1.0
+frame_pad_x = 5.0
+frame_pad_y = 3.0
+cell_pad_x = 5.0
+cell_pad_y = 3.0
+item_spacing_x = 5.0
+item_spacing_y = 4.0
+
+[glass]
+translucent_window = false
+compositor_blur = false
+kawase_blur = false
+allow_tint_presets = false
+tint_color = #191D24
+glass_opacity = 1.0
+ambient_cover_refraction = false
+
+[chrome]
+double_bevel = false
+glossy_headers = false
+diagonal_streaks = false
+text_halo = false

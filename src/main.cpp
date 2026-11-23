@@ -2112,6 +2112,179 @@ int run_headless_verification() {
     }
     std::printf("  [OK] Phase 11 AutoDJ Music Squares Refinement & Playback Continuity (Progressive Waypoints, Debounced Drag, Out-Cue Skip, Gapless Splice, Std Crossfade)\n");
 
+    // 5h. Verify Phase 12 (v0.7.0): Complete Button-Anchored Dropdown Alignment, External INI Custom Theme Engine,
+    //     Windows 7 Explorer-Style Aero Glass Palette, Streamlined 2-Tab Col 2C & Session Persistence
+    {
+        // (a) Button-anchored dropdown alignment across all 4 viewport quadrants
+        const xcm::SubmenuRect vp{0.0f, 0.0f, 1360.0f, 820.0f};
+        // Normal top-left menu button (File / View / EQ Presets): opens flush below, left-aligned
+        const xcm::SubmenuRect top_btn{12.0f, 2.0f, 64.0f, 24.0f};
+        const auto dd_normal = xcm::compute_aligned_dropdown_pos(top_btn, 180.0f, 220.0f, vp, 1.0f, false);
+        if (dd_normal.opened_up || dd_normal.opened_left ||
+            std::fabs(dd_normal.x - top_btn.min_x) > 1.0f ||
+            std::fabs(dd_normal.y - top_btn.max_y) > 1.0f) {
+            std::fprintf(stderr, "[FAIL] Phase 12 top-bar dropdown alignment mismatch (x=%.1f, y=%.1f, up=%d, left=%d).\n",
+                         dd_normal.x, dd_normal.y, dd_normal.opened_up ? 1 : 0, dd_normal.opened_left ? 1 : 0);
+            return 1;
+        }
+        // Bottom queue button (+Add / -Rem / Sel / Misc) with prefer_up = true: opens flush above, left-aligned
+        const xcm::SubmenuRect bot_btn{1020.0f, 792.0f, 1074.0f, 814.0f};
+        const auto dd_bot = xcm::compute_aligned_dropdown_pos(bot_btn, 175.0f, 160.0f, vp, 1.0f, true);
+        if (!dd_bot.opened_up || dd_bot.opened_left ||
+            std::fabs(dd_bot.x - bot_btn.min_x) > 1.0f ||
+            std::fabs((dd_bot.y + 160.0f) - bot_btn.min_y) > 1.0f) {
+            std::fprintf(stderr, "[FAIL] Phase 12 bottom queue dropdown alignment mismatch (x=%.1f, y=%.1f, up=%d, left=%d).\n",
+                         dd_bot.x, dd_bot.y, dd_bot.opened_up ? 1 : 0, dd_bot.opened_left ? 1 : 0);
+            return 1;
+        }
+        // Bottom-right button (List Opts) constrained on right edge: opens flush above AND right-aligned
+        const xcm::SubmenuRect bot_right_btn{1290.0f, 792.0f, 1352.0f, 814.0f};
+        const auto dd_br = xcm::compute_aligned_dropdown_pos(bot_right_btn, 190.0f, 140.0f, vp, 1.0f, true);
+        if (!dd_br.opened_up || !dd_br.opened_left ||
+            std::fabs((dd_br.x + 190.0f) - bot_right_btn.max_x) > 1.0f ||
+            std::fabs((dd_br.y + 140.0f) - bot_right_btn.min_y) > 1.0f) {
+            std::fprintf(stderr, "[FAIL] Phase 12 bottom-right dropdown alignment mismatch (x=%.1f, y=%.1f, up=%d, left=%d).\n",
+                         dd_br.x, dd_br.y, dd_br.opened_up ? 1 : 0, dd_br.opened_left ? 1 : 0);
+            return 1;
+        }
+        // Top-right button constrained on right edge: opens flush below AND right-aligned
+        const xcm::SubmenuRect top_right_btn{1295.0f, 40.0f, 1352.0f, 62.0f};
+        const auto dd_tr = xcm::compute_aligned_dropdown_pos(top_right_btn, 180.0f, 120.0f, vp, 1.0f, false);
+        if (dd_tr.opened_up || !dd_tr.opened_left ||
+            std::fabs((dd_tr.x + 180.0f) - top_right_btn.max_x) > 1.0f ||
+            std::fabs(dd_tr.y - top_right_btn.max_y) > 1.0f) {
+            std::fprintf(stderr, "[FAIL] Phase 12 top-right dropdown alignment mismatch (x=%.1f, y=%.1f, up=%d, left=%d).\n",
+                         dd_tr.x, dd_tr.y, dd_tr.opened_up ? 1 : 0, dd_tr.opened_left ? 1 : 0);
+            return 1;
+        }
+
+        // (b) External INI .theme loader: verify all 5 bundled themes + dynamic user custom .theme loading
+        auto& reg = xcm::ThemeRegistry::instance();
+        reg.reload();
+        if (reg.themes().size() < 5 ||
+            !reg.find_by_id("classic_dark") || !reg.find_by_id("winamp_retro") ||
+            !reg.find_by_id("amber_crt") || !reg.find_by_id("wireframe_light") ||
+            !reg.find_by_id("windows7_aero")) {
+            std::fprintf(stderr, "[FAIL] Phase 12 failed to load all 5 built-in .theme definitions (loaded=%zu).\n",
+                         reg.themes().size());
+            return 1;
+        }
+
+        fs::path p12_themes_dir = tmp_dir / "p12_themes";
+        fs::create_directories(p12_themes_dir, ec);
+        fs::path custom_theme_path = p12_themes_dir / "custom_neon_glass.theme";
+        {
+            std::ofstream tf(custom_theme_path, std::ios::binary | std::ios::trunc);
+            tf << "[meta]\n"
+               << "id = custom_neon_glass\n"
+               << "name = Custom Neon Glass\n"
+               << "author = VerifySuite\n"
+               << "description = Phase 12 verification custom INI glass theme.\n"
+               << "light_content = false\n"
+               << "spectrogram_ramp = custom\n\n"
+               << "[palette]\n"
+               << "bg_main = #10142440\n"
+               << "bg_panel = #18203448\n"
+               << "bg_content = #141822F8\n"
+               << "bg_content_alt = #1A202EF8\n"
+               << "bg_recessed = #0E111AFF\n"
+               << "bg_vis_canvas = #080A10FF\n"
+               << "bg_header = #243052A0\n"
+               << "bg_active_tab = #4466B8E0\n"
+               << "bg_selection = #2E4880FF\n"
+               << "bg_popup = #161C2AFC\n"
+               << "text_primary = #F0F4FFFF\n"
+               << "text_secondary = #9AA8C8FF\n"
+               << "text_chrome = #FFFFFFFF\n"
+               << "text_on_accent = #0A1018FF\n"
+               << "accent_primary = #50C8FFFF\n"
+               << "accent_secondary = #40E8A0FF\n"
+               << "spec_stop_0 = #04060CFF\n"
+               << "spec_stop_1 = #183080FF\n"
+               << "spec_stop_2 = #8020C0FF\n"
+               << "spec_stop_3 = #F04090FF\n"
+               << "spec_stop_4 = #FFF4D0FF\n\n"
+               << "[metrics]\n"
+               << "window_rounding = 6.0\n"
+               << "frame_rounding = 5.0\n\n"
+               << "[glass]\n"
+               << "translucent_window = true\n"
+               << "compositor_blur = true\n"
+               << "kawase_blur = true\n"
+               << "allow_tint_presets = false\n"
+               << "tint_color = #4488EE\n"
+               << "glass_opacity = 0.72\n"
+               << "ambient_cover_refraction = true\n\n"
+               << "[chrome]\n"
+               << "double_bevel = true\n"
+               << "glossy_headers = true\n"
+               << "diagonal_streaks = true\n"
+               << "text_halo = true\n";
+        }
+        reg.reload(p12_themes_dir.string());
+        const xcm::ThemeDefinition* custom_def = reg.find_by_id("custom_neon_glass");
+        if (!custom_def || custom_def->is_builtin ||
+            custom_def->name != "Custom Neon Glass" ||
+            !custom_def->glass.translucent_window || !custom_def->glass.kawase_blur ||
+            !custom_def->chrome.double_bevel || !custom_def->chrome.glossy_headers ||
+            custom_def->spectrogram_ramp != xcm::SpectrogramRampId::Custom ||
+            std::fabs(custom_def->metrics.window_rounding - 6.0f) > 1e-3f) {
+            std::fprintf(stderr, "[FAIL] Phase 12 custom .theme INI parsing failed.\n");
+            return 1;
+        }
+        const xcm::ThemePalette custom_pal = xcm::resolve_theme_palette(*custom_def, 0, 0.62f);
+        const ImU32 spec_lo = xcm::spectrogram_heatmap_color(0.0f, custom_pal);
+        const ImU32 spec_hi = xcm::spectrogram_heatmap_color(1.0f, custom_pal);
+        if (spec_lo != custom_pal.spec_stops[0] || spec_hi != custom_pal.spec_stops[4]) {
+            std::fprintf(stderr, "[FAIL] Phase 12 custom 5-stop spectrogram ramp interpolation failed.\n");
+            return 1;
+        }
+
+        // (c) Windows 7 Explorer-Style Aero Glass contrast & translucency invariants
+        auto calc_luma = [](ImU32 col) -> float {
+            const float r = static_cast<float>((col >> 0)  & 0xFFu) / 255.0f;
+            const float g = static_cast<float>((col >> 8)  & 0xFFu) / 255.0f;
+            const float b = static_cast<float>((col >> 16) & 0xFFu) / 255.0f;
+            return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        };
+        const xcm::ThemePalette win7_pal = xcm::get_theme_palette("windows7_aero", xcm::ThemeId::Windows7Aero, 0, 0.62f);
+        const uint32_t win7_chrome_a  = (win7_pal.bg_panel   >> 24) & 0xFFu;
+        const uint32_t win7_content_a = (win7_pal.bg_content >> 24) & 0xFFu;
+        if (!win7_pal.translucent_window || !win7_pal.light_content ||
+            win7_chrome_a == 0u || win7_chrome_a >= 255u ||
+            win7_content_a < 240u ||
+            calc_luma(win7_pal.bg_content) < 0.85f ||
+            calc_luma(win7_pal.text_primary) > 0.25f ||
+            calc_luma(win7_pal.text_chrome) < 0.85f ||
+            calc_luma(win7_pal.bg_vis_canvas) > 0.20f) {
+            std::fprintf(stderr, "[FAIL] Phase 12 Windows 7 Explorer Aero contrast/translucency invariants failed.\n");
+            return 1;
+        }
+
+        // (d) Persist custom active_theme_key and verify legacy top_deck_tab=2 (ColorThemes) migrates safely to Equalizer (0)
+        xcm::DatabaseManager p12_db;
+        if (!p12_db.open(":memory:")) return 1;
+        xcm::DbSessionState p12_sess{};
+        p12_sess.top_deck_tab     = 2; // Legacy ColorThemes tab removed in v0.7.0
+        p12_sess.active_theme_key = "custom_neon_glass";
+        if (!p12_db.save_session_state(p12_sess)) {
+            std::fprintf(stderr, "[FAIL] Phase 12 save_session_state failed.\n");
+            return 1;
+        }
+        xcm::UiState p12_ui;
+        p12_ui.init_defaults(&audio.master_eq(), nullptr, &p12_db);
+        if (p12_ui.active_theme_key != "custom_neon_glass" ||
+            p12_ui.top_deck_tab != xcm::TopDeckRightTab::Equalizer) {
+            std::fprintf(stderr, "[FAIL] Phase 12 session restore/migration failed (theme=%s, tab=%d).\n",
+                         p12_ui.active_theme_key.c_str(), static_cast<int>(p12_ui.top_deck_tab));
+            return 1;
+        }
+
+        // Restore standard ThemeRegistry state for subsequent tests
+        reg.reload();
+    }
+    std::printf("  [OK] Phase 12 UI Modularization, Complete Dropdown Alignment & External INI Theme Engine (Explorer Aero + Custom .theme)\n");
+
     // 6. Verify Phase 4 & 4.5 MPRIS2 D-Bus (including mpris:artUrl & xesam:discNumber) + System Tray
     xcm_mpris_service_t* mpris_test = xcm_mpris_create();
     if (!mpris_test) {

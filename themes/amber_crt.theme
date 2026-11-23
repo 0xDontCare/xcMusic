@@ -1,0 +1,67 @@
+; xcMusic Built-in Theme: Amber CRT (Studio)
+
+[meta]
+id = amber_crt
+name = Amber CRT (Studio)
+author = xcMusic
+description = Warm monochrome amber phosphor broadcast console palette.
+spectrogram_ramp = amber
+light_content = false
+
+[palette]
+bg_main = #14100CFF
+bg_panel = #1C1610FF
+bg_content = #1C1610FF
+bg_content_alt = #231B13FF
+bg_recessed = #0C0906FF
+bg_vis_canvas = #0C0906FF
+bg_header = #2A2016FF
+bg_active_tab = #44301CFF
+bg_selection = #44301CFF
+bg_popup = #211912FF
+border_strong = #966937FF
+border_subtle = #5A4123FF
+border_dashed = #78552DFF
+text_primary = #FFB432FF
+text_secondary = #C38C4BFF
+text_chrome = #FFB432FF
+text_chrome_secondary = #C38C4BFF
+text_on_accent = #120C06FF
+accent_primary = #FF9114FF
+accent_secondary = #DC6E0FFF
+vis_bar_low = #EB8714FF
+vis_bar_high = #FFD25AFF
+vis_peak = #FFF0B4FF
+
+[metrics]
+window_rounding = 0.0
+child_rounding = 0.0
+frame_rounding = 1.0
+popup_rounding = 2.0
+scrollbar_rounding = 2.0
+grab_rounding = 1.0
+tab_rounding = 0.0
+window_border_size = 1.0
+child_border_size = 1.0
+frame_border_size = 1.0
+frame_pad_x = 5.0
+frame_pad_y = 3.0
+cell_pad_x = 5.0
+cell_pad_y = 3.0
+item_spacing_x = 5.0
+item_spacing_y = 4.0
+
+[glass]
+translucent_window = false
+compositor_blur = false
+kawase_blur = false
+allow_tint_presets = false
+tint_color = #1C1610
+glass_opacity = 1.0
+ambient_cover_refraction = false
+
+[chrome]
+double_bevel = false
+glossy_headers = false
+diagonal_streaks = false
+text_halo = false

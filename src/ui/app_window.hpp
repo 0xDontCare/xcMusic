@@ -2,8 +2,10 @@
 
 #include "ui/aero_glass.hpp"
 #include "ui/theme.hpp"
+#include "ui/theme_loader.hpp"
 #include "ui/ui_state.hpp"
 #include "ui/wayland_blur.hpp"
+#include "ui/widgets/popup_helpers.hpp"
 #include <SDL3/SDL.h>
 #include <mutex>
 #include <string>
@@ -17,32 +19,6 @@ enum class TrackContextSource : int {
     Playlist    = 2,
     History     = 3
 };
-
-struct SubmenuRect {
-    float min_x = 0.0f;
-    float min_y = 0.0f;
-    float max_x = 0.0f;
-    float max_y = 0.0f;
-};
-
-struct SubmenuPos {
-    float x           = 0.0f;
-    float y           = 0.0f;
-    bool  opened_left = false;
-    bool  opened_up   = false;
-};
-
-// Compute flush parent-aligned submenu placement:
-// - Opens right by default, flips left if insufficient horizontal space.
-// - Aligns first entry with parent entry by default, flips upward aligning last entry
-//   with parent entry if insufficient vertical space below.
-SubmenuPos compute_aligned_submenu_pos(SubmenuRect parent_win,
-                                       SubmenuRect parent_item,
-                                       float submenu_w,
-                                       float submenu_h,
-                                       SubmenuRect outer_bounds,
-                                       float window_pad_y,
-                                       float border_size) noexcept;
 
 class AppWindow {
 public:
@@ -79,6 +55,7 @@ private:
     void open_add_files_dialog();
     void open_add_folder_dialog();
     void open_change_path_browse_dialog();
+    void open_user_themes_folder();
     void drain_pending_dialogs();
     void explore_item_folder(const std::string& filepath);
 
@@ -108,24 +85,25 @@ private:
                                    const std::vector<int>& selected_queue_positions = {});
     void render_change_path_modal(const ThemePalette& pal);
     void render_search_help_modal(const ThemePalette& pal);
+    void render_theme_help_modal(const ThemePalette& pal);
     void render_metadata_editor_modal(const ThemePalette& pal);
     void render_modals(const ThemePalette& pal);
 
-    SDL_Window*              window_                   = nullptr;
-    SDL_GLContext            gl_context_               = nullptr;
-    xcm_mpris_service_t*     mpris_                    = nullptr;
+    SDL_Window*              window_                     = nullptr;
+    SDL_GLContext            gl_context_                 = nullptr;
+    xcm_mpris_service_t*     mpris_                      = nullptr;
     WaylandBackdropBlur      wayland_blur_{};
     AeroGlassRenderer        aero_glass_{};
-    unsigned int             cover_art_gl_tex_         = 0;
-    unsigned int             editor_art_gl_tex_        = 0;
-    unsigned int             spectrogram_gl_tex_       = 0;
-    ThemeId                  spectrogram_last_theme_   = ThemeId::ClassicDark;
-    bool                     window_transparent_       = false;
-    bool                     running_                  = false;
-    bool                     window_hidden_to_tray_    = false;
-    bool                     queue_pane_focused_       = false;
-    bool                     library_table_focused_    = false;
-    uint64_t                 last_ticks_               = 0;
+    unsigned int             cover_art_gl_tex_           = 0;
+    unsigned int             editor_art_gl_tex_          = 0;
+    unsigned int             spectrogram_gl_tex_         = 0;
+    std::string              spectrogram_last_theme_key_ = "classic_dark";
+    bool                     window_transparent_         = false;
+    bool                     running_                    = false;
+    bool                     window_hidden_to_tray_      = false;
+    bool                     queue_pane_focused_         = false;
+    bool                     library_table_focused_      = false;
+    uint64_t                 last_ticks_                 = 0;
     std::mutex               pending_dialog_mutex_;
     std::vector<std::string> pending_add_files_;
     std::vector<std::string> pending_add_dirs_;

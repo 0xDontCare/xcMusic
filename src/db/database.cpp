@@ -460,7 +460,8 @@ bool DatabaseManager::initialize_schema() {
             aero_tint_preset       INTEGER NOT NULL DEFAULT 0,
             aero_glass_opacity     REAL NOT NULL DEFAULT 0.62,
             music_square_enabled   INTEGER NOT NULL DEFAULT 0,
-            standard_crossfade_sec REAL NOT NULL DEFAULT 0.0
+            standard_crossfade_sec REAL NOT NULL DEFAULT 0.0,
+            active_theme_key       TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS session_queue (
@@ -541,6 +542,8 @@ bool DatabaseManager::initialize_schema() {
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN music_square_enabled INTEGER NOT NULL DEFAULT 0;",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN standard_crossfade_sec REAL NOT NULL DEFAULT 0.0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN active_theme_key TEXT NOT NULL DEFAULT '';",
                  nullptr, nullptr, nullptr);
     // Note (Phase 9): Never force automatic MIR re-analysis on mir_version bumps;
     // per-track mir_version freshness is tracked and gated per selected Mix Pool subset.
@@ -1864,7 +1867,7 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             tracks_table_layout, artists_table_layout, albums_table_layout,
             autodj_source_idx, music_square_valence, music_square_arousal, music_square_sharpness,
             full_vis_mode, aero_tint_preset, aero_glass_opacity,
-            music_square_enabled, standard_crossfade_sec
+            music_square_enabled, standard_crossfade_sec, active_theme_key
         ) VALUES (
             1,
             ?1, ?2, ?3,
@@ -1878,7 +1881,7 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             ?31, ?32, ?33,
             ?34, ?35, ?36, ?37,
             ?38, ?39, ?40,
-            ?41, ?42
+            ?41, ?42, ?43
         );
     )SQL";
 
@@ -1931,6 +1934,7 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
     sqlite3_bind_double(stmt, 40, static_cast<double>(state.aero_glass_opacity));
     sqlite3_bind_int(stmt,    41, state.music_square_enabled ? 1 : 0);
     sqlite3_bind_double(stmt, 42, static_cast<double>(state.standard_crossfade_sec));
+    sqlite3_bind_text(stmt,   43, state.active_theme_key.c_str(), -1, SQLITE_TRANSIENT);
 
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
@@ -2002,7 +2006,8 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
             COALESCE(aero_tint_preset, 0),
             COALESCE(aero_glass_opacity, 0.62),
             COALESCE(music_square_enabled, 0),
-            COALESCE(standard_crossfade_sec, 0.0)
+            COALESCE(standard_crossfade_sec, 0.0),
+            COALESCE(active_theme_key, '')
         FROM player_session
         WHERE session_id = 1;
     )SQL";
@@ -2065,6 +2070,7 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
     out_state.aero_glass_opacity     = static_cast<float>(sqlite3_column_double(stmt, 39));
     out_state.music_square_enabled   = (sqlite3_column_int(stmt, 40) != 0);
     out_state.standard_crossfade_sec = static_cast<float>(sqlite3_column_double(stmt, 41));
+    out_state.active_theme_key       = safe_column_text(stmt, 42);
 
     sqlite3_finalize(stmt);
 

@@ -1,0 +1,72 @@
+; xcMusic Built-in Theme: Windows 7 Aero (Glass)
+; Inspired by Windows 7 File Explorer: translucent frosted Aero glass on window chrome,
+; titlebar, Top Deck shell, and tab strips paired with crisp Light Explorer content panes.
+
+[meta]
+id = windows7_aero
+name = Windows 7 Aero (Glass)
+author = xcMusic
+description = Windows 7 Explorer Aero glass chrome with crisp opaque Light Explorer content panes.
+spectrogram_ramp = studio
+light_content = true
+
+[palette]
+bg_main = #16304A2A
+bg_panel = #18365222
+bg_content = #F7FBFFFA
+bg_content_alt = #ECF4FCFA
+bg_recessed = #E9F3FCF4
+bg_vis_canvas = #0E1B2BFF
+bg_header = #2A5A8870
+bg_active_tab = #4B94D6C4
+bg_selection = #C4E5FFFF
+bg_popup = #F8FCFFFC
+border_strong = #16385CE0
+border_subtle = #9BB8D4C8
+border_dashed = #7FA6C8C4
+text_primary = #132030FF
+text_secondary = #4D6580FF
+text_chrome = #F6FBFFFF
+text_chrome_secondary = #D4EAFDF6
+text_on_accent = #0B1928FF
+accent_primary = #2B92E4FF
+accent_secondary = #24B082FF
+vis_bar_low = #38A8F0FF
+vis_bar_high = #96EEFFFF
+vis_peak = #FFD660FF
+
+[metrics]
+window_rounding = 4.0
+child_rounding = 3.0
+frame_rounding = 4.0
+popup_rounding = 5.0
+scrollbar_rounding = 5.0
+grab_rounding = 4.0
+tab_rounding = 3.0
+window_border_size = 1.0
+child_border_size = 1.0
+frame_border_size = 1.0
+frame_pad_x = 5.0
+frame_pad_y = 3.0
+cell_pad_x = 5.0
+cell_pad_y = 3.0
+item_spacing_x = 5.0
+item_spacing_y = 4.0
+
+[glass]
+translucent_window = true
+compositor_blur = true
+kawase_blur = true
+allow_tint_presets = true
+tint_color = #388FD6
+glass_opacity = 0.62
+ambient_cover_refraction = true
+
+[chrome]
+double_bevel = true
+glossy_headers = true
+diagonal_streaks = true
+text_halo = true
+bevel_inner_color = #FFFFFF94
+bevel_outer_color = #0E2034D8
+halo_color = #06122088
