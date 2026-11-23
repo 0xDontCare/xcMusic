@@ -272,6 +272,19 @@ int LibraryScanner::parse_camelot_key_tag(const std::string& key_str) {
     return is_minor ? kPcToCamelotMinor[pc] : kPcToCamelotMajor[pc];
 }
 
+std::string LibraryScanner::format_r128_q78_gain(float replaygain_db) {
+    // RFC 7845 Opus R128_*_GAIN is signed 16-bit Q7.8 fixed-point dB relative to -23 LUFS.
+    // Subtract 5.0 dB to convert from ReplayGain 2.0 (-18 LUFS) to RFC 7845 (-23 LUFS).
+    const long q78 = std::clamp<long>(
+        std::lround((static_cast<double>(replaygain_db) - 5.0) * 256.0),
+        -32768L, 32767L);
+    return std::to_string(q78);
+}
+
+bool LibraryScanner::parse_r128_q78_gain(const std::string& raw, float& out_replaygain_db) {
+    return parse_r128_gain_db(raw, out_replaygain_db);
+}
+
 bool LibraryScanner::scan_single_file(const std::string& filepath,
                                       DbTrackRecord& out_rec,
                                       std::string* out_error) {
@@ -502,24 +515,57 @@ bool LibraryScanner::write_tags_to_file(const std::string& filepath,
             props.erase("INITIALKEY");
         }
     }
+    const bool is_opus = (TrackDecoder::probe_magic_signature(filepath).format == AudioCodecFormat::OggOpus);
     if (m & OVR_TRACK_GAIN) {
-        props.erase("R128_TRACK_GAIN");
-        if (update.has_track_gain) {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%+.2f dB", update.track_gain_db);
-            set_or_erase_prop(props, "REPLAYGAIN_TRACK_GAIN", buf);
-        } else {
+        if (is_opus) {
             props.erase("REPLAYGAIN_TRACK_GAIN");
+            props.erase("REPLAYGAIN_TRACK_PEAK");
+            if (update.has_track_gain) {
+                set_or_erase_prop(props, "R128_TRACK_GAIN", format_r128_q78_gain(update.track_gain_db));
+            } else {
+                props.erase("R128_TRACK_GAIN");
+            }
+        } else {
+            props.erase("R128_TRACK_GAIN");
+            if (update.has_track_gain) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%+.2f dB", update.track_gain_db);
+                set_or_erase_prop(props, "REPLAYGAIN_TRACK_GAIN", buf);
+                if (update.has_track_peak && std::isfinite(update.track_peak) && update.track_peak > 0.0f) {
+                    char pbuf[32];
+                    std::snprintf(pbuf, sizeof(pbuf), "%.6f", update.track_peak);
+                    set_or_erase_prop(props, "REPLAYGAIN_TRACK_PEAK", pbuf);
+                }
+            } else {
+                props.erase("REPLAYGAIN_TRACK_GAIN");
+                props.erase("REPLAYGAIN_TRACK_PEAK");
+            }
         }
     }
     if (m & OVR_ALBUM_GAIN) {
-        props.erase("R128_ALBUM_GAIN");
-        if (update.has_album_gain) {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%+.2f dB", update.album_gain_db);
-            set_or_erase_prop(props, "REPLAYGAIN_ALBUM_GAIN", buf);
-        } else {
+        if (is_opus) {
             props.erase("REPLAYGAIN_ALBUM_GAIN");
+            props.erase("REPLAYGAIN_ALBUM_PEAK");
+            if (update.has_album_gain) {
+                set_or_erase_prop(props, "R128_ALBUM_GAIN", format_r128_q78_gain(update.album_gain_db));
+            } else {
+                props.erase("R128_ALBUM_GAIN");
+            }
+        } else {
+            props.erase("R128_ALBUM_GAIN");
+            if (update.has_album_gain) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%+.2f dB", update.album_gain_db);
+                set_or_erase_prop(props, "REPLAYGAIN_ALBUM_GAIN", buf);
+                if (update.has_album_peak && std::isfinite(update.album_peak) && update.album_peak > 0.0f) {
+                    char pbuf[32];
+                    std::snprintf(pbuf, sizeof(pbuf), "%.6f", update.album_peak);
+                    set_or_erase_prop(props, "REPLAYGAIN_ALBUM_PEAK", pbuf);
+                }
+            } else {
+                props.erase("REPLAYGAIN_ALBUM_GAIN");
+                props.erase("REPLAYGAIN_ALBUM_PEAK");
+            }
         }
     }
 

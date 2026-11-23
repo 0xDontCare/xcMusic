@@ -1111,6 +1111,7 @@ void UiState::open_metadata_editor_single(int track_idx) {
 }
 
 void UiState::open_metadata_editor(const std::vector<int>& track_indices) {
+    replaygain_scanner.stop();
     std::vector<int> valid;
     valid.reserve(track_indices.size());
     std::set<int> seen;
@@ -1259,6 +1260,177 @@ void UiState::metadata_editor_copy_mir_bpm() {
     }
 }
 
+void UiState::metadata_editor_calculate_replaygain(ReplayGainScanMode mode) {
+    auto& ed = metadata_editor;
+    if (ed.target_track_indices.empty()) {
+        ed.error_msg = "No target track(s) selected.";
+        return;
+    }
+
+    ed.error_msg.clear();
+    std::vector<std::string> scan_paths;
+    std::vector<int>         scan_indices;
+
+    if (mode == ReplayGainScanMode::AlbumOnly && ed.target_track_indices.size() == 1) {
+        // For a single tracked library file with a real album tag, pool all sibling tracks of that
+        // album in the library to compute genuine multi-track EBU R128 Album Loudness.
+        const int primary_idx = ed.target_track_indices[0];
+        const UiTrack& primary = all_tracks[primary_idx];
+        const std::string norm_album = DatabaseManager::normalize_for_hash(primary.album);
+        const std::string primary_owner = DatabaseManager::normalize_for_hash(
+            primary.album_artist.empty() ? primary.artist : primary.album_artist);
+
+        if (primary.in_library && !norm_album.empty() && norm_album != "unknown album") {
+            for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+                const UiTrack& cand = all_tracks[i];
+                if (!cand.in_library || cand.filepath.empty()) continue;
+                if (DatabaseManager::normalize_for_hash(cand.album) != norm_album) continue;
+                const std::string cand_owner = DatabaseManager::normalize_for_hash(
+                    cand.album_artist.empty() ? cand.artist : cand.album_artist);
+                if (!primary_owner.empty() && !cand_owner.empty() && cand_owner != primary_owner) continue;
+                scan_paths.push_back(cand.filepath);
+                scan_indices.push_back(i);
+            }
+        }
+        if (scan_paths.empty() && !primary.filepath.empty()) {
+            scan_paths.push_back(primary.filepath);
+            scan_indices.push_back(primary_idx);
+        }
+    } else {
+        scan_paths.reserve(ed.target_track_indices.size());
+        scan_indices.reserve(ed.target_track_indices.size());
+        for (int idx : ed.target_track_indices) {
+            if (idx >= 0 && idx < static_cast<int>(all_tracks.size()) && !all_tracks[idx].filepath.empty()) {
+                scan_paths.push_back(all_tracks[idx].filepath);
+                scan_indices.push_back(idx);
+            }
+        }
+    }
+
+    if (scan_paths.empty()) {
+        ed.error_msg = "No valid audio file paths available to analyze for ReplayGain.";
+        return;
+    }
+
+    ed.status_msg = (mode == ReplayGainScanMode::TrackOnly)
+                        ? ("Analyzing EBU R128 Track Loudness for " + std::to_string(scan_paths.size()) + " track(s)...")
+                        : ("Analyzing EBU R128 Album Loudness across " + std::to_string(scan_paths.size()) + " track(s)...");
+    replaygain_scanner.start_async_scan(scan_paths, scan_indices, mode);
+}
+
+void UiState::metadata_editor_cancel_replaygain() {
+    if (replaygain_scanner.is_scanning()) {
+        replaygain_scanner.stop();
+        metadata_editor.status_msg = "ReplayGain scan cancelled.";
+    }
+}
+
+void UiState::poll_replaygain_scanner() {
+    ReplayGainBatchResult res{};
+    if (!replaygain_scanner.consume_completed(res)) {
+        return;
+    }
+
+    auto& ed = metadata_editor;
+    if (res.cancelled) {
+        ed.status_msg = "ReplayGain scan cancelled.";
+        return;
+    }
+    if (res.succeeded_count == 0) {
+        std::string err = "ReplayGain scan failed to decode any target audio file.";
+        for (const auto& t : res.tracks) {
+            if (!t.error_msg.empty()) {
+                err = "ReplayGain scan failed: " + t.error_msg;
+                break;
+            }
+        }
+        ed.error_msg = err;
+        return;
+    }
+
+    ed.error_msg.clear();
+    const bool is_batch = (ed.target_track_indices.size() > 1);
+
+    if (res.mode == ReplayGainScanMode::TrackOnly || res.mode == ReplayGainScanMode::TrackAndAlbum) {
+        ed.calculated_track_gains.clear();
+        ed.calculated_track_peaks.clear();
+
+        if (!is_batch && !res.tracks.empty() && res.tracks[0].success) {
+            const auto& r = res.tracks[0];
+            std::snprintf(ed.track_gain_str, sizeof(ed.track_gain_str), "%+.2f", r.track_gain_db);
+            ed.calculated_track_gains[r.track_idx] = r.track_gain_db;
+            ed.calculated_track_peaks[r.track_idx] = r.true_peak;
+            ed.batch_track_gains_pending           = false;
+            ed.dirty_field_mask                   |= OVR_TRACK_GAIN;
+            ed.multi_value_mask                   &= ~OVR_TRACK_GAIN;
+
+            char summary[192];
+            if (r.valid_loudness) {
+                std::snprintf(summary, sizeof(summary),
+                              "EBU R128 Track: %.2f LUFS -> %+.2f dB  |  True Peak: %.4f (%+.2f dBTP)",
+                              r.integrated_lufs, r.track_gain_db, r.true_peak, r.true_peak_dbtp);
+            } else {
+                std::snprintf(summary, sizeof(summary),
+                              "EBU R128 Track: Silence (< -70 LKFS) -> +0.00 dB  |  True Peak: %.4f",
+                              r.true_peak);
+            }
+            ed.rg_summary_msg = summary;
+            ed.status_msg     = "Calculated ReplayGain 2.0 Track Gain. Click Save to persist.";
+        } else {
+            float min_g = 1e9f, max_g = -1e9f, max_pk = 0.0f;
+            size_t ok_n = 0;
+            for (const auto& r : res.tracks) {
+                if (!r.success || r.track_idx < 0) continue;
+                ed.calculated_track_gains[r.track_idx] = r.track_gain_db;
+                ed.calculated_track_peaks[r.track_idx] = r.true_peak;
+                min_g  = std::min(min_g, r.track_gain_db);
+                max_g  = std::max(max_g, r.track_gain_db);
+                max_pk = std::max(max_pk, r.true_peak);
+                ok_n++;
+            }
+            if (ok_n > 0) {
+                ed.track_gain_str[0]         = '\0';
+                ed.batch_track_gains_pending = true;
+                ed.dirty_field_mask         |= OVR_TRACK_GAIN;
+                ed.multi_value_mask         &= ~OVR_TRACK_GAIN;
+
+                char summary[192];
+                std::snprintf(summary, sizeof(summary),
+                              "EBU R128 Track (%zu tracks): %+.2f .. %+.2f dB  |  Max True Peak: %.4f (%+.2f dBTP)",
+                              ok_n, min_g, max_g, max_pk, ReplayGainScanner::linear_peak_to_dbtp(max_pk));
+                ed.rg_summary_msg = summary;
+                ed.status_msg     = "Calculated per-track ReplayGain 2.0 for " + std::to_string(ok_n) +
+                                    " track(s). Click Save to persist.";
+            }
+        }
+    }
+
+    if (res.mode == ReplayGainScanMode::AlbumOnly || res.mode == ReplayGainScanMode::TrackAndAlbum) {
+        const auto& alb = res.album;
+        std::snprintf(ed.album_gain_str, sizeof(ed.album_gain_str), "%+.2f", alb.album_gain_db);
+        ed.has_calculated_album_peak = (alb.album_peak > 0.0f);
+        ed.calculated_album_peak     = alb.album_peak;
+        ed.dirty_field_mask         |= OVR_ALBUM_GAIN;
+        ed.multi_value_mask         &= ~OVR_ALBUM_GAIN;
+
+        char summary[192];
+        if (alb.valid) {
+            std::snprintf(summary, sizeof(summary),
+                          "EBU R128 Album (%zu track%s): %.2f LUFS -> %+.2f dB  |  Album Peak: %.4f (%+.2f dBTP)",
+                          alb.track_count, (alb.track_count == 1 ? "" : "s"),
+                          alb.integrated_lufs, alb.album_gain_db,
+                          alb.album_peak, alb.album_peak_dbtp);
+        } else {
+            std::snprintf(summary, sizeof(summary),
+                          "EBU R128 Album (%zu tracks): Silence (< -70 LKFS) -> +0.00 dB",
+                          alb.track_count);
+        }
+        ed.rg_summary_msg = summary;
+        ed.status_msg     = "Calculated pooled EBU R128 Album Gain across " +
+                            std::to_string(alb.track_count) + " track(s). Click Save to persist.";
+    }
+}
+
 bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
     auto& ed = metadata_editor;
     ed.error_msg.clear();
@@ -1277,7 +1449,8 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
 
     const bool is_batch = (ed.target_track_indices.size() > 1);
     uint32_t active_mask = ed.dirty_field_mask;
-    if (!is_batch && active_mask == 0u && !ed.rating_dirty && !ed.copy_mir_bpm_batch_pending) {
+    if (!is_batch && active_mask == 0u && !ed.rating_dirty &&
+        !ed.copy_mir_bpm_batch_pending && !ed.batch_track_gains_pending) {
         if (mode != MetadataSaveMode::DatabaseOnly) {
             const UiTrack& only_t = all_tracks[ed.target_track_indices[0]];
             if (only_t.override_mask != 0u) {
@@ -1286,7 +1459,8 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
             }
         }
     }
-    if (active_mask == 0u && !ed.rating_dirty && !ed.copy_mir_bpm_batch_pending) {
+    if (active_mask == 0u && !ed.rating_dirty &&
+        !ed.copy_mir_bpm_batch_pending && !ed.batch_track_gains_pending) {
         ed.status_msg = "No fields were modified.";
         return true;
     }
@@ -1335,7 +1509,7 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
 
     bool has_trk_gain = false;
     float parsed_trk_gain = 0.0f;
-    if (active_mask & OVR_TRACK_GAIN) {
+    if ((active_mask & OVR_TRACK_GAIN) && !ed.batch_track_gains_pending) {
         if (!parse_optional_float_field(ed.track_gain_str, has_trk_gain, parsed_trk_gain)) {
             ed.error_msg = "Invalid Track Gain (dB) value (e.g. -6.42 or leave blank to clear).";
             return false;
@@ -1374,6 +1548,28 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
             }
         }
 
+        bool  per_has_trk_gain = has_trk_gain;
+        float per_trk_gain_db  = parsed_trk_gain;
+        bool  per_has_trk_peak = false;
+        float per_trk_peak     = 0.0f;
+        if (ed.batch_track_gains_pending) {
+            auto it_g = ed.calculated_track_gains.find(tidx);
+            if (it_g != ed.calculated_track_gains.end()) {
+                per_track_mask  |= OVR_TRACK_GAIN;
+                per_has_trk_gain = true;
+                per_trk_gain_db  = std::clamp(it_g->second, -30.0f, 30.0f);
+            } else {
+                per_track_mask &= ~OVR_TRACK_GAIN;
+            }
+        }
+        if ((per_track_mask & OVR_TRACK_GAIN) && per_has_trk_gain) {
+            auto it_p = ed.calculated_track_peaks.find(tidx);
+            if (it_p != ed.calculated_track_peaks.end() && it_p->second > 0.0f) {
+                per_has_trk_peak = true;
+                per_trk_peak     = it_p->second;
+            }
+        }
+
         if (mode == MetadataSaveMode::DatabaseOnly) {
             if (per_track_mask != 0u) {
                 DbTrackMetadataOverride ovr{};
@@ -1394,8 +1590,8 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
                 ovr.camelot_key    = (parsed_key >= 0) ? static_cast<uint8_t>(parsed_key) : t.camelot_key;
                 ovr.has_album_gain = has_alb_gain;
                 ovr.album_gain_db  = parsed_alb_gain;
-                ovr.has_track_gain = has_trk_gain;
-                ovr.track_gain_db  = parsed_trk_gain;
+                ovr.has_track_gain = per_has_trk_gain;
+                ovr.track_gain_db  = per_trk_gain_db;
                 if (!db_manager->save_track_metadata_override(ovr)) {
                     if (first_err.empty()) first_err = "Failed to save database override for: " + t.filename;
                     continue;
@@ -1436,8 +1632,12 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
             upd.key_str        = (parsed_key >= 0) ? UiState::camelot_key_name(static_cast<uint8_t>(parsed_key)) : "";
             upd.has_album_gain = has_alb_gain;
             upd.album_gain_db  = parsed_alb_gain;
-            upd.has_track_gain = has_trk_gain;
-            upd.track_gain_db  = parsed_trk_gain;
+            upd.has_album_peak = (has_alb_gain && ed.has_calculated_album_peak);
+            upd.album_peak     = ed.calculated_album_peak;
+            upd.has_track_gain = per_has_trk_gain;
+            upd.track_gain_db  = per_trk_gain_db;
+            upd.has_track_peak = per_has_trk_peak;
+            upd.track_peak     = per_trk_peak;
 
             // Safely suspend AudioEngine file handle if this file is currently open on Deck A/B
             double saved_pos = 0.0;
@@ -1524,10 +1724,15 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
         }
     }
 
-    // Re-sync editor dirty flags & MIR BPM eligibility
+    // Re-sync editor dirty flags, MIR BPM eligibility & ReplayGain batch buffers
     ed.dirty_field_mask           = 0;
     ed.rating_dirty               = false;
     ed.copy_mir_bpm_batch_pending = false;
+    ed.batch_track_gains_pending  = false;
+    ed.calculated_track_gains.clear();
+    ed.calculated_track_peaks.clear();
+    ed.has_calculated_album_peak  = false;
+    ed.calculated_album_peak      = 0.0f;
     ed.any_missing_bpm_with_mir   = false;
     for (int idx : ed.target_track_indices) {
         if (idx >= 0 && idx < static_cast<int>(all_tracks.size())) {
@@ -4116,6 +4321,9 @@ void UiState::tick(double dt_sec) {
     if (mir_indexer.consume_indexing_completed()) {
         reload_from_database();
     }
+
+    // Check if standalone ReplayGain 2.0 (EBU R128) scanner finished
+    poll_replaygain_scanner();
 
     // Debounced Music Squares replan (Phase 11): avoids running Beam Search on every drag frame
     if (music_square_replan_pending) {

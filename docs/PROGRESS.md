@@ -5,13 +5,35 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 12 (`v0.7.0`) Completed & Released** — Phases `0` through `12` are complete, verified, and merged to `main` (`v0.7.0`). Next planned phase on `develop`: **Phase 13 (`v0.7.1`) — Standards-Compliant ReplayGain 2.0 (EBU R128 / ITU-R BS.1770-4) Scanner**.
-- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.7.0`).
-- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 28-column persistent table layouts (with full-table auto-fit resizing), unified parent-aligned dropdown & submenu placement, Phase 8 Active Queue expansion, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, Phase 9 Mix Pool integrity & subset MIR readiness gating, Phase 10 stereo/beat DSP tap, 6-mode Visualization Studio, Phase 11 progressive Music Squares waypoint pathfinding, debounced drag, AutoDJ out-cue skip, sample-accurate gapless splicing, standard queue crossfade, EOF playback continuity, Phase 12 modular UI architecture, external INI `.theme` engine (5 bundled themes + dynamic user custom `.theme` loader + Windows 7 Explorer-style Aero Glass), MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks across all themes, panels, and studio modes.
+- **Current Phase**: **Phase 13 (`v0.7.1`) Completed & Released** — All currently planned roadmap phases (`0` through `13`) are complete, verified, and merged to `main` (`v0.7.1`). Ready for next roadmap planning cycle on `develop`.
+- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.7.1`).
+- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all 18 verification checks including SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain 2.0 (EBU R128 / ITU-R BS.1770-4) loudness & 4× true-peak scanning with pooled Album Loudness & Opus `R128_*` tags, structured `?field="..."` query search, 28-column persistent table layouts (with full-table auto-fit resizing), unified parent-aligned dropdown & submenu placement, Phase 8 Active Queue expansion, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, Phase 9 Mix Pool integrity & subset MIR readiness gating, Phase 10 stereo/beat DSP tap, 6-mode Visualization Studio, Phase 11 progressive Music Squares waypoint pathfinding, debounced drag, AutoDJ out-cue skip, sample-accurate gapless splicing, standard queue crossfade, EOF playback continuity, Phase 12 modular UI architecture & external INI `.theme` engine (5 bundled themes + custom `.theme` loader + Explorer-style Aero Glass), MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks across all themes, panels, and studio modes.
 
 ---
 
 ## Session Log
+
+### Session 18 — 2026-11-23: Phase 13 (`v0.7.1`) — Standards-Compliant ReplayGain 2.0 (EBU R128 / ITU-R BS.1770-4) Scanner
+- **Completed**:
+  1. **Classical DSP Loudness & 4× True-Peak Scanner (`src/audio/replaygain_scanner.{hpp,cpp}`, `src/audio/decoder.cpp`)**:
+     - Added native-sample-rate decoding support (`target_sample_rate == 0`) to `TrackDecoder` (`MiniaudioCodecBackend`, `VorbisCodecBackend`, `OpusCodecBackend`) so loudness & peak measurements operate on original unresampled PCM across FLAC, WAV, MP3, AIFF, Ogg Vorbis, and Ogg Opus.
+     - Implemented standalone, zero-ML **ITU-R BS.1770-4 / EBU R128 / ReplayGain 2.0** analyzer (`ReplayGainScanner`) completely decoupled from AutoDJ MIR indexing:
+       - Analytic bilinear-transformed **2-stage K-weighting biquads** (Stage 1 acoustic head high-shelf + Stage 2 RLB high-pass) dynamically parameterized for any sample rate (`8`–`384 kHz`, Direct Form II Transposed in `double` precision).
+       - Overlapping **`400 ms` momentary gating blocks (`75%` overlap / `100 ms` hop)** with `-70.0 LKFS` absolute gating and `-10.0 LU` relative gating referenced to **`-18.0 LUFS`** (`gain_db = clamp(-18.0 - integrated_lufs, -30, +30)`), plus safe short-track (`< 400 ms`) and digital silence handling.
+       - **4× oversampled polyphase FIR true-peak tracking** (BS.1770-4 Annex 2: 3 fractional phases × 12-tap Kaiser-windowed sinc with unity DC gain + end-of-stream flush) capturing inter-sample peaks (`dBTP`) alongside exact sample peaks.
+       - **True EBU R128 Multi-Track Album Loudness** (`compute_album_from_tracks`) pooling all absolute-gated `400 ms` block energies across all album tracks simultaneously prior to Stage 2 `-10 LU` relative gating, paired with max album true peak.
+       - Dedicated cancellable parallel background worker pool (`start_async_scan`, `stop`, `consume_completed`) with atomic progress counters (`tracks_completed / tracks_total`).
+  2. **Standards-Compliant TagLib Persistence & Opus RFC 7845 `R128_*` Support (`src/db/library_scanner.{hpp,cpp}`)**:
+     - Extended `TrackTagUpdate` with optional `track_peak` / `album_peak` fields and updated `LibraryScanner::write_tags_to_file` to write `REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_ALBUM_GAIN`, `REPLAYGAIN_TRACK_PEAK`, and `REPLAYGAIN_ALBUM_PEAK` for FLAC/MP3/Vorbis/WAV/AIFF, while writing RFC 7845 Q7.8 `R128_TRACK_GAIN` / `R128_ALBUM_GAIN` (referenced to `-23 LUFS` via `round((gain_db - 5.0) * 256)`) and clearing `REPLAYGAIN_*` tags for Ogg Opus files.
+  3. **Metadata Editor & `UiState` Integration (`src/ui/ui_state.{hpp,cpp}`, `src/ui/panels/modals.cpp`, `src/ui/app_window.cpp`)**:
+     - Integrated `[Calculate Track Gain]` and `[Calculate Album Gain]` actions with a live progress bar, `[Cancel]` button, and measured `LUFS` / `dBTP` readout inside the Metadata Editor `Credits & DJ / ReplayGain` tab.
+     - Supported both single-track (auto-pooling sibling library tracks of the same album for true multi-track Album Loudness) and multi-track batch selections (storing distinct per-track calculated gains & peaks alongside unified pooled album gain ready for `Save to Database`, `Write to File`, or `Save Both`, honoring all tracked vs untracked rules and disabling Save while scanning).
+     - Verified immediate live loudness synchronization into `AudioEngine` (`sync_active_replaygain()`) and clean worker shutdown on modal close or application exit.
+  4. **Verification & `v0.7.1` Release (`src/main.cpp`, `src/core/version.hpp`, `CMakeLists.txt`, `docs/*`)**:
+     - Added Phase 13 verification checks to `--verify-init` covering EBU Tech 3341 997 Hz calibration at `44.1 / 48 / 96 kHz` (`-23 LUFS -> +5.0 dB`, `-18 LUFS -> 0.0 dB`), `-70 LKFS` & `-10 LU` dual-stage gating, digital silence safety, 4× true-peak `+3.0 dB` inter-sample peak detection, true multi-track pooled Album Loudness gating, end-to-end async Metadata Editor batch scan & `Save Both` with distinct per-track gains, immediate `AudioEngine` linear gain verification, TagLib `REPLAYGAIN_*` disk readback, untracked file save rules, and Opus `R128_*` Q7.8 round-trip encoding.
+     - Bumped version to `v0.7.1`, verified clean `Release` and `Debug` builds + `--verify-init`, merged `develop` into `main`, and tagged `v0.7.1`.
+- **Immediate Next Steps for Next Session**:
+  - All planned phases through **Phase 13 (`v0.7.1`)** are complete; await new roadmap items / user feedback to plan Phase 14+.
 
 ### Session 17 — 2026-11-23: Phase 12 (`v0.7.0`) — UI Modularization, Complete Dropdown Alignment & External Custom Theme Engine
 - **Completed**:

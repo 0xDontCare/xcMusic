@@ -28,8 +28,12 @@ struct TrackTagUpdate {
     std::string key_str;                // e.g. "8A", empty clears INITIALKEY
     bool        has_album_gain = false;
     float       album_gain_db  = 0.0f;
+    bool        has_album_peak = false;
+    float       album_peak     = 0.0f;
     bool        has_track_gain = false;
     float       track_gain_db  = 0.0f;
+    bool        has_track_peak = false;
+    float       track_peak     = 0.0f;
 };
 
 class LibraryScanner {
@@ -69,6 +73,10 @@ public:
 
     // Parse Camelot ("1A".."12B") or musical key ("Am", "C", "F#m", "Bb maj") into 0..23 (-1 if invalid)
     static int parse_camelot_key_tag(const std::string& key_str);
+
+    // RFC 7845 Opus R128_*_GAIN Q7.8 (-23 LUFS) <-> ReplayGain 2.0 (-18 LUFS) helpers
+    static std::string format_r128_q78_gain(float replaygain_db);
+    static bool        parse_r128_q78_gain(const std::string& raw, float& out_replaygain_db);
 
     // Check if a file is a candidate audio file by magic signature or known extension
     static bool is_supported_audio_file(const std::string& filepath);

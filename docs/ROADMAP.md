@@ -232,13 +232,13 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 13 (`v0.7.1`): Standards-Compliant ReplayGain 2.0 (EBU R128 / ITU-R BS.1770-4) Scanner
-- [ ] **1. Classical DSP Loudness & True-Peak Scanner (`src/audio/replaygain_scanner.*`)**:
-  - [ ] Implement a standalone, zero-ML **ITU-R BS.1770-4 / EBU R128 / ReplayGain 2.0** loudness analyzer completely decoupled from AutoDJ MIR indexing:
+- [x] **1. Classical DSP Loudness & True-Peak Scanner (`src/audio/replaygain_scanner.*`)**:
+  - [x] Implement a standalone, zero-ML **ITU-R BS.1770-4 / EBU R128 / ReplayGain 2.0** loudness analyzer completely decoupled from AutoDJ MIR indexing:
     - 2-stage K-weighting biquad filter (high-shelf acoustic head filter + RLB high-pass filter) dynamically parameterized for any audio sample rate.
     - Overlapping `400 ms` momentary loudness blocks (`75%` overlap / `100 ms` hop) with `-70 LKFS` absolute gating and `-10 LU` relative gating referenced to `-18.0 LUFS` (`gain_db = -18.0 - integrated_lufs`).
     - Sample / `4×` oversampled true-peak tracking (`track_peak` / `album_peak`) and true EBU R128 multi-track **Album Loudness** aggregation pooling gated blocks across all album tracks simultaneously.
-  - [ ] Run loudness calculation on a dedicated cancellable background worker pool with atomic progress counters (`tracks_completed / tracks_total`), completely independent from AutoDJ MIR analysis.
-- [ ] **2. Metadata Editor Integration (`src/ui/ui_state.*`, `src/ui/panels/modals.*`, `src/db/library_scanner.*`, `src/db/database.*`)**:
-  - [ ] Add `[Calculate Track Gain]` and `[Calculate Album Gain]` actions (with live progress bar) inside the Metadata Editor `Credits & DJ / ReplayGain` tab for single and multi-track batch selections, populating `Track Gain (dB)` and `Album Gain (dB)` ready for `Save to Database`, `Write to File`, or `Save Both` (honoring all tracked vs untracked file rules).
-  - [ ] Verify immediate loudness sync in `AudioEngine` and standards-compliant `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` (and Opus `R128_*`) tag persistence via TagLib.
-- [ ] **Release `v0.7.1` Checkpoint**: Bump `version.hpp` to `v0.7.1`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+  - [x] Run loudness calculation on a dedicated cancellable background worker pool with atomic progress counters (`tracks_completed / tracks_total`), completely independent from AutoDJ MIR analysis.
+- [x] **2. Metadata Editor Integration (`src/ui/ui_state.*`, `src/ui/panels/modals.*`, `src/db/library_scanner.*`, `src/db/database.*`)**:
+  - [x] Add `[Calculate Track Gain]` and `[Calculate Album Gain]` actions (with live progress bar) inside the Metadata Editor `Credits & DJ / ReplayGain` tab for single and multi-track batch selections, populating `Track Gain (dB)` and `Album Gain (dB)` ready for `Save to Database`, `Write to File`, or `Save Both` (honoring all tracked vs untracked file rules).
+  - [x] Verify immediate loudness sync in `AudioEngine` and standards-compliant `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` (and Opus `R128_*`) tag persistence via TagLib.
+- [x] **Release `v0.7.1` Checkpoint**: Bump `version.hpp` to `v0.7.1`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
