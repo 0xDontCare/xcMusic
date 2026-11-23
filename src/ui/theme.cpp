@@ -48,141 +48,116 @@ float db_to_meter_norm(float db) noexcept {
 
 } // namespace
 
-ThemePalette get_theme_palette(ThemeId id, int aero_tint_preset, float aero_glass_opacity) {
-    switch (id) {
-        case ThemeId::WinampRetro:
-            return ThemePalette{
-                IM_COL32(18,  20,  28,  255), // bg_main
-                IM_COL32(26,  30,  42,  255), // bg_panel
-                IM_COL32(10,  14,  18,  255), // bg_recessed
-                IM_COL32(36,  42,  58,  255), // bg_header
-                IM_COL32(48,  62,  82,  255), // bg_active_tab
-                IM_COL32(95,  115, 140, 255), // border_strong
-                IM_COL32(60,  74,  94,  255), // border_subtle
-                IM_COL32(75,  105, 90,  255), // border_dashed
-                IM_COL32(0,   245, 110, 255), // text_primary (phosphor green)
-                IM_COL32(165, 200, 175, 255), // text_secondary
-                IM_COL32(245, 185, 40,  255), // accent_primary (gold)
-                IM_COL32(0,   215, 95,  255), // accent_secondary
-                IM_COL32(0,   220, 85,  255), // vis_bar_low
-                IM_COL32(250, 195, 35,  255), // vis_bar_high
-                IM_COL32(255, 80,  60,  255)  // vis_peak
-            };
+ThemePalette resolve_theme_palette(const ThemeDefinition& def, int aero_tint_preset, float aero_glass_opacity) {
+    ThemePalette p{};
+    p.bg_main                  = def.bg_main;
+    p.bg_panel                 = def.bg_panel;
+    p.bg_content               = def.bg_content;
+    p.bg_content_alt           = def.bg_content_alt;
+    p.bg_recessed              = def.bg_recessed;
+    p.bg_vis_canvas            = def.bg_vis_canvas;
+    p.bg_header                = def.bg_header;
+    p.bg_active_tab            = def.bg_active_tab;
+    p.bg_selection             = def.bg_selection;
+    p.bg_popup                 = def.bg_popup;
+    p.border_strong            = def.border_strong;
+    p.border_subtle            = def.border_subtle;
+    p.border_dashed            = def.border_dashed;
+    p.text_primary             = def.text_primary;
+    p.text_secondary           = def.text_secondary;
+    p.text_chrome              = def.text_chrome;
+    p.text_chrome_secondary    = def.text_chrome_secondary;
+    p.text_on_accent           = def.text_on_accent;
+    p.accent_primary           = def.accent_primary;
+    p.accent_secondary         = def.accent_secondary;
+    p.vis_bar_low              = def.vis_bar_low;
+    p.vis_bar_high             = def.vis_bar_high;
+    p.vis_peak                 = def.vis_peak;
+    p.bevel_inner_color        = def.chrome.bevel_inner_color;
+    p.bevel_outer_color        = def.chrome.bevel_outer_color;
+    p.halo_color               = def.chrome.halo_color;
+    p.light_content            = def.light_content;
+    p.translucent_window       = def.glass.translucent_window;
+    p.compositor_blur          = def.glass.compositor_blur;
+    p.kawase_blur              = def.glass.kawase_blur;
+    p.allow_tint_presets       = def.glass.allow_tint_presets;
+    p.ambient_cover_refraction = def.glass.ambient_cover_refraction;
+    p.double_bevel             = def.chrome.double_bevel;
+    p.glossy_headers           = def.chrome.glossy_headers;
+    p.diagonal_streaks         = def.chrome.diagonal_streaks;
+    p.text_halo                = def.chrome.text_halo;
+    p.tint_r                   = def.glass.tint_r;
+    p.tint_g                   = def.glass.tint_g;
+    p.tint_b                   = def.glass.tint_b;
+    p.glass_opacity            = def.glass.glass_opacity;
+    p.window_rounding          = def.metrics.window_rounding;
+    p.spectrogram_ramp         = def.spectrogram_ramp;
+    p.spec_stops               = def.spec_stops;
 
-        case ThemeId::AmberCrt:
-            return ThemePalette{
-                IM_COL32(20,  16,  12,  255), // bg_main
-                IM_COL32(28,  22,  16,  255), // bg_panel
-                IM_COL32(12,  9,   6,   255), // bg_recessed
-                IM_COL32(42,  32,  22,  255), // bg_header
-                IM_COL32(68,  48,  28,  255), // bg_active_tab
-                IM_COL32(150, 105, 55,  255), // border_strong
-                IM_COL32(90,  65,  35,  255), // border_subtle
-                IM_COL32(120, 85,  45,  255), // border_dashed
-                IM_COL32(255, 180, 50,  255), // text_primary
-                IM_COL32(195, 140, 75,  255), // text_secondary
-                IM_COL32(255, 145, 20,  255), // accent_primary
-                IM_COL32(220, 110, 15,  255), // accent_secondary
-                IM_COL32(235, 135, 20,  255), // vis_bar_low
-                IM_COL32(255, 210, 90,  255), // vis_bar_high
-                IM_COL32(255, 240, 180, 255)  // vis_peak
-            };
+    // When a glass theme supports live tint presets & glass opacity (e.g. windows7_aero.theme),
+    // dynamically tint strictly the Aero glass chrome (outer frame, titlebar, Top Deck shell,
+    // tab strips) while preserving crisp mostly-opaque Light Explorer content panes.
+    if (def.glass.translucent_window && def.glass.allow_tint_presets) {
+        const AeroTintColor tint = get_aero_tint_preset(aero_tint_preset);
+        const float op = std::clamp(aero_glass_opacity, 0.25f, 0.90f);
+        p.tint_r        = tint.r;
+        p.tint_g        = tint.g;
+        p.tint_b        = tint.b;
+        p.glass_opacity = op;
 
-        case ThemeId::WireframeLight:
-            return ThemePalette{
-                IM_COL32(252, 252, 250, 255), // bg_main
-                IM_COL32(245, 245, 242, 255), // bg_panel
-                IM_COL32(255, 255, 255, 255), // bg_recessed
-                IM_COL32(230, 230, 226, 255), // bg_header
-                IM_COL32(210, 218, 230, 255), // bg_active_tab
-                IM_COL32(15,  15,  15,  255), // border_strong (black wireframe)
-                IM_COL32(60,  60,  60,  255), // border_subtle
-                IM_COL32(85,  85,  85,  255), // border_dashed
-                IM_COL32(15,  15,  15,  255), // text_primary
-                IM_COL32(85,  85,  85,  255), // text_secondary
-                IM_COL32(25,  95,  185, 255), // accent_primary
-                IM_COL32(40,  135, 95,  255), // accent_secondary
-                IM_COL32(35,  105, 190, 255), // vis_bar_low
-                IM_COL32(20,  55,  120, 255), // vis_bar_high
-                IM_COL32(210, 45,  45,  255)  // vis_peak
-            };
+        const float a_main   = std::clamp(op * 0.22f, 0.06f, 0.28f);
+        const float a_panel  = std::clamp(op * 0.18f, 0.05f, 0.22f);
+        const float a_header = std::clamp(op * 0.44f + 0.14f, 0.24f, 0.58f);
+        const float a_active = std::clamp(op * 0.56f + 0.24f, 0.40f, 0.78f);
 
-        case ThemeId::Windows7Aero: {
-            const AeroTintColor tint = get_aero_tint_preset(aero_tint_preset);
-            const float op = std::clamp(aero_glass_opacity, 0.25f, 0.90f);
-
-            // Calibrated translucent alpha budget accounting for nested ImGui ChildBg layers
-            // over the premultiplied Kawase glass backdrop so desktop windows/wallpaper remain
-            // genuinely visible across the full 25%..90% Glass Opacity slider range.
-            const float a_main   = std::clamp(op * 0.18f, 0.05f, 0.22f);
-            const float a_panel  = std::clamp(op * 0.15f, 0.04f, 0.16f);
-            const float a_recess = std::clamp(op * 0.48f + 0.12f, 0.24f, 0.58f);
-            const float a_header = std::clamp(op * 0.42f + 0.12f, 0.22f, 0.54f);
-            const float a_active = std::clamp(op * 0.58f + 0.22f, 0.38f, 0.76f);
-
-            return ThemePalette{
-                rgba_u8(tint.r * 0.28f + 0.04f, tint.g * 0.32f + 0.06f, tint.b * 0.38f + 0.09f, a_main),
-                rgba_u8(tint.r * 0.22f + 0.05f, tint.g * 0.28f + 0.08f, tint.b * 0.35f + 0.12f, a_panel),
-                rgba_u8(tint.r * 0.10f + 0.03f, tint.g * 0.14f + 0.05f, tint.b * 0.20f + 0.08f, a_recess),
-                rgba_u8(tint.r * 0.36f + 0.10f, tint.g * 0.44f + 0.14f, tint.b * 0.54f + 0.20f, a_header),
-                rgba_u8(tint.r * 0.48f + 0.16f, tint.g * 0.60f + 0.22f, tint.b * 0.72f + 0.26f, a_active),
-                IM_COL32(16,  38,  64,  228), // border_strong (deep Aero dark glass rim)
-                IM_COL32(205, 236, 255, 138), // border_subtle (bright inner glass highlight)
-                IM_COL32(180, 222, 250, 145), // border_dashed (crystal hairline)
-                IM_COL32(246, 251, 255, 255), // text_primary (crisp luminous white)
-                IM_COL32(208, 230, 248, 248), // text_secondary (frosted silver-sky)
-                IM_COL32(96,  208, 255, 255), // accent_primary (Windows 7 Aero luminous cyan)
-                IM_COL32(78,  232, 184, 255), // accent_secondary (Aero aqua-emerald)
-                IM_COL32(56,  168, 240, 255), // vis_bar_low
-                IM_COL32(150, 238, 255, 255), // vis_bar_high
-                IM_COL32(255, 214, 96,  255)  // vis_peak
-            };
-        }
-
-        case ThemeId::ClassicDark:
-        default:
-            return ThemePalette{
-                IM_COL32(19,  22,  27,  255), // bg_main
-                IM_COL32(25,  29,  36,  255), // bg_panel
-                IM_COL32(13,  15,  19,  255), // bg_recessed
-                IM_COL32(34,  40,  50,  255), // bg_header
-                IM_COL32(45,  58,  76,  255), // bg_active_tab
-                IM_COL32(88,  100, 118, 255), // border_strong
-                IM_COL32(52,  60,  72,  255), // border_subtle
-                IM_COL32(72,  84,  102, 255), // border_dashed
-                IM_COL32(232, 238, 245, 255), // text_primary
-                IM_COL32(152, 164, 180, 255), // text_secondary
-                IM_COL32(56,  178, 226, 255), // accent_primary (cyan)
-                IM_COL32(64,  205, 145, 255), // accent_secondary (emerald)
-                IM_COL32(48,  175, 225, 255), // vis_bar_low
-                IM_COL32(80,  230, 165, 255), // vis_bar_high
-                IM_COL32(255, 195, 75,  255)  // vis_peak
-            };
+        p.bg_main       = rgba_u8(tint.r * 0.28f + 0.04f, tint.g * 0.34f + 0.06f, tint.b * 0.42f + 0.10f, a_main);
+        p.bg_panel      = rgba_u8(tint.r * 0.22f + 0.05f, tint.g * 0.28f + 0.08f, tint.b * 0.36f + 0.12f, a_panel);
+        p.bg_header     = rgba_u8(tint.r * 0.36f + 0.10f, tint.g * 0.44f + 0.14f, tint.b * 0.54f + 0.20f, a_header);
+        p.bg_active_tab = rgba_u8(tint.r * 0.48f + 0.16f, tint.g * 0.62f + 0.22f, tint.b * 0.76f + 0.24f, a_active);
     }
+
+    return p;
 }
 
-void apply_imgui_theme(ThemeId id, float ui_scale, int aero_tint_preset, float aero_glass_opacity) {
-    ThemePalette pal = get_theme_palette(id, aero_tint_preset, aero_glass_opacity);
+ThemePalette get_theme_palette(const std::string& theme_key,
+                               ThemeId fallback_id,
+                               int aero_tint_preset,
+                               float aero_glass_opacity) {
+    auto& reg = ThemeRegistry::instance();
+    reg.ensure_loaded();
+    const ThemeDefinition& def = reg.resolve(theme_key, fallback_id);
+    return resolve_theme_palette(def, aero_tint_preset, aero_glass_opacity);
+}
+
+ThemePalette get_theme_palette(ThemeId id, int aero_tint_preset, float aero_glass_opacity) {
+    return get_theme_palette(ThemeRegistry::legacy_enum_to_key(id), id, aero_tint_preset, aero_glass_opacity);
+}
+
+void apply_imgui_theme(const ThemeDefinition& def,
+                       float ui_scale,
+                       int aero_tint_preset,
+                       float aero_glass_opacity) {
+    ThemePalette pal = resolve_theme_palette(def, aero_tint_preset, aero_glass_opacity);
     ImGuiStyle& style = ImGui::GetStyle();
     const float s = std::clamp(ui_scale, 0.75f, 3.0f);
-    const bool is_aero = (id == ThemeId::Windows7Aero);
+    const auto& m = def.metrics;
 
     style.FontScaleMain     = s;
     style.WindowPadding     = ImVec2(0.0f, 0.0f);
-    style.FramePadding      = ImVec2(std::round(5.0f * s), std::round(3.0f * s));
-    style.CellPadding       = ImVec2(std::round(5.0f * s), std::round(3.0f * s));
-    style.ItemSpacing       = ImVec2(std::round(5.0f * s), std::round(4.0f * s));
+    style.FramePadding      = ImVec2(std::round(m.frame_pad_x * s), std::round(m.frame_pad_y * s));
+    style.CellPadding       = ImVec2(std::round(m.cell_pad_x * s),  std::round(m.cell_pad_y * s));
+    style.ItemSpacing       = ImVec2(std::round(m.item_spacing_x * s), std::round(m.item_spacing_y * s));
     style.ItemInnerSpacing  = ImVec2(std::round(4.0f * s), std::round(4.0f * s));
-    style.WindowRounding    = is_aero ? std::round(4.0f * s) : 0.0f;
-    style.ChildRounding     = is_aero ? std::round(3.0f * s) : 0.0f;
-    style.FrameRounding     = is_aero ? std::round(4.0f * s) : 1.0f;
-    style.PopupRounding     = is_aero ? std::round(5.0f * s) : 2.0f;
-    style.ScrollbarRounding = is_aero ? std::round(5.0f * s) : 2.0f;
-    style.GrabRounding      = is_aero ? std::round(4.0f * s) : 1.0f;
-    style.TabRounding       = is_aero ? std::round(3.0f * s) : 0.0f;
-    style.WindowBorderSize  = 1.0f;
-    style.ChildBorderSize   = 1.0f;
-    style.FrameBorderSize   = 1.0f;
+    style.WindowRounding    = std::round(m.window_rounding * s);
+    style.ChildRounding     = std::round(m.child_rounding * s);
+    style.FrameRounding     = std::round(m.frame_rounding * s);
+    style.PopupRounding     = std::round(m.popup_rounding * s);
+    style.ScrollbarRounding = std::round(m.scrollbar_rounding * s);
+    style.GrabRounding      = std::round(m.grab_rounding * s);
+    style.TabRounding       = std::round(m.tab_rounding * s);
+    style.WindowBorderSize  = m.window_border_size;
+    style.ChildBorderSize   = m.child_border_size;
+    style.FrameBorderSize   = m.frame_border_size;
     style.ScrollbarSize     = std::round(11.0f * s);
     style.GrabMinSize       = std::round(10.0f * s);
 
@@ -190,40 +165,83 @@ void apply_imgui_theme(ThemeId id, float ui_scale, int aero_tint_preset, float a
         return ImGui::ColorConvertU32ToFloat4(c);
     };
 
+    const bool explorer_light_glass = (pal.translucent_window && pal.light_content);
     ImVec4* colors = style.Colors;
-    colors[ImGuiCol_WindowBg]             = is_aero ? ImVec4(0.0f, 0.0f, 0.0f, 0.0f) : to_vec4(pal.bg_main);
-    colors[ImGuiCol_ChildBg]              = to_vec4(pal.bg_panel);
-    colors[ImGuiCol_PopupBg]              = is_aero
-                                                ? ImVec4(to_vec4(pal.bg_recessed).x, to_vec4(pal.bg_recessed).y,
-                                                         to_vec4(pal.bg_recessed).z,
-                                                         std::clamp(aero_glass_opacity * 0.78f + 0.16f, 0.45f, 0.90f))
-                                                : to_vec4(pal.bg_panel);
+    colors[ImGuiCol_WindowBg]             = pal.translucent_window ? ImVec4(0.0f, 0.0f, 0.0f, 0.0f) : to_vec4(pal.bg_main);
+    colors[ImGuiCol_ChildBg]              = to_vec4(pal.bg_content);
+    colors[ImGuiCol_PopupBg]              = to_vec4(pal.bg_popup);
     colors[ImGuiCol_Border]               = to_vec4(pal.border_subtle);
     colors[ImGuiCol_Text]                 = to_vec4(pal.text_primary);
     colors[ImGuiCol_TextDisabled]         = to_vec4(pal.text_secondary);
     colors[ImGuiCol_FrameBg]              = to_vec4(pal.bg_recessed);
-    colors[ImGuiCol_FrameBgHovered]       = to_vec4(pal.bg_active_tab);
-    colors[ImGuiCol_FrameBgActive]        = to_vec4(pal.bg_active_tab);
-    colors[ImGuiCol_TitleBg]              = to_vec4(pal.bg_header);
-    colors[ImGuiCol_TitleBgActive]        = to_vec4(pal.bg_header);
+    colors[ImGuiCol_FrameBgHovered]       = to_vec4(pal.bg_selection);
+    colors[ImGuiCol_FrameBgActive]        = to_vec4(pal.bg_selection);
+    colors[ImGuiCol_TitleBg]              = explorer_light_glass
+                                                ? ImVec4(0.84f, 0.91f, 0.98f, 0.98f)
+                                                : to_vec4(pal.bg_header);
+    colors[ImGuiCol_TitleBgActive]        = explorer_light_glass
+                                                ? ImVec4(0.74f, 0.87f, 0.98f, 1.00f)
+                                                : to_vec4(pal.bg_header);
     colors[ImGuiCol_MenuBarBg]            = to_vec4(pal.bg_header);
-    colors[ImGuiCol_Button]               = to_vec4(pal.bg_header);
-    colors[ImGuiCol_ButtonHovered]        = to_vec4(pal.bg_active_tab);
+    colors[ImGuiCol_Tab]                  = explorer_light_glass
+                                                ? ImVec4(0.85f, 0.91f, 0.97f, 0.95f)
+                                                : to_vec4(pal.bg_header);
+    colors[ImGuiCol_TabHovered]           = explorer_light_glass
+                                                ? ImVec4(0.74f, 0.88f, 0.99f, 1.00f)
+                                                : to_vec4(pal.bg_active_tab);
+    colors[ImGuiCol_TabSelected]          = explorer_light_glass
+                                                ? ImVec4(0.96f, 0.99f, 1.00f, 1.00f)
+                                                : to_vec4(pal.bg_active_tab);
+    colors[ImGuiCol_TabDimmed]            = to_vec4(pal.bg_recessed);
+    colors[ImGuiCol_TabDimmedSelected]    = to_vec4(pal.bg_active_tab);
+    colors[ImGuiCol_Button]               = explorer_light_glass
+                                                ? ImVec4(0.86f, 0.92f, 0.98f, 0.92f)
+                                                : to_vec4(pal.bg_header);
+    colors[ImGuiCol_ButtonHovered]        = explorer_light_glass
+                                                ? ImVec4(0.75f, 0.89f, 0.99f, 0.98f)
+                                                : to_vec4(pal.bg_active_tab);
     colors[ImGuiCol_ButtonActive]         = to_vec4(pal.accent_primary);
-    colors[ImGuiCol_Header]               = to_vec4(pal.bg_active_tab);
-    colors[ImGuiCol_HeaderHovered]        = to_vec4(pal.bg_active_tab);
+    colors[ImGuiCol_Header]               = to_vec4(pal.bg_selection);
+    colors[ImGuiCol_HeaderHovered]        = explorer_light_glass
+                                                ? ImVec4(0.82f, 0.93f, 1.00f, 0.95f)
+                                                : to_vec4(pal.bg_selection);
     colors[ImGuiCol_HeaderActive]         = to_vec4(pal.accent_primary);
     colors[ImGuiCol_SliderGrab]           = to_vec4(pal.accent_primary);
     colors[ImGuiCol_SliderGrabActive]     = to_vec4(pal.accent_secondary);
     colors[ImGuiCol_CheckMark]            = to_vec4(pal.accent_primary);
     colors[ImGuiCol_Separator]            = to_vec4(pal.border_subtle);
-    colors[ImGuiCol_TableHeaderBg]        = to_vec4(pal.bg_header);
+    colors[ImGuiCol_TableHeaderBg]        = explorer_light_glass
+                                                ? ImVec4(0.90f, 0.95f, 0.99f, 0.98f)
+                                                : to_vec4(pal.bg_header);
     colors[ImGuiCol_TableBorderStrong]    = to_vec4(pal.border_subtle);
-    colors[ImGuiCol_TableBorderLight]     = to_vec4(pal.border_subtle);
+    colors[ImGuiCol_TableBorderLight]     = scale_alpha(pal.border_subtle, 0.65f) ? to_vec4(scale_alpha(pal.border_subtle, 0.65f)) : to_vec4(pal.border_subtle);
     colors[ImGuiCol_TableRowBg]           = ImVec4(0, 0, 0, 0);
-    colors[ImGuiCol_TableRowBgAlt]        = is_aero
-                                                ? ImVec4(0.85f, 0.94f, 1.0f, 0.05f)
-                                                : ImVec4(1, 1, 1, (id == ThemeId::WireframeLight) ? 0.03f : 0.02f);
+    colors[ImGuiCol_TableRowBgAlt]        = pal.light_content
+                                                ? to_vec4(pal.bg_content_alt)
+                                                : ImVec4(1.0f, 1.0f, 1.0f, 0.025f);
+    colors[ImGuiCol_ScrollbarBg]          = explorer_light_glass
+                                                ? ImVec4(0.92f, 0.95f, 0.98f, 0.90f)
+                                                : to_vec4(pal.bg_recessed);
+    colors[ImGuiCol_ScrollbarGrab]        = explorer_light_glass
+                                                ? ImVec4(0.68f, 0.78f, 0.88f, 0.90f)
+                                                : to_vec4(pal.border_strong);
+    colors[ImGuiCol_ScrollbarGrabHovered] = to_vec4(pal.accent_primary);
+    colors[ImGuiCol_ScrollbarGrabActive]  = to_vec4(pal.accent_secondary);
+}
+
+void apply_imgui_theme(const std::string& theme_key,
+                       ThemeId fallback_id,
+                       float ui_scale,
+                       int aero_tint_preset,
+                       float aero_glass_opacity) {
+    auto& reg = ThemeRegistry::instance();
+    reg.ensure_loaded();
+    const ThemeDefinition& def = reg.resolve(theme_key, fallback_id);
+    apply_imgui_theme(def, ui_scale, aero_tint_preset, aero_glass_opacity);
+}
+
+void apply_imgui_theme(ThemeId id, float ui_scale, int aero_tint_preset, float aero_glass_opacity) {
+    apply_imgui_theme(ThemeRegistry::legacy_enum_to_key(id), id, ui_scale, aero_tint_preset, aero_glass_opacity);
 }
 
 bool configure_multilingual_fonts(float base_size_px) {
@@ -322,7 +340,8 @@ void draw_dashed_rect(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max, ImU32 col, flo
 }
 
 void draw_aero_glass_bevel(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
-                           float rounding, bool glossy_split, bool diagonal_streaks) {
+                           float rounding, bool glossy_split, bool diagonal_streaks,
+                           ImU32 inner_col, ImU32 outer_col) {
     const float w = p_max.x - p_min.x;
     const float h = p_max.y - p_min.y;
     if (w < 4.0f || h < 4.0f) return;
@@ -366,48 +385,62 @@ void draw_aero_glass_bevel(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
     // Authentic Aero Double-Bevel Glass Rim: 1px bright inner highlight + 1px dark outer rim
     dl->AddRect(ImVec2(p_min.x + 1.0f, p_min.y + 1.0f),
                 ImVec2(p_max.x - 1.0f, p_max.y - 1.0f),
-                IM_COL32(255, 255, 255, 145), std::max(0.0f, rounding - 1.0f), 0, 1.0f);
-    dl->AddRect(p_min, p_max, IM_COL32(14, 32, 52, 215), rounding, 0, 1.0f);
+                inner_col, std::max(0.0f, rounding - 1.0f), 0, 1.0f);
+    dl->AddRect(p_min, p_max, outer_col, rounding, 0, 1.0f);
 }
 
 void draw_aero_halo_text(ImDrawList* dl, ImVec2 pos, ImU32 text_col,
-                         const char* text, bool enable_halo) {
+                         const char* text, bool enable_halo, ImU32 halo_col) {
     if (!text || text[0] == '\0') return;
     if (enable_halo) {
         // Soft 4-offset dark-crystal legibility halo guarantees contrast over bright OR dark wallpapers
-        const ImU32 halo = IM_COL32(6, 18, 32, 130);
-        dl->AddText(ImVec2(pos.x - 1.0f, pos.y),        halo, text);
-        dl->AddText(ImVec2(pos.x + 1.0f, pos.y),        halo, text);
-        dl->AddText(ImVec2(pos.x,        pos.y - 1.0f), halo, text);
-        dl->AddText(ImVec2(pos.x,        pos.y + 1.0f), halo, text);
-        dl->AddText(ImVec2(pos.x + 1.0f, pos.y + 1.0f), IM_COL32(4, 12, 22, 110), text);
+        dl->AddText(ImVec2(pos.x - 1.0f, pos.y),        halo_col, text);
+        dl->AddText(ImVec2(pos.x + 1.0f, pos.y),        halo_col, text);
+        dl->AddText(ImVec2(pos.x,        pos.y - 1.0f), halo_col, text);
+        dl->AddText(ImVec2(pos.x,        pos.y + 1.0f), halo_col, text);
+        dl->AddText(ImVec2(pos.x + 1.0f, pos.y + 1.0f), scale_alpha(halo_col, 0.85f), text);
     }
     dl->AddText(pos, text_col, text);
 }
 
-ImU32 spectrogram_heatmap_color(float norm_val, ThemeId theme_id) noexcept {
+ImU32 spectrogram_heatmap_color(float norm_val, const ThemePalette& pal) noexcept {
     const float v = std::clamp(norm_val, 0.0f, 1.0f);
 
-    if (theme_id == ThemeId::AmberCrt) {
-        // Warm studio phosphor amber thermal ramp
+    if (pal.spectrogram_ramp == SpectrogramRampId::Custom) {
+        const float scaled = v * 4.0f;
+        const int idx = std::clamp(static_cast<int>(std::floor(scaled)), 0, 3);
+        const float frac = scaled - static_cast<float>(idx);
+        return lerp_col(pal.spec_stops[static_cast<size_t>(idx)],
+                        pal.spec_stops[static_cast<size_t>(idx + 1)],
+                        frac);
+    }
+    if (pal.spectrogram_ramp == SpectrogramRampId::Amber) {
         if (v < 0.25f) return lerp_col(IM_COL32(12, 8, 5, 255),   IM_COL32(78, 34, 8, 255),   v / 0.25f);
         if (v < 0.55f) return lerp_col(IM_COL32(78, 34, 8, 255),  IM_COL32(215, 110, 14, 255),(v - 0.25f) / 0.30f);
         if (v < 0.82f) return lerp_col(IM_COL32(215, 110, 14,255),IM_COL32(255, 200, 70, 255),(v - 0.55f) / 0.27f);
         return lerp_col(IM_COL32(255, 200, 70, 255), IM_COL32(255, 248, 210, 255), (v - 0.82f) / 0.18f);
     }
-    if (theme_id == ThemeId::WinampRetro) {
+    if (pal.spectrogram_ramp == SpectrogramRampId::Retro) {
         if (v < 0.25f) return lerp_col(IM_COL32(8, 12, 16, 255),  IM_COL32(10, 82, 46, 255),  v / 0.25f);
         if (v < 0.60f) return lerp_col(IM_COL32(10, 82, 46, 255), IM_COL32(20, 220, 96, 255), (v - 0.25f) / 0.35f);
         if (v < 0.85f) return lerp_col(IM_COL32(20, 220, 96, 255),IM_COL32(248, 198, 42, 255),(v - 0.60f) / 0.25f);
         return lerp_col(IM_COL32(248, 198, 42, 255), IM_COL32(255, 86, 60, 255), (v - 0.85f) / 0.15f);
     }
 
-    // Perceptual studio spectrogram thermal/cyan-amber ramp (ClassicDark / Aero / Light)
+    // Perceptual studio spectrogram thermal/cyan-amber ramp
     if (v < 0.20f) return lerp_col(IM_COL32(10, 14, 24, 255),  IM_COL32(24, 48, 112, 255),  v / 0.20f);
     if (v < 0.48f) return lerp_col(IM_COL32(24, 48, 112, 255), IM_COL32(28, 172, 214, 255), (v - 0.20f) / 0.28f);
     if (v < 0.74f) return lerp_col(IM_COL32(28, 172, 214, 255),IM_COL32(98, 232, 152, 255), (v - 0.48f) / 0.26f);
     if (v < 0.90f) return lerp_col(IM_COL32(98, 232, 152, 255),IM_COL32(255, 200, 66, 255), (v - 0.74f) / 0.16f);
     return lerp_col(IM_COL32(255, 200, 66, 255), IM_COL32(255, 250, 230, 255), (v - 0.90f) / 0.10f);
+}
+
+ImU32 spectrogram_heatmap_color(float norm_val, ThemeId theme_id) noexcept {
+    ThemePalette tmp{};
+    if (theme_id == ThemeId::AmberCrt)         tmp.spectrogram_ramp = SpectrogramRampId::Amber;
+    else if (theme_id == ThemeId::WinampRetro) tmp.spectrogram_ramp = SpectrogramRampId::Retro;
+    else                                       tmp.spectrogram_ramp = SpectrogramRampId::Studio;
+    return spectrogram_heatmap_color(norm_val, tmp);
 }
 
 // =============================================================================
@@ -416,7 +449,7 @@ ImU32 spectrogram_heatmap_color(float norm_val, ThemeId theme_id) noexcept {
 void draw_visualizer_canvas(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
                             const UiState& state, const ThemePalette& pal,
                             MiniVisMode mode, int num_bars) {
-    dl->AddRectFilled(p_min, p_max, pal.bg_recessed);
+    dl->AddRectFilled(p_min, p_max, pal.bg_vis_canvas);
     draw_dashed_rect(dl, p_min, p_max, pal.border_dashed);
 
     float w = p_max.x - p_min.x - 8.0f;
@@ -746,7 +779,7 @@ void draw_studio_spectrogram(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_max,
             const float* col_ptr = &state.spectrogram_history[static_cast<size_t>(hist_col) * 64];
             for (int r = 0; r < kDrawRows; ++r) {
                 int band = 63 - (r * 64) / kDrawRows;
-                ImU32 col = spectrogram_heatmap_color(col_ptr[band], state.theme_id);
+                ImU32 col = spectrogram_heatmap_color(col_ptr[band], pal);
                 dl->AddRectFilled(
                     ImVec2(plot_min.x + c * cw, plot_min.y + r * ch),
                     ImVec2(plot_min.x + (c + 1) * cw + 0.5f, plot_min.y + (r + 1) * ch + 0.5f),
@@ -777,8 +810,8 @@ void draw_studio_spectrogram(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_max,
         float v_lo = 1.0f - static_cast<float>(k + 1) / static_cast<float>(kSteps);
         float y0   = plot_min.y + (ph * static_cast<float>(k)) / static_cast<float>(kSteps);
         float y1   = plot_min.y + (ph * static_cast<float>(k + 1)) / static_cast<float>(kSteps);
-        ImU32 c_hi = spectrogram_heatmap_color(v_hi, state.theme_id);
-        ImU32 c_lo = spectrogram_heatmap_color(v_lo, state.theme_id);
+        ImU32 c_hi = spectrogram_heatmap_color(v_hi, pal);
+        ImU32 c_lo = spectrogram_heatmap_color(v_lo, pal);
         dl->AddRectFilledMultiColor(ImVec2(leg_x0, y0), ImVec2(leg_x0 + leg_w, y1), c_hi, c_hi, c_lo, c_lo);
     }
     dl->AddRect(ImVec2(leg_x0, plot_min.y), ImVec2(leg_x0 + leg_w, plot_max.y), pal.border_subtle);
@@ -926,11 +959,22 @@ void draw_full_visualizer_studio(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
                                  const UiState& state, const ThemePalette& pal,
                                  ImTextureID spectrogram_tex) {
     const float s = state.ui_scale;
-    dl->AddRectFilled(p_min, p_max, pal.bg_recessed);
-    if (state.theme_id == ThemeId::Windows7Aero) {
-        draw_aero_glass_bevel(dl, p_min, p_max, 3.0f * s, false, false);
+    dl->AddRectFilled(p_min, p_max, pal.bg_vis_canvas);
+    if (pal.double_bevel) {
+        draw_aero_glass_bevel(dl, p_min, p_max, 3.0f * s, false, false,
+                              pal.bevel_inner_color, pal.bevel_outer_color);
     } else {
         draw_dashed_rect(dl, p_min, p_max, pal.border_dashed);
+    }
+
+    // Ensure scope graticule labels stay legible on dark bg_vis_canvas when light_content is active
+    ThemePalette vis_pal = pal;
+    const ImVec4 cv = ImGui::ColorConvertU32ToFloat4(pal.bg_vis_canvas);
+    const float vis_lum = 0.299f * cv.x + 0.587f * cv.y + 0.114f * cv.z;
+    if (vis_lum < 0.35f && pal.light_content) {
+        vis_pal.text_primary   = IM_COL32(236, 244, 252, 255);
+        vis_pal.text_secondary = IM_COL32(168, 198, 224, 235);
+        vis_pal.border_subtle  = IM_COL32(78,  106, 136, 175);
     }
 
     ImVec2 inner_min(p_min.x + 6.0f * s, p_min.y + 6.0f * s);
@@ -940,25 +984,25 @@ void draw_full_visualizer_studio(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
     dl->PushClipRect(inner_min, inner_max, true);
     switch (state.full_vis_mode) {
         case FullVisMode::Spectrum:
-            draw_studio_spectrum(dl, inner_min, inner_max, state, pal, s);
+            draw_studio_spectrum(dl, inner_min, inner_max, state, vis_pal, s);
             break;
         case FullVisMode::Oscilloscope:
-            draw_studio_oscilloscope(dl, inner_min, inner_max, state, pal, s);
+            draw_studio_oscilloscope(dl, inner_min, inner_max, state, vis_pal, s);
             break;
         case FullVisMode::CircularBeat:
-            draw_studio_circular_beat(dl, inner_min, inner_max, state, pal, s);
+            draw_studio_circular_beat(dl, inner_min, inner_max, state, vis_pal, s);
             break;
         case FullVisMode::Vectorscope:
-            draw_studio_vectorscope(dl, inner_min, inner_max, state, pal, s);
+            draw_studio_vectorscope(dl, inner_min, inner_max, state, vis_pal, s);
             break;
         case FullVisMode::Spectrogram:
-            draw_studio_spectrogram(dl, inner_min, inner_max, state, pal, spectrogram_tex, s);
+            draw_studio_spectrogram(dl, inner_min, inner_max, state, vis_pal, spectrogram_tex, s);
             break;
         case FullVisMode::VuPeakPhase:
-            draw_studio_vu_peak_phase(dl, inner_min, inner_max, state, pal, s);
+            draw_studio_vu_peak_phase(dl, inner_min, inner_max, state, vis_pal, s);
             break;
         default:
-            draw_studio_spectrum(dl, inner_min, inner_max, state, pal, s);
+            draw_studio_spectrum(dl, inner_min, inner_max, state, vis_pal, s);
             break;
     }
     dl->PopClipRect();

@@ -47,6 +47,20 @@ public:
                          unsigned int cover_art_tex,
                          float anim_time_sec);
 
+    /**
+     * Generalized RGB tint overload used by external custom `.theme` INI configurations.
+     */
+    void render_backdrop_rgb(int fb_w,
+                             int fb_h,
+                             float tint_r,
+                             float tint_g,
+                             float tint_b,
+                             float glass_opacity,
+                             bool has_compositor_blur,
+                             unsigned int cover_art_tex,
+                             bool ambient_cover_refraction,
+                             float anim_time_sec);
+
     bool         is_ready() const noexcept { return ready_; }
     unsigned int frosted_texture_id() const noexcept { return kawase_tex_[0]; }
 

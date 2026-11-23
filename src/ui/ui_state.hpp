@@ -35,9 +35,8 @@ enum class WorkspaceTab : int {
 };
 
 enum class TopDeckRightTab : int {
-    Equalizer   = 0,
-    Options     = 1,
-    ColorThemes = 2
+    Equalizer = 0,
+    Options   = 1
 };
 
 enum class PlaybackStatus : int {
@@ -317,6 +316,7 @@ struct AutoDjPoolStatus {
 struct UiState {
     // Window, scaling & modal state
     ThemeId         theme_id = ThemeId::ClassicDark;
+    std::string     active_theme_key = "classic_dark"; // External/built-in .theme id (Phase 12)
     int             aero_tint_preset = 0;     // 0=Sky, 1=Frost, 2=Cobalt, 3=Graphite, 4=Emerald
     float           aero_glass_opacity = 0.62f; // [0.25, 0.90] Windows 7 Aero Glass opacity
     WorkspaceTab    workspace_tab = WorkspaceTab::MediaLibrary;
@@ -328,6 +328,7 @@ struct UiState {
     bool            show_about_modal = false;
     bool            show_shortcuts_modal = false;
     bool            show_search_help_modal = false;
+    bool            show_theme_help_modal = false;
     bool            show_playback_error_modal = false;
     std::string     playback_error_msg;
 
@@ -613,6 +614,7 @@ struct UiState {
     void load_session_from_db();
 
     void apply_eq_preset(int preset_idx);
+    void select_theme_by_key(const std::string& key);
     void tick(double dt_sec);
     void refresh_browser_dir(const std::string& path);
 

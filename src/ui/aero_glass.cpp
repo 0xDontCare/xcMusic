@@ -361,14 +361,32 @@ void AeroGlassRenderer::render_backdrop(int fb_w,
                                         bool has_compositor_blur,
                                         unsigned int cover_art_tex,
                                         float anim_time_sec) {
+    const AeroTintColor tint = get_aero_tint_preset(tint_preset);
+    render_backdrop_rgb(fb_w, fb_h, tint.r, tint.g, tint.b,
+                        glass_opacity, has_compositor_blur,
+                        cover_art_tex, true, anim_time_sec);
+}
+
+void AeroGlassRenderer::render_backdrop_rgb(int fb_w,
+                                            int fb_h,
+                                            float tint_r,
+                                            float tint_g,
+                                            float tint_b,
+                                            float glass_opacity,
+                                            bool has_compositor_blur,
+                                            unsigned int cover_art_tex,
+                                            bool ambient_cover_refraction,
+                                            float anim_time_sec) {
     if (!ready_ || fb_w <= 0 || fb_h <= 0) return;
 
     const int half_w = std::max(64, fb_w / 3);
     const int half_h = std::max(64, fb_h / 3);
     if (!ensure_fbos(half_w, half_h)) return;
 
-    const AeroTintColor tint = get_aero_tint_preset(tint_preset);
-    const float clamped_op   = std::clamp(glass_opacity, 0.25f, 0.90f);
+    const float tr         = std::clamp(tint_r, 0.0f, 1.0f);
+    const float tg         = std::clamp(tint_g, 0.0f, 1.0f);
+    const float tb         = std::clamp(tint_b, 0.0f, 1.0f);
+    const float clamped_op = std::clamp(glass_opacity, 0.25f, 0.90f);
 
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
@@ -382,11 +400,11 @@ void AeroGlassRenderer::render_backdrop(int fb_w,
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, kawase_fbo_[0]);
     glViewport(0, 0, fbo_w_, fbo_h_);
     g_gl.UseProgram(backdrop_prog_);
-    g_gl.Uniform3f(u_bg_tint_, tint.r, tint.g, tint.b);
+    g_gl.Uniform3f(u_bg_tint_, tr, tg, tb);
     g_gl.Uniform1f(u_bg_time_, anim_time_sec);
-    g_gl.Uniform1f(u_bg_has_cover_, (cover_art_tex != 0) ? 1.0f : 0.0f);
+    g_gl.Uniform1f(u_bg_has_cover_, (ambient_cover_refraction && cover_art_tex != 0) ? 1.0f : 0.0f);
     g_gl.Uniform1i(u_bg_cover_tex_, 0);
-    glBindTexture(GL_TEXTURE_2D, cover_art_tex);
+    glBindTexture(GL_TEXTURE_2D, ambient_cover_refraction ? cover_art_tex : 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     // Pass 2: 4-iteration Ping-Pong Kawase Frosted Glass Blur (FBO[0] <-> FBO[1], ending in FBO[0])
@@ -410,7 +428,7 @@ void AeroGlassRenderer::render_backdrop(int fb_w,
     glViewport(0, 0, fb_w, fb_h);
     g_gl.UseProgram(comp_prog_);
     g_gl.Uniform1i(u_cp_tex_, 0);
-    g_gl.Uniform3f(u_cp_tint_, tint.r, tint.g, tint.b);
+    g_gl.Uniform3f(u_cp_tint_, tr, tg, tb);
     g_gl.Uniform1f(u_cp_opacity_, clamped_op);
     g_gl.Uniform1f(u_cp_comp_blur_, has_compositor_blur ? 1.0f : 0.0f);
     g_gl.Uniform2f(u_cp_resolution_, static_cast<float>(fb_w), static_cast<float>(fb_h));

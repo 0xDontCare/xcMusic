@@ -206,6 +206,7 @@ struct DbSessionState {
     int                              full_vis_mode           = 0;     // 0..5 decoupled [Visualizations] studio mode
     int                              aero_tint_preset        = 0;     // 0=Sky, 1=Frost, 2=Cobalt, 3=Graphite, 4=Emerald
     float                            aero_glass_opacity      = 0.62f; // [0.25, 0.90] Windows 7 Aero Glass opacity
+    std::string                      active_theme_key;                // External/built-in .theme id (e.g. "classic_dark", custom slug)
     std::vector<uint64_t>            queue_track_ids;          // Legacy tracked-only queue IDs
     std::vector<DbSessionQueueItem>  queue_items;              // Tracked (track_id) + untracked (filepath only) queue items
 };

@@ -1,5 +1,6 @@
 #include "ui/ui_state.hpp"
 #include "audio/audio_engine.hpp"
+#include "ui/theme_loader.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -360,6 +361,10 @@ void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr, Databas
     autodj_deck_a_track = -1;
     autodj_deck_b_track = -1;
     autodj_loaded_deck_b_id = 0;
+    ThemeRegistry::instance().ensure_loaded();
+    theme_id         = ThemeId::ClassicDark;
+    active_theme_key = "classic_dark";
+    show_theme_help_modal = false;
     autodj_pool_status = AutoDjPoolStatus{};
     music_square_bias = MusicSquareBias{};
     music_square_replan_pending = false;
@@ -3806,6 +3811,9 @@ void UiState::save_session_to_db() {
     s.full_vis_mode          = std::clamp(static_cast<int>(full_vis_mode), 0, 5);
     s.aero_tint_preset       = std::clamp(aero_tint_preset, 0, 4);
     s.aero_glass_opacity     = std::clamp(aero_glass_opacity, 0.25f, 0.90f);
+    s.active_theme_key       = active_theme_key.empty()
+                                   ? ThemeRegistry::legacy_enum_to_key(theme_id)
+                                   : active_theme_key;
 
     s.queue_track_ids.reserve(queue_track_indices.size());
     s.queue_items.reserve(queue_track_indices.size());
@@ -3846,10 +3854,14 @@ void UiState::load_session_from_db() {
     full_vis_mode        = static_cast<FullVisMode>(std::clamp(s.full_vis_mode, 0, 5));
     vis_smoothing        = std::clamp(s.vis_smoothing, 0.1f, 0.95f);
     theme_id             = static_cast<ThemeId>(std::clamp(s.theme_id, 0, 4));
+    active_theme_key     = s.active_theme_key.empty()
+                               ? std::string(ThemeRegistry::legacy_enum_to_key(theme_id))
+                               : s.active_theme_key;
     aero_tint_preset     = std::clamp(s.aero_tint_preset, 0, 4);
     aero_glass_opacity   = std::clamp(s.aero_glass_opacity, 0.25f, 0.90f);
     workspace_tab        = static_cast<WorkspaceTab>(std::clamp(s.workspace_tab, 0, 3));
-    top_deck_tab         = static_cast<TopDeckRightTab>(std::clamp(s.top_deck_tab, 0, 2));
+    // Migrate legacy TopDeckRightTab::ColorThemes (2) cleanly to Equalizer (0)
+    top_deck_tab         = (s.top_deck_tab == 1) ? TopDeckRightTab::Options : TopDeckRightTab::Equalizer;
     library_nav          = static_cast<LibraryNavNode>(std::clamp(s.library_nav, 0, 3));
     playlist_collapsed   = s.playlist_collapsed;
     eq_auto              = s.eq_auto;
@@ -4073,6 +4085,15 @@ void UiState::apply_eq_preset(int preset_idx) {
     for (size_t b = 0; b < XCM_EQ_BAND_COUNT; ++b) {
         xcm_eq10_set_band_gain(master_eq, b, kPresets[idx][b]);
     }
+}
+
+void UiState::select_theme_by_key(const std::string& key) {
+    auto& reg = ThemeRegistry::instance();
+    reg.ensure_loaded();
+    const ThemeDefinition& def = reg.resolve(key, ThemeRegistry::key_to_legacy_enum(key));
+    active_theme_key  = def.id;
+    theme_id          = ThemeRegistry::key_to_legacy_enum(def.id);
+    spectrogram_dirty = true;
 }
 
 void UiState::tick(double dt_sec) {

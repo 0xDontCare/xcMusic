@@ -215,19 +215,19 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 12 (`v0.7.0`): UI Modularization, Complete Dropdown Alignment & External Custom Theme Engine
-- [ ] **1. Complete Parent-Aligned Dropdown & Subdropdown Menus (`src/ui/widgets/`, `src/ui/app_window.cpp`)**:
-  - [ ] Introduce a unified parent-anchored popup placement helper so **every** dropdown and subdropdown menu across the application (`EQ Presets`, Active Queue `+Add`, `-Rem`, `Sel`, `Misc`, `List Opts`, top-bar menus, and all nested submenus) opens flush-aligned with its parent button or menu item, flipping upward or leftward when viewport space is constrained.
-- [ ] **2. Toolbar & Top Deck Cleanup (`src/ui/app_window.*`, `src/ui/ui_state.*`)**:
-  - [ ] Move theme selection (including Aero tint/opacity tuning, `Reload Themes`, and `Open Themes Folder`) into a `View -> Themes` aligned submenu in the top menu bar.
-  - [ ] Remove `"Color Themes Panel"` from the toolbar `Options` menu and streamline Top Deck Column 2C into two balanced tabs: `[EQ]` and `[Options]`.
-- [ ] **3. UI Modularization (`src/ui/widgets/`, `src/ui/panels/`, `CMakeLists.txt`)**:
-  - [ ] Refactor monolithic `src/ui/app_window.cpp` into focused, maintainable C++20 UI modules: shared popup/table widgets (`src/ui/widgets/popup_helpers.*`, `table_helpers.*`) and dedicated panel modules (`title_bar.*`, `top_deck.*`, `media_library_panel.*`, `autodj_panel.*`, `visualizations_panel.*`, `browser_panel.*`, `playlist_queue_panel.*`, `modals.*`).
-- [ ] **4. External INI-Based Custom Theme Engine & Windows 7 Explorer-Style Aero Glass (`themes/*.theme`, `src/ui/theme_loader.*`, `src/ui/theme.*`, `src/ui/aero_glass.*`)**:
-  - [ ] Implement a zero-dependency INI `.theme` configuration loader (`[meta]`, `[palette]`, `[metrics]`, `[glass]`, `[chrome]`) preserving all core theme capabilities (palette colors, rounding/spacing metrics, translucent compositing, Wayland compositor blur, Kawase frosted glass sheen, double-bevel rims, glossy headers, diagonal streaks, text halo, and spectrogram color ramps) around the shared window template.
-  - [ ] Package all 5 built-in themes as `.theme` files under `themes/` (with compiled-in safe defaults) and dynamically load user custom themes from `~/.config/xcMusic/themes/`.
-  - [ ] Refine **`windows7_aero.theme`** to match **Windows 7 File Explorer**: apply translucent Aero glass strictly to chrome/accents (outer frame, titlebar/menu strip, Top Deck chrome, tab strips, glossy highlights) while using crisp, mostly opaque **Light Explorer content panes** (clean white/ice-gray tables and queue lists with dark ink text and glossy sky-blue selection highlights).
-  - [ ] Add `Help -> Custom Theme Guide...` modal documenting the `.theme` INI format, search paths, all glass/chrome properties, and a ready-to-edit template example.
-- [ ] **Release `v0.7.0` Checkpoint**: Bump `version.hpp` to `v0.7.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+- [x] **1. Complete Parent-Aligned Dropdown & Subdropdown Menus (`src/ui/widgets/`, `src/ui/app_window.cpp`)**:
+  - [x] Introduce a unified parent-anchored popup placement helper so **every** dropdown and subdropdown menu across the application (`EQ Presets`, Active Queue `+Add`, `-Rem`, `Sel`, `Misc`, `List Opts`, top-bar menus, and all nested submenus) opens flush-aligned with its parent button or menu item, flipping upward or leftward when viewport space is constrained.
+- [x] **2. Toolbar & Top Deck Cleanup (`src/ui/app_window.*`, `src/ui/ui_state.*`)**:
+  - [x] Move theme selection (including Aero tint/opacity tuning, `Reload Themes`, and `Open Themes Folder`) into a `View -> Themes` aligned submenu in the top menu bar.
+  - [x] Remove `"Color Themes Panel"` from the toolbar `Options` menu and streamline Top Deck Column 2C into two balanced tabs: `[EQ]` and `[Options]`.
+- [x] **3. UI Modularization (`src/ui/widgets/`, `src/ui/panels/`, `CMakeLists.txt`)**:
+  - [x] Refactor monolithic `src/ui/app_window.cpp` into focused, maintainable C++20 UI modules: shared popup/table widgets (`src/ui/widgets/popup_helpers.*`, `table_helpers.*`) and dedicated panel modules (`title_bar.*`, `top_deck.*`, `media_library_panel.*`, `autodj_panel.*`, `visualizations_panel.*`, `browser_panel.*`, `playlist_queue_panel.*`, `modals.*`).
+- [x] **4. External INI-Based Custom Theme Engine & Windows 7 Explorer-Style Aero Glass (`themes/*.theme`, `src/ui/theme_loader.*`, `src/ui/theme.*`, `src/ui/aero_glass.*`)**:
+  - [x] Implement a zero-dependency INI `.theme` configuration loader (`[meta]`, `[palette]`, `[metrics]`, `[glass]`, `[chrome]`) preserving all core theme capabilities (palette colors, rounding/spacing metrics, translucent compositing, Wayland compositor blur, Kawase frosted glass sheen, double-bevel rims, glossy headers, diagonal streaks, text halo, and spectrogram color ramps) around the shared window template.
+  - [x] Package all 5 built-in themes as `.theme` files under `themes/` (with compiled-in safe defaults) and dynamically load user custom themes from `~/.config/xcMusic/themes/`.
+  - [x] Refine **`windows7_aero.theme`** to match **Windows 7 File Explorer**: apply translucent Aero glass strictly to chrome/accents (outer frame, titlebar/menu strip, Top Deck chrome, tab strips, glossy highlights) while using crisp, mostly opaque **Light Explorer content panes** (clean white/ice-gray tables and queue lists with dark ink text and glossy sky-blue selection highlights).
+  - [x] Add `Help -> Custom Theme Guide...` modal documenting the `.theme` INI format, search paths, all glass/chrome properties, and a ready-to-edit template example.
+- [x] **Release `v0.7.0` Checkpoint**: Bump `version.hpp` to `v0.7.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
 
 ---
 
