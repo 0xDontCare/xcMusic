@@ -447,9 +447,12 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
         ed.open_requested = false;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(660.0f * s, 500.0f * s), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(660.0f * s, 520.0f * s), ImGuiCond_Appearing);
     bool modal_open = true;
     if (!ImGui::BeginPopupModal("Metadata Editor / File Info", &modal_open, ImGuiWindowFlags_None)) {
+        if (ed.is_open) {
+            state_.metadata_editor_cancel_replaygain();
+        }
         ed.is_open = false;
         return;
     }
@@ -684,10 +687,90 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
             }
 
             ImGui::Separator();
-            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary), "ReplayGain Loudness Normalization (dB)");
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
+                               "ReplayGain 2.0 Loudness Normalization (EBU R128 / BS.1770-4, -18.0 LUFS)");
 
-            labeled_text("Track Gain:", "##EdTrkGain", ed.track_gain_str, sizeof(ed.track_gain_str), OVR_TRACK_GAIN, "e.g. -6.42 (blank to clear)");
-            labeled_text("Album Gain:", "##EdAlbGain", ed.album_gain_str, sizeof(ed.album_gain_str), OVR_ALBUM_GAIN, "e.g. -5.80 (blank to clear)");
+            // Track Gain input (supports calculated per-track batch gains cleanly)
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("%-14s", "Track Gain:");
+            ImGui::SameLine(125.0f * s);
+            ImGui::SetNextItemWidth(field_w);
+            const char* trk_gain_hint = ed.batch_track_gains_pending
+                                            ? "<calculated per-track gains ready — click Save>"
+                                            : hint_for(OVR_TRACK_GAIN, "e.g. -6.42 (blank to clear)");
+            if (ImGui::InputTextWithHint("##EdTrkGain", trk_gain_hint, ed.track_gain_str, sizeof(ed.track_gain_str))) {
+                ed.dirty_field_mask |= OVR_TRACK_GAIN;
+                ed.multi_value_mask &= ~OVR_TRACK_GAIN;
+                ed.batch_track_gains_pending = false;
+                ed.calculated_track_gains.clear();
+                ed.calculated_track_peaks.clear();
+            }
+            if ((is_batch && (ed.dirty_field_mask & OVR_TRACK_GAIN)) || ed.batch_track_gains_pending) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary), "*");
+            }
+
+            // Album Gain input
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("%-14s", "Album Gain:");
+            ImGui::SameLine(125.0f * s);
+            ImGui::SetNextItemWidth(field_w);
+            if (ImGui::InputTextWithHint("##EdAlbGain", hint_for(OVR_ALBUM_GAIN, "e.g. -5.80 (blank to clear)"),
+                                         ed.album_gain_str, sizeof(ed.album_gain_str))) {
+                ed.dirty_field_mask |= OVR_ALBUM_GAIN;
+                ed.multi_value_mask &= ~OVR_ALBUM_GAIN;
+                ed.has_calculated_album_peak = false;
+                ed.calculated_album_peak     = 0.0f;
+            }
+            if (is_batch && (ed.dirty_field_mask & OVR_ALBUM_GAIN)) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary), "*");
+            }
+
+            // Standalone EBU R128 / ITU-R BS.1770-4 ReplayGain 2.0 Scanner Actions + Live Progress
+            const bool rg_busy = state_.replaygain_scanner.is_scanning();
+            ImGui::SetCursorPosX(125.0f * s);
+            ImGui::BeginDisabled(rg_busy || ed.target_track_indices.empty());
+            if (ImGui::Button("[Calculate Track Gain]")) {
+                state_.metadata_editor_calculate_replaygain(ReplayGainScanMode::TrackOnly);
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Measures ITU-R BS.1770-4 / EBU R128 integrated loudness (-18.0 LUFS ref)\n"
+                                  "and 4x oversampled true peak per track (independent from AutoDJ MIR).");
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("[Calculate Album Gain]")) {
+                state_.metadata_editor_calculate_replaygain(ReplayGainScanMode::AlbumOnly);
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", is_batch
+                                            ? "Pools EBU R128 gated loudness blocks across all selected tracks\n"
+                                              "simultaneously to compute exact Album Gain and Album True Peak."
+                                            : "Pools EBU R128 gated loudness blocks across all library tracks\n"
+                                              "sharing this album (or this file alone if untracked/single).");
+            }
+            ImGui::EndDisabled();
+
+            if (rg_busy) {
+                const size_t done_rg = state_.replaygain_scanner.tracks_completed();
+                const size_t tot_rg  = std::max<size_t>(1, state_.replaygain_scanner.tracks_total());
+                const float  frac_rg = std::clamp(static_cast<float>(done_rg) / static_cast<float>(tot_rg), 0.0f, 1.0f);
+                char rg_prog[128];
+                std::snprintf(rg_prog, sizeof(rg_prog), "Scanning EBU R128: %zu / %zu",
+                              done_rg, state_.replaygain_scanner.tracks_total());
+                ImGui::SetCursorPosX(125.0f * s);
+                ImGui::ProgressBar(frac_rg, ImVec2(std::max(120.0f * s, field_w - 78.0f * s), 19.0f * s), rg_prog);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Cancel##CancelRG")) {
+                    state_.metadata_editor_cancel_replaygain();
+                }
+            } else if (!ed.rg_summary_msg.empty()) {
+                ImGui::SetCursorPosX(125.0f * s);
+                ImGui::PushTextWrapPos(125.0f * s + field_w);
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                                   "%s", ed.rg_summary_msg.c_str());
+                ImGui::PopTextWrapPos();
+            }
 
             if (any_overrides && ed.all_targets_tracked) {
                 ImGui::Separator();
@@ -799,39 +882,49 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
     }
 
     // Bottom Save Mode Bar: [Save to Database] [Write to File] [Save Both] [Close]
-    ImGui::BeginDisabled(!ed.all_targets_tracked);
+    const bool rg_scanning = state_.replaygain_scanner.is_scanning();
+    ImGui::BeginDisabled(!ed.all_targets_tracked || rg_scanning);
     if (ImGui::Button("[Save to Database]", ImVec2(150.0f * s, 26.0f * s))) {
         state_.metadata_editor_apply_save(MetadataSaveMode::DatabaseOnly);
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("%s", ed.all_targets_tracked
-                                    ? "Save edits to xcmusic.db override layer without touching files on disk\n(preserved across library rescans)."
-                                    : "Disabled: only tracked library files can save metadata to the database.");
+        ImGui::SetTooltip("%s", rg_scanning
+                                    ? "Wait for ReplayGain scan to finish (or cancel it) before saving."
+                                    : (ed.all_targets_tracked
+                                           ? "Save edits to xcmusic.db override layer without touching files on disk\n(preserved across library rescans)."
+                                           : "Disabled: only tracked library files can save metadata to the database."));
     }
 
     ImGui::SameLine();
+    ImGui::BeginDisabled(rg_scanning);
     if (ImGui::Button("[Write to File]", ImVec2(130.0f * s, 26.0f * s))) {
         state_.metadata_editor_apply_save(MetadataSaveMode::FileOnly);
     }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Write tags permanently to audio file(s) via TagLib::FileRef::save()\nand refresh mtime, file size, playback stream, UI, and MPRIS2.");
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", rg_scanning
+                                    ? "Wait for ReplayGain scan to finish (or cancel it) before writing to files."
+                                    : "Write tags permanently to audio file(s) via TagLib::FileRef::save()\nand refresh mtime, file size, playback stream, UI, and MPRIS2.");
     }
 
     ImGui::SameLine();
-    ImGui::BeginDisabled(!ed.all_targets_tracked);
+    ImGui::BeginDisabled(!ed.all_targets_tracked || rg_scanning);
     if (ImGui::Button("[Save Both]", ImVec2(120.0f * s, 26.0f * s))) {
         state_.metadata_editor_apply_save(MetadataSaveMode::Both);
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("%s", ed.all_targets_tracked
-                                    ? "Write tags permanently to audio file(s) AND synchronize xcmusic.db."
-                                    : "Disabled: only tracked library files support Save Both.");
+        ImGui::SetTooltip("%s", rg_scanning
+                                    ? "Wait for ReplayGain scan to finish (or cancel it) before saving."
+                                    : (ed.all_targets_tracked
+                                           ? "Write tags permanently to audio file(s) AND synchronize xcmusic.db."
+                                           : "Disabled: only tracked library files support Save Both."));
     }
 
     ImGui::SameLine();
     if (ImGui::Button("Close", ImVec2(95.0f * s, 26.0f * s))) {
+        state_.metadata_editor_cancel_replaygain();
         ed.is_open = false;
         ImGui::CloseCurrentPopup();
     }

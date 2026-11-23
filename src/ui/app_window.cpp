@@ -785,6 +785,7 @@ void AppWindow::render_frame(double /*dt_sec*/) {
 
 void AppWindow::shutdown() {
     state_.scanner.stop();
+    state_.replaygain_scanner.stop();
     if (window_ || gl_context_) {
         state_.save_session_to_db();
     }

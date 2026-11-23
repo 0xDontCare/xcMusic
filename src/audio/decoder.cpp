@@ -223,6 +223,7 @@ public:
         out_info.format         = probe.format;
         out_info.mime_type      = probe.mime_type;
         out_info.codec_name     = probe.codec_name;
+        target_sr_              = (target_sample_rate > 0) ? target_sample_rate : static_cast<uint32_t>(vi->rate);
         out_total_frames        = static_cast<uint64_t>(dur * target_sr_);
         return true;
     }
@@ -288,15 +289,18 @@ public:
               AudioStreamInfo& out_info,
               uint64_t& out_total_frames) override {
         close();
-        target_sr_ = (target_sample_rate > 0) ? target_sample_rate : 44100;
 
         ma_dec_ = new ma_decoder{};
-        ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, target_sr_);
+        // target_sample_rate == 0 preserves native stream sample rate (used by ReplayGain 2.0 scanner)
+        ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, target_sample_rate);
         if (ma_decoder_init_file(filepath.c_str(), &cfg, ma_dec_) != MA_SUCCESS) {
             delete ma_dec_;
             ma_dec_ = nullptr;
             return false;
         }
+        target_sr_ = (target_sample_rate > 0)
+                         ? target_sample_rate
+                         : ((ma_dec_->outputSampleRate > 0) ? ma_dec_->outputSampleRate : 44100u);
 
         ma_uint64 len_frames = 0;
         ma_decoder_get_length_in_pcm_frames(ma_dec_, &len_frames);
@@ -552,7 +556,7 @@ bool TrackDecoder::is_decodable_audio_file(const std::string& filepath,
 
 bool TrackDecoder::open(const std::string& filepath, uint32_t target_sample_rate) {
     close();
-    target_sample_rate_ = (target_sample_rate > 0) ? target_sample_rate : 44100;
+    target_sample_rate_ = target_sample_rate;
     current_frame_      = 0;
     total_frames_       = 0;
     last_error_.clear();
@@ -582,10 +586,13 @@ bool TrackDecoder::open(const std::string& filepath, uint32_t target_sample_rate
 
         AudioStreamInfo candidate_info{};
         uint64_t candidate_frames = 0;
-        if (backend->open(filepath, target_sample_rate_, probe, candidate_info, candidate_frames)) {
-            active_backend_ = std::move(backend);
-            info_           = std::move(candidate_info);
-            total_frames_   = candidate_frames;
+        if (backend->open(filepath, target_sample_rate, probe, candidate_info, candidate_frames)) {
+            active_backend_     = std::move(backend);
+            info_               = std::move(candidate_info);
+            target_sample_rate_ = (target_sample_rate > 0)
+                                      ? target_sample_rate
+                                      : static_cast<uint32_t>(std::max(8000, info_.sample_rate_hz));
+            total_frames_       = candidate_frames;
             return true;
         }
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio/replaygain_scanner.hpp"
 #include "autodj/autodj_types.h"
 #include "autodj/indexer.hpp"
 #include "autodj/mixer.hpp"
@@ -12,6 +13,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -227,6 +229,14 @@ struct MetadataEditorState {
     char             album_gain_str[32]         = {0};
     int              rating                     = 0;
 
+    // ReplayGain 2.0 (EBU R128 / BS.1770-4) calculated values ready for Save (Phase 13)
+    bool                          batch_track_gains_pending = false;
+    std::unordered_map<int, float> calculated_track_gains;
+    std::unordered_map<int, float> calculated_track_peaks;
+    bool                          has_calculated_album_peak = false;
+    float                         calculated_album_peak     = 0.0f;
+    std::string                   rg_summary_msg;
+
     // Single-track artwork preview
     std::vector<uint8_t> art_rgba;
     int                  art_width              = 0;
@@ -359,6 +369,7 @@ struct UiState {
     xcm_mpris_service_t* mpris_service = nullptr;
     LibraryScanner       scanner{};
     MirIndexer           mir_indexer{};
+    ReplayGainScanner    replaygain_scanner{};
     AutoDjPlanner        autodj_planner{};
 
     // Decoded Cover Art & MPRIS2 artUrl for Active Track
@@ -530,10 +541,13 @@ struct UiState {
     void search_library_album(const std::string& album);
     int  find_track_index_by_id_or_path(uint64_t track_id, const std::string& filepath) const;
 
-    // Tabbed Metadata Editor actions (Phase 7)
+    // Tabbed Metadata Editor actions (Phase 7 & Phase 13 ReplayGain 2.0)
     void open_metadata_editor(const std::vector<int>& track_indices);
     void open_metadata_editor_single(int track_idx);
     void metadata_editor_copy_mir_bpm();
+    void metadata_editor_calculate_replaygain(ReplayGainScanMode mode);
+    void metadata_editor_cancel_replaygain();
+    void poll_replaygain_scanner();
     bool metadata_editor_apply_save(MetadataSaveMode mode);
     bool metadata_editor_clear_db_overrides();
 

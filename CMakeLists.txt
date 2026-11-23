@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(xcMusic
-    VERSION 0.7.0
+    VERSION 0.7.1
     DESCRIPTION "High-density Linux/Wayland music player with Classical DSP AutoDJ Engine"
     LANGUAGES C CXX
 )
@@ -78,6 +78,7 @@ add_executable(xcMusic
     src/dsp/fft_analyzer.cpp
     src/audio/decoder.cpp
     src/audio/audio_engine.cpp
+    src/audio/replaygain_scanner.cpp
     src/autodj/indexer.cpp
     src/autodj/planner.cpp
     src/autodj/mixer.cpp
