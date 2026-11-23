@@ -26,8 +26,17 @@ enum class ReplayGainScanMode : int {
     TrackAndAlbum = 2  // Compute both per-track and pooled album ReplayGain 2.0
 };
 
+struct ReplayGainScanItem {
+    std::string filepath;
+    int         track_idx      = -1;
+    int         album_group_id = 0;    // Tracks sharing an album_group_id are pooled together for Album Loudness
+    bool        is_target      = true; // False for unselected sibling tracks included only to complete an album pool
+};
+
 struct ReplayGainTrackResult {
     int                 track_idx       = -1;
+    int                 album_group_id  = 0;
+    bool                is_target       = true;
     std::string         filepath;
     bool                success         = false;
     bool                valid_loudness  = false; // False for silence below -70 LKFS gate
@@ -42,6 +51,7 @@ struct ReplayGainTrackResult {
 };
 
 struct ReplayGainAlbumResult {
+    int    album_group_id  = 0;
     bool   valid           = false;
     size_t track_count     = 0;
     double integrated_lufs = -70.0;
@@ -54,7 +64,8 @@ struct ReplayGainBatchResult {
     ReplayGainScanMode                 mode            = ReplayGainScanMode::TrackOnly;
     bool                               cancelled       = false;
     std::vector<ReplayGainTrackResult> tracks;
-    ReplayGainAlbumResult              album{};
+    ReplayGainAlbumResult              album{};        // Primary/first album result
+    std::vector<ReplayGainAlbumResult> albums;         // One pooled EBU R128 result per distinct album_group_id
     size_t                             succeeded_count = 0;
     size_t                             failed_count    = 0;
 };
@@ -101,13 +112,21 @@ public:
                              const std::atomic<bool>* cancel_flag = nullptr);
 
     // Compute true EBU R128 Album Loudness by pooling absolute-gated blocks from all tracks
-    static ReplayGainAlbumResult compute_album_from_tracks(const std::vector<ReplayGainTrackResult>& tracks);
+    static ReplayGainAlbumResult compute_album_from_tracks(const std::vector<ReplayGainTrackResult>& tracks,
+                                                           int album_group_id = 0);
+
+    // Compute per-album pooled EBU R128 Album Loudness independently for each distinct album_group_id
+    static std::vector<ReplayGainAlbumResult> compute_albums_by_group(const std::vector<ReplayGainTrackResult>& tracks);
 
     // Synchronous multi-threaded batch scan (used by verification suite & synchronous callers)
+    static ReplayGainBatchResult analyze_items_sync(const std::vector<ReplayGainScanItem>& items,
+                                                    ReplayGainScanMode mode = ReplayGainScanMode::TrackAndAlbum);
     static ReplayGainBatchResult analyze_files_sync(const std::vector<std::string>& filepaths,
                                                     ReplayGainScanMode mode = ReplayGainScanMode::TrackAndAlbum);
 
     // Asynchronous cancellable background worker pool for UI integration
+    void start_async_scan(const std::vector<ReplayGainScanItem>& items,
+                          ReplayGainScanMode mode);
     void start_async_scan(const std::vector<std::string>& filepaths,
                           const std::vector<int>& track_indices,
                           ReplayGainScanMode mode);

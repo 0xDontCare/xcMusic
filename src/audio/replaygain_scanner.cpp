@@ -406,8 +406,10 @@ bool ReplayGainScanner::analyze_file(const std::string& filepath,
     return out_res.success;
 }
 
-ReplayGainAlbumResult ReplayGainScanner::compute_album_from_tracks(const std::vector<ReplayGainTrackResult>& tracks) {
+ReplayGainAlbumResult ReplayGainScanner::compute_album_from_tracks(const std::vector<ReplayGainTrackResult>& tracks,
+                                                                   int album_group_id) {
     ReplayGainAlbumResult alb{};
+    alb.album_group_id  = album_group_id;
     size_t total_blocks = 0;
     float  max_peak     = 0.0f;
     size_t ok_tracks    = 0;
@@ -452,25 +454,75 @@ ReplayGainAlbumResult ReplayGainScanner::compute_album_from_tracks(const std::ve
     return alb;
 }
 
-ReplayGainBatchResult ReplayGainScanner::analyze_files_sync(const std::vector<std::string>& filepaths,
+std::vector<ReplayGainAlbumResult> ReplayGainScanner::compute_albums_by_group(
+    const std::vector<ReplayGainTrackResult>& tracks) {
+    std::vector<int> group_order;
+    for (const auto& t : tracks) {
+        if (std::find(group_order.begin(), group_order.end(), t.album_group_id) == group_order.end()) {
+            group_order.push_back(t.album_group_id);
+        }
+    }
+
+    std::vector<ReplayGainAlbumResult> results;
+    results.reserve(group_order.size());
+
+    for (int gid : group_order) {
+        size_t total_blocks = 0;
+        float  max_peak     = 0.0f;
+        size_t ok_tracks    = 0;
+        for (const auto& t : tracks) {
+            if (!t.success || t.album_group_id != gid) continue;
+            ok_tracks++;
+            total_blocks += t.gated_blocks.size();
+            if (t.true_peak > max_peak) max_peak = t.true_peak;
+        }
+
+        ReplayGainAlbumResult alb{};
+        alb.album_group_id  = gid;
+        alb.track_count     = ok_tracks;
+        alb.album_peak      = max_peak;
+        alb.album_peak_dbtp = linear_peak_to_dbtp(max_peak);
+
+        if (ok_tracks > 0 && total_blocks > 0) {
+            std::vector<double> pooled;
+            pooled.reserve(total_blocks);
+            for (const auto& t : tracks) {
+                if (!t.success || t.album_group_id != gid || t.gated_blocks.empty()) continue;
+                pooled.insert(pooled.end(), t.gated_blocks.begin(), t.gated_blocks.end());
+            }
+            double album_lufs = kAbsoluteGateLufs;
+            if (compute_integrated_loudness_from_blocks(pooled, album_lufs)) {
+                alb.valid           = true;
+                alb.integrated_lufs = album_lufs;
+                alb.album_gain_db   = lufs_to_replaygain_db(album_lufs);
+            }
+        }
+        results.push_back(std::move(alb));
+    }
+    return results;
+}
+
+ReplayGainBatchResult ReplayGainScanner::analyze_items_sync(const std::vector<ReplayGainScanItem>& items,
                                                             ReplayGainScanMode mode) {
     ReplayGainBatchResult batch{};
     batch.mode = mode;
-    if (filepaths.empty()) return batch;
+    if (items.empty()) return batch;
 
-    batch.tracks.resize(filepaths.size());
+    batch.tracks.resize(items.size());
     const unsigned int hw = std::max(2u, std::min(8u, std::thread::hardware_concurrency()));
-    const size_t n_workers = std::min<size_t>(hw, filepaths.size());
+    const size_t n_workers = std::min<size_t>(hw, items.size());
     std::atomic<size_t> next_idx{0};
 
     auto worker_fn = [&]() {
         while (true) {
             const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-            if (i >= filepaths.size()) break;
+            if (i >= items.size()) break;
             ReplayGainTrackResult res{};
-            analyze_file(filepaths[i], res, nullptr);
-            res.track_idx = static_cast<int>(i);
-            batch.tracks[i] = std::move(res);
+            analyze_file(items[i].filepath, res, nullptr);
+            res.track_idx      = items[i].track_idx;
+            res.album_group_id = items[i].album_group_id;
+            res.is_target      = items[i].is_target;
+            batch.tracks[i]    = std::move(res);
         }
     };
 
@@ -492,50 +544,64 @@ ReplayGainBatchResult ReplayGainScanner::analyze_files_sync(const std::vector<st
         else           batch.failed_count++;
     }
     if (mode != ReplayGainScanMode::TrackOnly) {
-        batch.album = compute_album_from_tracks(batch.tracks);
+        batch.albums = compute_albums_by_group(batch.tracks);
+        if (!batch.albums.empty()) {
+            batch.album = batch.albums.front();
+        }
     }
     return batch;
 }
 
-void ReplayGainScanner::start_async_scan(const std::vector<std::string>& filepaths,
-                                         const std::vector<int>& track_indices,
+ReplayGainBatchResult ReplayGainScanner::analyze_files_sync(const std::vector<std::string>& filepaths,
+                                                            ReplayGainScanMode mode) {
+    std::vector<ReplayGainScanItem> items;
+    items.reserve(filepaths.size());
+    for (size_t i = 0; i < filepaths.size(); ++i) {
+        ReplayGainScanItem it{};
+        it.filepath       = filepaths[i];
+        it.track_idx      = static_cast<int>(i);
+        it.album_group_id = 0;
+        it.is_target      = true;
+        items.push_back(std::move(it));
+    }
+    return analyze_items_sync(items, mode);
+}
+
+void ReplayGainScanner::start_async_scan(const std::vector<ReplayGainScanItem>& items,
                                          ReplayGainScanMode mode) {
     stop();
-    if (filepaths.empty()) return;
+    if (items.empty()) return;
 
     cancel_requested_.store(false, std::memory_order_release);
     completed_ready_.store(false, std::memory_order_release);
     tracks_completed_.store(0, std::memory_order_relaxed);
-    tracks_total_.store(filepaths.size(), std::memory_order_relaxed);
+    tracks_total_.store(items.size(), std::memory_order_relaxed);
     active_mode_.store(static_cast<int>(mode), std::memory_order_relaxed);
     scanning_.store(true, std::memory_order_release);
 
-    std::vector<std::string> paths_copy   = filepaths;
-    std::vector<int>         indices_copy = track_indices;
-    if (indices_copy.size() != paths_copy.size()) {
-        indices_copy.resize(paths_copy.size(), -1);
-    }
+    std::vector<ReplayGainScanItem> items_copy = items;
 
     coordinator_thread_ = std::thread([this,
-                                       paths = std::move(paths_copy),
-                                       indices = std::move(indices_copy),
+                                       scan_items = std::move(items_copy),
                                        mode]() {
         ReplayGainBatchResult batch{};
         batch.mode = mode;
-        batch.tracks.resize(paths.size());
+        batch.tracks.resize(scan_items.size());
 
         const unsigned int hw = std::max(2u, std::min(8u, std::thread::hardware_concurrency()));
-        const size_t n_workers = std::min<size_t>(hw, paths.size());
+        const size_t n_workers = std::min<size_t>(hw, scan_items.size());
         std::atomic<size_t> next_idx{0};
 
         auto worker_fn = [&]() {
             while (!cancel_requested_.load(std::memory_order_acquire)) {
                 const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                if (i >= paths.size()) break;
+                if (i >= scan_items.size()) break;
                 ReplayGainTrackResult res{};
-                analyze_file(paths[i], res, &cancel_requested_);
-                res.track_idx = indices[i];
-                batch.tracks[i] = std::move(res);
+                analyze_file(scan_items[i].filepath, res, &cancel_requested_);
+                res.track_idx      = scan_items[i].track_idx;
+                res.album_group_id = scan_items[i].album_group_id;
+                res.is_target      = scan_items[i].is_target;
+                batch.tracks[i]    = std::move(res);
                 tracks_completed_.fetch_add(1, std::memory_order_relaxed);
             }
         };
@@ -560,7 +626,10 @@ void ReplayGainScanner::start_async_scan(const std::vector<std::string>& filepat
                 else           batch.failed_count++;
             }
             if (mode != ReplayGainScanMode::TrackOnly) {
-                batch.album = compute_album_from_tracks(batch.tracks);
+                batch.albums = compute_albums_by_group(batch.tracks);
+                if (!batch.albums.empty()) {
+                    batch.album = batch.albums.front();
+                }
             }
         }
 
@@ -577,6 +646,22 @@ void ReplayGainScanner::start_async_scan(const std::vector<std::string>& filepat
         scanning_.store(false, std::memory_order_release);
         completed_ready_.store(true, std::memory_order_release);
     });
+}
+
+void ReplayGainScanner::start_async_scan(const std::vector<std::string>& filepaths,
+                                         const std::vector<int>& track_indices,
+                                         ReplayGainScanMode mode) {
+    std::vector<ReplayGainScanItem> items;
+    items.reserve(filepaths.size());
+    for (size_t i = 0; i < filepaths.size(); ++i) {
+        ReplayGainScanItem it{};
+        it.filepath       = filepaths[i];
+        it.track_idx      = (i < track_indices.size()) ? track_indices[i] : -1;
+        it.album_group_id = 0;
+        it.is_target      = true;
+        items.push_back(std::move(it));
+    }
+    start_async_scan(items, mode);
 }
 
 void ReplayGainScanner::stop() {

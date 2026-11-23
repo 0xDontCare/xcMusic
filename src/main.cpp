@@ -2576,8 +2576,112 @@ int run_headless_verification() {
                          q78_str.c_str(), parsed_opus_rg);
             return 1;
         }
+
+        // (e) Patch v0.7.2: Per-Album Grouping when selecting tracks across multiple albums or partial albums
+        //     Album Alpha: alpha_01 (-10 LUFS, 2s, UNSELECTED sibling) + alpha_02 (-28 LUFS, 6s, SELECTED) => Album Gain = -8.00 dB
+        //     Album Beta:  beta_01  (-22 LUFS, 2s, SELECTED)           + beta_02  (-22 LUFS, 2s, UNSELECTED) => Album Gain = +4.00 dB
+        //     Selecting {alpha_02, beta_01} and clicking [Calculate Album Gain] MUST pool each track strictly
+        //     with its own album's tracks (never merging Alpha + Beta) and store distinct per-album gains!
+        fs::path p13_multi_dir = tmp_dir / "p13_multi_albums";
+        fs::path alpha_dir     = p13_multi_dir / "Album_Alpha";
+        fs::path beta_dir      = p13_multi_dir / "Album_Beta";
+        fs::create_directories(alpha_dir, ec);
+        fs::create_directories(beta_dir, ec);
+
+        std::string a1_wav = (alpha_dir / "alpha_01.wav").string();
+        std::string a2_wav = (alpha_dir / "alpha_02.wav").string();
+        std::string b1_wav = (beta_dir  / "beta_01.wav").string();
+        std::string b2_wav = (beta_dir  / "beta_02.wav").string();
+
+        if (!write_calibrated_sine_wav(a1_wav, 48000, 2000, 997.0, std::pow(10.0, -10.0 / 20.0)) ||
+            !write_calibrated_sine_wav(a2_wav, 48000, 6000, 997.0, std::pow(10.0, -28.0 / 20.0)) ||
+            !write_calibrated_sine_wav(b1_wav, 48000, 2000, 997.0, std::pow(10.0, -22.0 / 20.0)) ||
+            !write_calibrated_sine_wav(b2_wav, 48000, 2000, 997.0, std::pow(10.0, -22.0 / 20.0))) {
+            std::fprintf(stderr, "[FAIL] Phase 13 multi-album test WAV creation failed.\n");
+            return 1;
+        }
+
+        xcm::DatabaseManager ma_db;
+        if (!ma_db.open(":memory:")) return 1;
+        ma_db.add_library_folder(p13_multi_dir.string());
+        xcm::LibraryScanner ma_scan;
+        if (ma_scan.scan_directories_sync(ma_db, {p13_multi_dir.string()}) != 4) {
+            std::fprintf(stderr, "[FAIL] Phase 13 multi-album scan did not index 4 tracks.\n");
+            return 1;
+        }
+
+        xcm::UiState ma_ui;
+        ma_ui.init_defaults(&audio.master_eq(), nullptr, &ma_db);
+
+        int idx_a1 = -1, idx_a2 = -1, idx_b1 = -1, idx_b2 = -1;
+        for (int i = 0; i < static_cast<int>(ma_ui.all_tracks.size()); ++i) {
+            const auto& fp = ma_ui.all_tracks[i].filepath;
+            if (fp == fs::weakly_canonical(a1_wav, ec).string()) idx_a1 = i;
+            if (fp == fs::weakly_canonical(a2_wav, ec).string()) idx_a2 = i;
+            if (fp == fs::weakly_canonical(b1_wav, ec).string()) idx_b1 = i;
+            if (fp == fs::weakly_canonical(b2_wav, ec).string()) idx_b2 = i;
+        }
+        if (idx_a1 < 0 || idx_a2 < 0 || idx_b1 < 0 || idx_b2 < 0) {
+            std::fprintf(stderr, "[FAIL] Phase 13 multi-album track indices missing.\n");
+            return 1;
+        }
+
+        // Select ONLY alpha_02 (Album Alpha) and beta_01 (Album Beta) — two distinct albums, partial selections!
+        ma_ui.open_metadata_editor({idx_a2, idx_b1});
+        ma_ui.metadata_editor_calculate_replaygain(xcm::ReplayGainScanMode::AlbumOnly);
+        if (!wait_rg_done(ma_ui) ||
+            !ma_ui.metadata_editor.batch_album_gains_pending ||
+            ma_ui.metadata_editor.album_gain_str[0] != '\0') {
+            std::fprintf(stderr, "[FAIL] Phase 13 multi-album Calculate Album Gain did not enter per-album batch mode.\n");
+            return 1;
+        }
+        if (!ma_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::Both)) {
+            std::fprintf(stderr, "[FAIL] Phase 13 multi-album Save Both failed: %s\n",
+                         ma_ui.metadata_editor.error_msg.c_str());
+            return 1;
+        }
+
+        // alpha_02 must have Album Alpha's pooled gain (-8.0 dB, NOT +10 dB solo),
+        // beta_01 must have Album Beta's independent gain (+4.0 dB, NOT contaminated by Alpha),
+        // and unselected siblings alpha_01 / beta_02 must remain untouched!
+        const auto& ta1 = ma_ui.all_tracks[idx_a1];
+        const auto& ta2 = ma_ui.all_tracks[idx_a2];
+        const auto& tb1 = ma_ui.all_tracks[idx_b1];
+        const auto& tb2 = ma_ui.all_tracks[idx_b2];
+        if (!ta2.has_album_gain || !tb1.has_album_gain ||
+            std::fabs(ta2.album_gain_db - (-8.0f)) > 0.30f ||
+            std::fabs(tb1.album_gain_db - (+4.0f)) > 0.30f ||
+            ta1.has_album_gain || tb2.has_album_gain) {
+            std::fprintf(stderr, "[FAIL] Phase 13 multi-album independent gain check failed (a2=%.2f, b1=%.2f, a1_set=%d, b2_set=%d).\n",
+                         ta2.album_gain_db, tb1.album_gain_db, ta1.has_album_gain ? 1 : 0, tb2.has_album_gain ? 1 : 0);
+            return 1;
+        }
+
+        xcm::DbTrackRecord disk_a2{}, disk_b1{};
+        if (!xcm::LibraryScanner::scan_single_file(a2_wav, disk_a2) ||
+            !xcm::LibraryScanner::scan_single_file(b1_wav, disk_b1) ||
+            !disk_a2.has_album_gain || !disk_b1.has_album_gain ||
+            std::fabs(disk_a2.album_gain_db - (-8.0f)) > 0.30f ||
+            std::fabs(disk_b1.album_gain_db - (+4.0f)) > 0.30f) {
+            std::fprintf(stderr, "[FAIL] Phase 13 multi-album TagLib disk readback failed (a2=%.2f, b1=%.2f).\n",
+                         disk_a2.album_gain_db, disk_b1.album_gain_db);
+            return 1;
+        }
+
+        // Also verify two tracks with no album ("Unknown Album") are NEVER pooled into one combined album
+        ma_ui.all_tracks[idx_a1].album = "Unknown Album";
+        ma_ui.all_tracks[idx_b2].album = "Unknown Album";
+        ma_ui.open_metadata_editor({idx_a1, idx_b2});
+        ma_ui.metadata_editor_calculate_replaygain(xcm::ReplayGainScanMode::AlbumOnly);
+        if (!wait_rg_done(ma_ui) ||
+            !ma_ui.metadata_editor.batch_album_gains_pending ||
+            std::fabs(ma_ui.metadata_editor.calculated_album_gains[idx_a1] - (-8.0f)) > 0.30f ||
+            std::fabs(ma_ui.metadata_editor.calculated_album_gains[idx_b2] - (+4.0f)) > 0.30f) {
+            std::fprintf(stderr, "[FAIL] Phase 13 untagged/Unknown-Album tracks were erroneously pooled together.\n");
+            return 1;
+        }
     }
-    std::printf("  [OK] Phase 13 ReplayGain 2.0 Scanner (BS.1770-4 K-Weighting, -70/-10 Gates, 4x True Peak, Pooled Album, TagLib/R128 & Live Audio Sync)\n");
+    std::printf("  [OK] Phase 13 ReplayGain 2.0 Scanner (BS.1770-4 K-Weighting, -70/-10 Gates, 4x True Peak, Per-Album Pooling, TagLib/R128 & Live Audio Sync)\n");
 
     // 6. Verify Phase 4 & 4.5 MPRIS2 D-Bus (including mpris:artUrl & xesam:discNumber) + System Tray
     xcm_mpris_service_t* mpris_test = xcm_mpris_create();
