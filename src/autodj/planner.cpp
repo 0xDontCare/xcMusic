@@ -8,8 +8,6 @@ namespace xcm {
 
 namespace {
 
-constexpr float kPi = 3.14159265358979323846f;
-
 bool is_out_cue_role(SectionType t) noexcept {
     return t == SEC_OUTRO || t == SEC_DROP;
 }
@@ -36,43 +34,29 @@ bool ring_buffer_contains(const std::deque<uint32_t>& q, uint32_t hash_val) noex
 
 } // namespace
 
-void AutoDjPlanner::ensure_fallback_cues(PlannerTrackNode& node) {
-    if (!node.cues.empty()) {
-        return;
-    }
-
-    const double dur = std::max(10.0, node.duration_sec);
-    const double beat_sec = 60.0 / std::max(60.0, static_cast<double>(node.nominal_bpm));
-
-    auto make_synth_cue = [&](SectionType role, double rel_time, uint8_t bars) -> CuePoint {
-        CuePoint c{};
-        c.timestamp_sec      = dur * rel_time;
-        c.beat_index         = static_cast<uint32_t>(std::round(c.timestamp_sec / beat_sec)) & ~3U;
-        c.type               = role;
-        c.phrase_length_bars = bars;
-        c.camelot_key        = node.global_camelot_key % 24;
-        c.rms_low            = 0.35f * node.global_energy;
-        c.rms_mid            = 0.45f * node.global_energy;
-        c.rms_high           = 0.20f * node.global_energy;
-        c.vocal_activity     = (role == SEC_INTRO || role == SEC_OUTRO)
-                                   ? (node.vocal_activity * 0.5f)
-                                   : node.vocal_activity;
-        for (int m = 0; m < 13; ++m) {
-            uint64_t mix = node.track_id ^ (static_cast<uint64_t>(m + 1) * 0x9E3779B97F4A7C15ULL);
-            float norm = static_cast<float>((mix >> 16) & 0xFFFFU) / 65535.0f;
-            c.mfcc_mean[m] = (m == 0) ? (2.0f + norm) : ((norm - 0.5f) * 1.2f);
-        }
-        return c;
-    };
-
-    node.cues.push_back(make_synth_cue(SEC_INTRO, 0.10, 8));
-    node.cues.push_back(make_synth_cue(SEC_BODY,  0.30, 16));
-    node.cues.push_back(make_synth_cue(SEC_DROP,  0.65, 16));
-    node.cues.push_back(make_synth_cue(SEC_OUTRO, 0.82, 8));
-}
-
 void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
                                           const std::vector<uint64_t>* filter_track_ids) {
+    // Strictly respect subset filter: an empty filter vector yields an empty pool and NEVER
+    // falls back silently to the entire library.
+    std::unordered_set<uint64_t> allowed_ids;
+    const bool has_filter = (filter_track_ids != nullptr);
+    if (has_filter) {
+        if (filter_track_ids->empty()) {
+            set_track_pool({});
+            return;
+        }
+        allowed_ids.reserve(filter_track_ids->size());
+        for (uint64_t id : *filter_track_ids) {
+            if (id != 0) {
+                allowed_ids.insert(id);
+            }
+        }
+        if (allowed_ids.empty()) {
+            set_track_pool({});
+            return;
+        }
+    }
+
     auto db_tracks = db.load_all_tracks();
     auto mir_list  = db.load_all_mir_analyses();
 
@@ -82,16 +66,20 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
         mir_map[m.track_id] = std::move(m);
     }
 
-    std::unordered_set<uint64_t> allowed_ids;
-    if (filter_track_ids && !filter_track_ids->empty()) {
-        allowed_ids.insert(filter_track_ids->begin(), filter_track_ids->end());
-    }
-
     std::vector<PlannerTrackNode> built;
-    built.reserve(db_tracks.size());
+    built.reserve(has_filter ? allowed_ids.size() : db_tracks.size());
 
     for (const auto& r : db_tracks) {
-        if (!allowed_ids.empty() && allowed_ids.count(r.track_id) == 0) {
+        if (r.track_id == 0) continue;
+        if (has_filter && allowed_ids.count(r.track_id) == 0) {
+            continue;
+        }
+
+        // Strictly require completed, up-to-date MIR analysis with real extracted cues
+        auto it = mir_map.find(r.track_id);
+        if (it == mir_map.end()) continue;
+        const MirTrackAnalysis& mir = it->second;
+        if (mir.status != 1 || mir.mir_version < kCurrentMirVersion || mir.cues.empty()) {
             continue;
         }
 
@@ -104,51 +92,48 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
         node.artist_hash        = r.artist_hash;
         node.album_hash         = r.album_hash;
         node.duration_sec       = r.duration_sec;
-        node.nominal_bpm        = r.nominal_bpm;
-        node.global_camelot_key = r.camelot_key % 24;
-        node.global_energy      = r.global_energy;
-        node.vocal_activity     = r.vocal_activity;
-        node.mir_status         = r.mir_status;
 
-        auto it = mir_map.find(r.track_id);
-        if (it != mir_map.end()) {
-            // Authoritative BPM precedence: populated tag_bpm (file tag or DB override) overrides MIR nominal_bpm
-            const float mir_bpm = it->second.nominal_bpm;
-            const float eff_bpm = (r.tag_bpm > 0.0f) ? r.tag_bpm : mir_bpm;
-            node.nominal_bpm        = eff_bpm;
-            node.global_camelot_key = ((r.override_mask & OVR_CAMELOT_KEY) != 0u)
-                                          ? (r.camelot_key % 24)
-                                          : (it->second.camelot_key % 24);
-            node.global_energy      = it->second.global_energy;
-            node.vocal_activity     = it->second.vocal_activity;
-            node.beat_timestamps    = it->second.beat_timestamps;
-            node.is_downbeat        = it->second.is_downbeat;
-            node.cues               = it->second.cues;
+        // Authoritative BPM precedence: populated tag_bpm (file tag or DB override) overrides MIR nominal_bpm
+        const float mir_bpm     = mir.nominal_bpm;
+        const float eff_bpm     = (r.tag_bpm > 0.0f) ? r.tag_bpm : mir_bpm;
+        node.nominal_bpm        = eff_bpm;
+        node.global_camelot_key = ((r.override_mask & OVR_CAMELOT_KEY) != 0u)
+                                      ? (r.camelot_key % 24)
+                                      : (mir.camelot_key % 24);
+        node.global_energy      = mir.global_energy;
+        node.vocal_activity     = mir.vocal_activity;
+        node.arousal            = std::clamp(mir.arousal, 0.0f, 1.0f);
+        node.valence            = std::clamp(mir.valence, 0.0f, 1.0f);
+        node.mir_status         = mir.status;
+        node.mir_version        = mir.mir_version;
+        node.beat_timestamps    = mir.beat_timestamps;
+        node.is_downbeat        = mir.is_downbeat;
+        node.waveform_rgb       = mir.waveform_rgb;
+        node.cues               = mir.cues;
 
-            // If authoritative tag_bpm diverges significantly (>3%) from the cached MIR beat grid,
-            // anchor a clean studio beat grid at eff_bpm from the first downbeat so PLL/RubberBand stays locked.
-            if (r.tag_bpm > 0.0f && mir_bpm > 0.0f &&
-                std::fabs(eff_bpm - mir_bpm) / eff_bpm > 0.03f &&
-                node.duration_sec > 1.0) {
-                double anchor = 0.0;
-                for (size_t b = 0; b < node.beat_timestamps.size() && b < node.is_downbeat.size(); ++b) {
-                    if (node.is_downbeat[b] != 0) {
-                        anchor = node.beat_timestamps[b];
-                        break;
-                    }
-                }
-                const double beat_sec = 60.0 / static_cast<double>(eff_bpm);
-                while (anchor >= beat_sec) anchor -= beat_sec;
-                node.beat_timestamps.clear();
-                node.is_downbeat.clear();
-                size_t bi = 0;
-                for (double t = anchor; t < node.duration_sec; t += beat_sec, ++bi) {
-                    node.beat_timestamps.push_back(t);
-                    node.is_downbeat.push_back((bi % 4 == 0) ? 1 : 0);
+        // If authoritative tag_bpm diverges significantly (>3%) from the cached MIR beat grid,
+        // anchor a clean studio beat grid at eff_bpm from the first downbeat so PLL/RubberBand stays locked.
+        if (r.tag_bpm > 0.0f && mir_bpm > 0.0f &&
+            std::fabs(eff_bpm - mir_bpm) / eff_bpm > 0.03f &&
+            node.duration_sec > 1.0) {
+            double anchor = 0.0;
+            for (size_t b = 0; b < node.beat_timestamps.size() && b < node.is_downbeat.size(); ++b) {
+                if (node.is_downbeat[b] != 0) {
+                    anchor = node.beat_timestamps[b];
+                    break;
                 }
             }
+            const double beat_sec = 60.0 / static_cast<double>(eff_bpm);
+            while (anchor >= beat_sec) anchor -= beat_sec;
+            node.beat_timestamps.clear();
+            node.is_downbeat.clear();
+            size_t bi = 0;
+            for (double t = anchor; t < node.duration_sec; t += beat_sec, ++bi) {
+                node.beat_timestamps.push_back(t);
+                node.is_downbeat.push_back((bi % 4 == 0) ? 1 : 0);
+            }
         }
-        ensure_fallback_cues(node);
+
         built.push_back(std::move(node));
     }
 
@@ -156,12 +141,19 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
 }
 
 void AutoDjPlanner::set_track_pool(std::vector<PlannerTrackNode> nodes) {
-    nodes_ = std::move(nodes);
+    nodes_.clear();
+    nodes_.reserve(nodes.size());
     id_to_index_.clear();
-    id_to_index_.reserve(nodes_.size());
-    for (size_t i = 0; i < nodes_.size(); ++i) {
-        ensure_fallback_cues(nodes_[i]);
-        id_to_index_[nodes_[i].track_id] = i;
+    id_to_index_.reserve(nodes.size());
+
+    // Never synthesize fallback cues: exclude nodes lacking real MIR cue points
+    for (auto& n : nodes) {
+        if (n.track_id == 0 || n.cues.empty()) continue;
+        if (id_to_index_.count(n.track_id) > 0) continue;
+        n.arousal = std::clamp(n.arousal, 0.0f, 1.0f);
+        n.valence = std::clamp(n.valence, 0.0f, 1.0f);
+        id_to_index_[n.track_id] = nodes_.size();
+        nodes_.push_back(std::move(n));
     }
 
     // Prune any Tabu entries no longer in the active pool
@@ -175,6 +167,20 @@ void AutoDjPlanner::set_track_pool(std::vector<PlannerTrackNode> nodes) {
     }
     tabu_fifo_ = std::move(filtered_fifo);
     enforce_tabu_saturation_limit();
+
+    // Invalidate stale transition plan if active pool shrank below 2 or dropped planned tracks
+    if (nodes_.size() < 2 ||
+        (last_plan_.valid &&
+         (id_to_index_.count(last_plan_.command.outgoing_track_id) == 0 ||
+          id_to_index_.count(last_plan_.command.incoming_track_id) == 0))) {
+        last_plan_ = TransitionPlanResult{};
+    }
+}
+
+void AutoDjPlanner::set_music_square_bias(const MusicSquareBias& bias) noexcept {
+    music_square_bias_.target_valence = std::clamp(bias.target_valence, 0.0f, 1.0f);
+    music_square_bias_.target_arousal = std::clamp(bias.target_arousal, 0.0f, 1.0f);
+    music_square_bias_.sharpness      = std::clamp(bias.sharpness,      0.0f, 1.0f);
 }
 
 void AutoDjPlanner::reset_session() {
@@ -182,8 +188,8 @@ void AutoDjPlanner::reset_session() {
     tabu_fifo_.clear();
     artist_queue_.clear();
     album_queue_.clear();
-    arc_step_  = 0;
-    last_plan_ = TransitionPlanResult{};
+    transition_count_ = 0;
+    last_plan_        = TransitionPlanResult{};
 }
 
 void AutoDjPlanner::enforce_tabu_saturation_limit() {
@@ -220,14 +226,27 @@ void AutoDjPlanner::record_track_played(uint64_t track_id) {
         push_ring_buffer(album_queue_,  node->album_hash,  kAlbumCooldownCap);
     }
 
-    arc_step_ = (arc_step_ + 1) % kEnergyArcPeriod;
+    transition_count_++;
 }
 
-float AutoDjPlanner::target_energy_at_step(int arc_step) noexcept {
-    // E_target(t) = 0.5 + 0.35 * sin(2 * pi * t / P_arc), P_arc = 10
-    const float phase = (2.0f * kPi * static_cast<float>(arc_step % kEnergyArcPeriod)) /
-                        static_cast<float>(kEnergyArcPeriod);
-    return std::clamp(0.5f + 0.35f * std::sin(phase), 0.0f, 1.0f);
+float AutoDjPlanner::compute_mood_distance(float valence,
+                                           float arousal,
+                                           const MusicSquareBias& bias) noexcept {
+    const float s = std::clamp(bias.sharpness, 0.0f, 1.0f);
+    if (s <= 1e-4f) {
+        return 0.0f;
+    }
+    const float dv = std::clamp(valence, 0.0f, 1.0f) - std::clamp(bias.target_valence, 0.0f, 1.0f);
+    const float da = std::clamp(arousal, 0.0f, 1.0f) - std::clamp(bias.target_arousal, 0.0f, 1.0f);
+    const float d2 = dv * dv + da * da;
+
+    // Smooth Gaussian affinity kernel K_gamma(x) = exp(-gamma * d^2):
+    //  - gamma scales continuously with sharpness^2 in [0.5, 12.0]
+    //  - penalty weight alpha(s) = 1.25 * s scales mood influence relative to BPM/key costs
+    //  - strictly bounded and smooth so tracks outside the target zone remain reachable
+    const float gamma = 0.5f + 11.5f * s * s;
+    const float alpha = 1.25f * s;
+    return alpha * (1.0f - std::exp(-gamma * d2));
 }
 
 float AutoDjPlanner::compute_tempo_distance(float bpm_a, float bpm_b, float* out_delta) noexcept {
@@ -284,8 +303,6 @@ float AutoDjPlanner::compute_harmonic_distance(uint8_t key_a,
     // 3. +-1 semitone shift (circle-of-fifths transposition):
     //    Shifting B by +1 semitone advances its Camelot index by +7 (mod 12).
     //    Shifting B by -1 semitone advances its Camelot index by +5 == -7 (mod 12).
-    //    - dk == 5 (+1 st -> 0) or dk == 7 (-1 st -> 0): exact key lock after +-1 semitone shift
-    //    - dk == 4 (+1 st -> 11) or dk == 8 (-1 st -> 1): adjacent fifth lock after +-1 semitone shift
     if (dk == 7 || dk == 5 || (mode_a == mode_b && (dk == 4 || dk == 8))) {
         if (out_semitone_shift) {
             *out_semitone_shift = (dk == 7 || dk == 8) ? -1 : +1;
@@ -330,7 +347,7 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
                                                    const CuePoint& c_out,
                                                    const PlannerTrackNode& track_b,
                                                    const CuePoint& c_in,
-                                                   int arc_step) const noexcept {
+                                                   int step_index) const noexcept {
     CuePairEvaluation ev{};
     ev.out_cue = c_out;
     ev.in_cue  = c_in;
@@ -341,16 +358,14 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
                                             &ev.semitone_shift);
     ev.d_voc    = compute_vocal_penalty(c_out.vocal_activity, c_in.vocal_activity);
     ev.d_timbre = compute_timbral_distance(c_out.mfcc_mean, c_in.mfcc_mean);
-
-    const float e_target = target_energy_at_step(arc_step);
-    ev.d_energy = std::fabs(track_b.global_energy - e_target);
+    ev.d_mood   = compute_mood_distance(track_b.valence, track_b.arousal, music_square_bias_);
 
     ev.base_edge_cost =
         weights_.w_bpm    * ev.d_bpm +
         weights_.w_key    * ev.d_key +
         weights_.w_voc    * ev.d_voc +
         weights_.w_timbre * ev.d_timbre +
-        weights_.w_energy * ev.d_energy;
+        ev.d_mood;
 
     // If local cue keys happened to match without pitch shift, also check global track Camelot keys
     // so tracks whose overall keys sit +-1 semitone apart can utilize T3 Harmonic Pitch Bridge
@@ -365,12 +380,11 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
     }
 
     // Section 6.1 Transition Strategy Selector (Decision Matrix T1 - T4)
-    // Scale overlap_bars at high BPMs (>= 138 BPM) so transitions are musical (12-25s) and never abrupt
     const bool fast_tempo = (track_a.nominal_bpm >= 138.0f);
     const bool vocal_clash_escape = (c_out.type == SEC_DROP &&
                                      c_out.vocal_activity > 0.80f &&
                                      c_in.vocal_activity > 0.80f);
-    const bool drop_turnaround    = ((arc_step % 5 == 4) && ev.delta_bpm_rel > 0.022f);
+    const bool drop_turnaround    = ((step_index % 5 == 4) && ev.delta_bpm_rel > 0.022f);
 
     if (ev.delta_bpm_rel > 0.055f || ev.d_key >= 1.2f || vocal_clash_escape || drop_turnaround) {
         ev.template_id    = TRANS_T4_DUB_ECHO_FREEZE_OUT;
@@ -380,7 +394,7 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
         ev.template_id    = TRANS_T3_HARMONIC_PITCH_BRIDGE;
         ev.overlap_bars   = fast_tempo ? 16 : 8;
     } else if (ev.delta_bpm_rel <= 0.045f &&
-               (c_in.phrase_length_bars < 8 || (c_in.type == SEC_INTRO && (arc_step % 3 == 1)))) {
+               (c_in.phrase_length_bars < 8 || (c_in.type == SEC_INTRO && (step_index % 3 == 1)))) {
         ev.template_id    = TRANS_T2_INTRO_BEAT_LOOP_ROLL;
         ev.overlap_bars   = fast_tempo ? 16 : 8;
         ev.semitone_shift = 0;
@@ -395,7 +409,7 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
 
 CuePairEvaluation AutoDjPlanner::select_best_cue_pair(const PlannerTrackNode& track_a,
                                                       const PlannerTrackNode& track_b,
-                                                      int arc_step) const noexcept {
+                                                      int step_index) const noexcept {
     // Collect candidate Out-Cues from Track A and In-Cues from Track B
     std::vector<const CuePoint*> out_candidates;
     std::vector<const CuePoint*> in_candidates;
@@ -448,7 +462,7 @@ CuePairEvaluation AutoDjPlanner::select_best_cue_pair(const PlannerTrackNode& tr
             // Prefer In-Cues near the beginning of Track B's intro/first phrase
             const float in_pos_pen = (dur_b >= 60.0) ? (0.45f * rel_in) : 0.0f;
 
-            CuePairEvaluation cand = evaluate_cue_pair(track_a, *co, track_b, *ci, arc_step);
+            CuePairEvaluation cand = evaluate_cue_pair(track_a, *co, track_b, *ci, step_index);
             float sel_score = cand.base_edge_cost + out_pos_pen + in_pos_pen;
             if (sel_score < best_selection_score) {
                 best_selection_score = sel_score;
@@ -477,10 +491,11 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
                                                          bool commit_to_session,
                                                          bool deterministic_argmin) {
     TransitionPlanResult res{};
-    res.arc_step      = arc_step_;
-    res.target_energy = target_energy_at_step(arc_step_);
+    res.applied_bias     = music_square_bias_;
+    res.transition_index = transition_count_;
 
-    if (nodes_.empty()) {
+    // Require at least 2 fully analyzed tracks in the active pool (no single-track self-loop)
+    if (nodes_.size() < 2) {
         last_plan_ = res;
         return res;
     }
@@ -504,27 +519,12 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
         enforce_tabu_saturation_limit();
     }
 
-    // If only 1 track exists in pool, return self-transition fallback
-    if (nodes_.size() == 1) {
-        CuePairEvaluation ev = select_best_cue_pair(nodes_[0], nodes_[0], arc_step_);
-        res.valid                      = true;
-        res.command.outgoing_track_id  = nodes_[0].track_id;
-        res.command.incoming_track_id  = nodes_[0].track_id;
-        res.command.out_cue            = ev.out_cue;
-        res.command.in_cue             = ev.in_cue;
-        res.command.template_id        = ev.template_id;
-        res.command.overlap_bars       = ev.overlap_bars;
-        res.command.semitone_shift     = ev.semitone_shift;
-        res.command.edge_cost          = ev.base_edge_cost;
-        res.selected_beam_path         = {nodes_[0].track_id, nodes_[0].track_id};
-        last_plan_                     = res;
-        return res;
-    }
-
     // Internal Beam State during Depth-D expansion
     struct BeamState {
         std::vector<size_t>   node_indices; // [v_0, v_1, ..., v_d]
         TransitionCommand     first_cmd{};
+        float                 first_d_key  = 0.0f;
+        float                 first_d_mood = 0.0f;
         std::deque<uint32_t>  sim_artist_q;
         std::deque<uint32_t>  sim_album_q;
         float                 accum_cost = 0.0f;
@@ -545,7 +545,7 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
 
     for (int d = 0; d < eff_depth; ++d) {
         const float discount = std::pow(kDiscountGamma, static_cast<float>(d));
-        const int   step_t   = (arc_step_ + d) % kEnergyArcPeriod;
+        const int   step_idx = transition_count_ + d;
 
         std::vector<BeamState> next_beam;
         next_beam.reserve(active_beam.size() * kBeamWidth);
@@ -575,17 +575,17 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
                 }
                 if (already_in_path) continue;
 
-                CuePairEvaluation ev = select_best_cue_pair(track_u, nodes_[v_idx], step_t);
+                CuePairEvaluation ev = select_best_cue_pair(track_u, nodes_[v_idx], step_idx);
                 float cd_pen = cooldown_penalty_for(nodes_[v_idx], state.sim_artist_q, state.sim_album_q);
                 float step_j = ev.base_edge_cost + cd_pen;
                 local_cands.push_back({v_idx, ev, step_j});
             }
 
-            // Fallback if all remaining tracks were filtered out
+            // Fallback if all remaining tracks were filtered out by Tabu (e.g. 2-track pool)
             if (local_cands.empty()) {
                 for (size_t v_idx = 0; v_idx < nodes_.size(); ++v_idx) {
                     if (v_idx == u_idx) continue;
-                    CuePairEvaluation ev = select_best_cue_pair(track_u, nodes_[v_idx], step_t);
+                    CuePairEvaluation ev = select_best_cue_pair(track_u, nodes_[v_idx], step_idx);
                     local_cands.push_back({v_idx, ev, ev.base_edge_cost});
                 }
             }
@@ -615,6 +615,8 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
                     child.first_cmd.overlap_bars      = sc.eval.overlap_bars;
                     child.first_cmd.semitone_shift    = sc.eval.semitone_shift;
                     child.first_cmd.edge_cost         = sc.step_cost;
+                    child.first_d_key                 = sc.eval.d_key;
+                    child.first_d_mood                = sc.eval.d_mood;
                 }
                 next_beam.push_back(std::move(child));
             }
@@ -650,7 +652,8 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
     }
 
     // Evaluate Dead-End Penalty P_deadend(v_D) = max(0, 4 - deg_viable(v_D)) * 2.5
-    const int terminal_step = (arc_step_ + eff_depth) % kEnergyArcPeriod;
+    const int terminal_step = transition_count_ + eff_depth;
+    const float viable_thresh = kViableCostThresh + 0.50f * music_square_bias_.sharpness;
     res.top_beam_paths.reserve(active_beam.size());
 
     for (const auto& bs : active_beam) {
@@ -670,13 +673,13 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
             if (in_path) continue;
 
             CuePairEvaluation ev = select_best_cue_pair(track_vd, nodes_[u_idx], terminal_step);
-            if (ev.base_edge_cost < kViableCostThresh) {
+            if (ev.base_edge_cost < viable_thresh) {
                 viable_deg++;
-                if (viable_deg >= 4) break; // Penalty reaches 0 at deg >= 4
+                if (viable_deg >= 4) break;
             }
         }
 
-        // If library is very small (< 6 tracks total), scale required degree proportionally
+        // If library/subset is very small (< 6 tracks total), scale required degree proportionally
         const int target_deg = std::min(4, std::max(0, static_cast<int>(nodes_.size()) - static_cast<int>(bs.node_indices.size())));
         const float deadend_pen = static_cast<float>(std::max(0, target_deg - viable_deg)) * 2.5f;
 
@@ -685,11 +688,13 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
         for (size_t idx : bs.node_indices) {
             cand.track_ids.push_back(nodes_[idx].track_id);
         }
-        cand.first_step_cmd   = bs.first_cmd;
-        cand.accumulated_cost = bs.accum_cost;
-        cand.deadend_penalty  = deadend_pen;
-        cand.total_score      = bs.accum_cost + deadend_pen;
-        cand.viable_out_deg   = viable_deg;
+        cand.first_step_cmd    = bs.first_cmd;
+        cand.first_step_d_key  = bs.first_d_key;
+        cand.first_step_d_mood = bs.first_d_mood;
+        cand.accumulated_cost  = bs.accum_cost;
+        cand.deadend_penalty   = deadend_pen;
+        cand.total_score       = bs.accum_cost + deadend_pen;
+        cand.viable_out_deg    = viable_deg;
         res.top_beam_paths.push_back(std::move(cand));
     }
 
@@ -760,6 +765,16 @@ const char* AutoDjPlanner::template_short_name(TransitionTemplateId id) noexcept
     }
 }
 
+const char* AutoDjPlanner::template_musical_name(TransitionTemplateId id) noexcept {
+    switch (id) {
+        case TRANS_T1_PHRASE_BLEND_BASS_SWAP: return "Phrase Blend";
+        case TRANS_T2_INTRO_BEAT_LOOP_ROLL:   return "Beat-Loop Roll-In";
+        case TRANS_T3_HARMONIC_PITCH_BRIDGE:  return "Harmonic Pitch Bridge";
+        case TRANS_T4_DUB_ECHO_FREEZE_OUT:    return "Dub Echo Freeze";
+        default:                              return "Phrase Blend";
+    }
+}
+
 const char* AutoDjPlanner::section_type_name(SectionType type) noexcept {
     switch (type) {
         case SEC_INTRO: return "INTRO";
@@ -768,6 +783,46 @@ const char* AutoDjPlanner::section_type_name(SectionType type) noexcept {
         case SEC_OUTRO: return "OUTRO";
         default:        return "CUE";
     }
+}
+
+std::string AutoDjPlanner::harmonic_match_label(uint8_t key_a, uint8_t key_b, int8_t semitone_shift) {
+    static const char* kCamelot[24] = {
+        "1A", "2A", "3A", "4A", "5A", "6A", "7A", "8A", "9A", "10A", "11A", "12A",
+        "1B", "2B", "3B", "4B", "5B", "6B", "7B", "8B", "9B", "10B", "11B", "12B"
+    };
+    const int ka = static_cast<int>(key_a % 24);
+    const int kb = static_cast<int>(key_b % 24);
+    const std::string key_str = kCamelot[kb];
+
+    if (semitone_shift != 0) {
+        return key_str + ((semitone_shift > 0) ? " (+1 st)" : " (-1 st)");
+    }
+
+    const int num_a  = ka % 12;
+    const int mode_a = ka / 12;
+    const int num_b  = kb % 12;
+    const int mode_b = kb / 12;
+    const int dk = (num_b - num_a + 12) % 12;
+
+    if (dk == 0 && mode_a == mode_b) return key_str + " (Exact)";
+    if (dk == 0 && mode_a != mode_b) return key_str + " (Relative)";
+    if (mode_a == mode_b && (dk == 1 || dk == 11)) return key_str + " (Adjacent)";
+    return key_str + " (Contrast)";
+}
+
+const char* AutoDjPlanner::mood_quadrant_label(float valence, float arousal) noexcept {
+    const float v = std::clamp(valence, 0.0f, 1.0f);
+    const float a = std::clamp(arousal, 0.0f, 1.0f);
+
+    if (std::fabs(v - 0.5f) < 0.10f && std::fabs(a - 0.5f) < 0.10f) {
+        return "Balanced";
+    }
+    const bool exciting = (a >= 0.5f);
+    const bool joyful   = (v >= 0.5f);
+    if (exciting && joyful)   return "Exciting · Joyful";
+    if (exciting && !joyful)  return "Exciting · Passionate";
+    if (!exciting && joyful)  return "Calm · Joyful";
+    return "Calm · Passionate";
 }
 
 } // namespace xcm

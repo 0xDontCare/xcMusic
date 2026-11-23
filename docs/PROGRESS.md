@@ -5,13 +5,41 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 8 + Patch `v0.5.1` Completed & Released** — Phases `0` through `8` (including `v0.5.1` UI/Table refinements) are verified and merged to `main` (`v0.5.1`). Next up: **Phase 9 (`v0.6.0`) — AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias**.
-- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.5.1`).
-- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 28-column persistent table layouts (with legacy 29-to-28 migration and full-table auto-fit resizing), aligned submenu placement, Phase 8 Active Queue expansion, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks.
+- **Current Phase**: **Phase 9 (`v0.6.0`) Completed & Released** — Phases `0` through `9` are verified and merged to `main` (`v0.6.0`). Next up: **Phase 10 (`v0.6.1`) — Visualization Studio Expansion & Windows 7 Aero Glass Theme**.
+- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.6.0`).
+- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 28-column persistent table layouts (with full-table auto-fit resizing), aligned submenu placement, Phase 8 Active Queue expansion, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, Phase 9 Mix Pool integrity & subset MIR readiness gating, multi-band MIR waveform & continuous `arousal`/`valence` extraction, Music Squares 2D fuzzy bias planning, MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks.
 
 ---
 
 ## Session Log
+
+### Session 14 — 2026-11-23: Phase 9 (`v0.6.0`) — AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias
+- **Completed**:
+  1. **Mix Pool Integrity & Subset MIR Readiness Gate (`src/db/database.*`, `src/autodj/planner.*`, `src/ui/ui_state.*`, `src/ui/app_window.cpp`)**:
+     - Fixed `UiState::rebuild_autodj_planner_pool` and `AutoDjPlanner::rebuild_graph_from_db` so `Current Queue` and `Active Filter View` always enforce their exact subset filter (even with `0` or `1` tracked tracks) and never fall back silently to `Entire Library`; resynced immediately on session restore, queue edits, filter changes, and external/MPRIS AutoDJ toggles.
+     - Removed synthetic fallback cue generation (`ensure_fallback_cues`) from `AutoDjPlanner`; strictly excluded untracked external files and tracks lacking completed, up-to-date MIR analysis (`status == 1 && mir_version >= kCurrentMirVersion && !cues.empty()`).
+     - Removed forced automatic MIR re-analysis on `mir_version` bumps (`initialize_schema`), app startup (`init_defaults`), and library scans (`tick`); added per-track `mir_version` freshness tracking (`kCurrentMirVersion = 4`), `AutoDjPoolStatus`, and `DatabaseManager::load_mir_tracks_by_ids` / `MirIndexer::start_async_indexing_subset` so `[Analyze MIR]` targets the currently selected Mix Pool.
+     - Gated AutoDJ enablement uniformly across the `[AutoDJ]` workspace button, `Options -> Enable AutoDJ Engine`, and MPRIS2/Tray (`XCM_MPRIS_CMD_TOGGLE_AUTODJ`) via `UiState::set_autodj_enabled` / `toggle_autodj_enabled`, blocking enablement (and automatically disengaging if the active pool becomes unready) until all tracked tracks in the selected Mix Pool subset are analyzed and up-to-date (`>= 2` valid tracked tracks).
+  2. **Extended Classical MIR Features & Multi-Band Waveform Extraction (`src/autodj/indexer.*`, `src/db/database.*`)**:
+     - Extended `autodj_analysis` (with automatic `ALTER TABLE` migrations) with `waveform_blob BLOB`, `arousal REAL`, and `valence REAL` while persisting per-track `mir_version = 4`.
+     - Extracted a compact `160`-bin × 3-band (`Low`, `Mid`, `High`, `480` bytes) normalized RMS/peak audio waveform envelope (`waveform_rgb`) during Pass A STFT analysis.
+     - Extracted Zero-ML continuous `arousal` and `valence` coordinates in `[0.0, 1.0]` (no hard clustering or discrete buckets) from loudness, rhythmic onset density, authoritative BPM, energy-weighted spectral centroid, 6-band octave spectral contrast, and Krumhansl-Kessler major-vs-minor correlation margin (`classify_krumhansl_camelot_key`).
+  3. **Autonomous AutoDJ Interface Overhaul (`src/ui/app_window.cpp`)**:
+     - Removed all manual override controls (`[Trigger Transition Now]`, `T1`–`T4` transition template radio buttons, and the interactive crossfade progress slider).
+     - Replaced placeholder sine-wave graphics in Deck A / Deck B cue timelines with true MIR-extracted 3-band multi-band audio waveforms (`waveform_rgb`), dimmed behind Deck A's playhead, aligned with MIR beat-grid/downbeat ticks, structural cue markers, shaded active transition phrase windows, `T2` loop region highlight, and live playhead cursor.
+     - Replaced raw DSP telemetry strings with unmodifiable live studio faders for **Tempo Multiplier** (`0.92x..1.08x`), **Pitch Glide** (`±100 ct`), and per-deck **3-Band LR4 Crossover Gains (`LOW`, `MID`, `HIGH`)**.
+     - Removed internal Beam Search jargon (`D=3, W=8, tau=0.12`, `Tabu`, `Arc t=`, `J_edge`, `v0..v3`) and replaced it with a clean musical **Upcoming & Candidate Tracks** table (`Role`, `Track`, `BPM`, `Key Match`, `Transition`, `Mood`).
+  4. **Music Squares 2D Absolute Fuzzy Bias Planner (`src/autodj/planner.*`, `src/db/database.*`, `src/ui/ui_state.*`, `src/ui/app_window.cpp`)**:
+     - Replaced the unguided 10-track sinusoidal energy-arc model (`E_target(t)`) in `AutoDjPlanner` with `MusicSquareBias` (`Exciting` $\leftrightarrow$ `Calm` vertical arousal axis, `Passionate` $\leftrightarrow$ `Joyful` horizontal valence axis, and Gaussian kernel **Bias Sharpness** $\gamma(s) = 0.5 + 11.5\,s^2$).
+     - Evaluated mood bias strictly as a smooth, bounded **absolute target zone** across the pool so selection never exhausts small mood quadrants, persisted `autodj_source_idx` and `MusicSquareBias` in `player_session`, and built an interactive 2D **Music Squares** pad plotting all analyzed pool tracks with live visual Gaussian affinity halos and a **Bias Sharpness** slider.
+  5. **Verification & `v0.6.0` Release (`src/main.cpp`, `src/core/version.hpp`, `CMakeLists.txt`, `docs/*`)**:
+     - Added comprehensive Phase 9 verification tests to `--verify-init` (preserving legacy `mir_version = 3` without auto-reanalysis, strict zero-fallback subset pools for `Current Queue` and `Active Filter View`, untracked exclusion, subset MIR indexing gate & automatic disengagement on pool shrink, multi-band `waveform_rgb` + continuous `arousal`/`valence` assertions, Music Squares steering + 12-step non-exhaustion across 4 quadrants, and session persistence).
+     - Bumped version to `v0.6.0`, verified clean `Release` and `Debug` builds + `--verify-init`, merged `develop` into `main`, and tagged `v0.6.0`.
+- **Immediate Next Steps for Next Session**:
+  1. **Phase 10 (`v0.6.1` — Visualization Studio Expansion & Windows 7 Aero Glass Theme)** on `develop`:
+     - Remove `Combined (Spectrum + Oscilloscope)` (`MiniVisMode::Both`), decouple Top Deck `MiniVisMode` from `[Visualizations]` `FullVisMode`, and extend `FftAnalyzer` with stereo Left/Right scope buffers (`scope_left[256]`, `scope_right[256]`) and sub-band beat energy telemetry.
+     - Implement **Circular Beat Visualizer**, **Stereo Vectorscope (Goniometer)**, **Scrolling Waterfall Spectrogram**, and **Dual Stereo VU / Peak Meter + Phase Correlation Bar** in `[Visualizations]`.
+     - Implement the **Windows 7 Aero Glass** theme with translucent Wayland/OpenGL framebuffer compositing, optional compositor backdrop blur (`ext_background_effect_v1` / `org_kde_kwin_blur`), and OpenGL 3.3 Core in-app Kawase frosted-glass blur.
 
 ### Session 13 — 2026-11-23: Patch `v0.5.1` — Submenu Alignment, Local Media Track Table Refinements & Search Query Reference
 - **Completed**:
