@@ -5,7 +5,7 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 10 (`v0.6.1`) Completed & Released** — All currently scheduled roadmap phases (`Phase 0` through `Phase 10`, `v0.6.1`) are complete, verified, and merged to `main` (`v0.6.1`). Ready for user testing and planning of subsequent roadmap phases.
+- **Current Phase**: **Phase 10 (`v0.6.1`) Completed & Released** — Phases `0` through `10` are complete, verified, and merged to `main` (`v0.6.1`). Next planned phases on `develop`: **Phase 11 (`v0.6.2`) — AutoDJ Music Squares Refinement & Playback Continuity**, followed by **Phase 12 (`v0.7.0`) — UI Modularization, Dropdown Alignment & External Custom Theme Engine** and **Phase 13 (`v0.7.1`) — Standards-Compliant ReplayGain 2.0 Scanner**.
 - **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.6.1`).
 - **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all SQLite3 WAL + TagLib scanner & tag writer, DB metadata override persistence, authoritative `tag_bpm` precedence, ReplayGain loudness normalization, structured `?field="..."` query search, 28-column persistent table layouts (with full-table auto-fit resizing), aligned submenu placement, Phase 8 Active Queue expansion, Phase 5 MIR Indexer & Beam Search Pathfinder, Phase 6 Real-Time Dual-Deck Mixing Engine, Phase 9 Mix Pool integrity & subset MIR readiness gating, Music Squares 2D fuzzy bias planning, Phase 10 stereo/beat DSP tap, 6-mode Visualization Studio, Windows 7 Aero Glass translucent/blur pipeline, MPRIS2 + System Tray loopback, and Dear ImGui headless layout checks across all 5 themes and 6 studio modes.
 
@@ -30,7 +30,12 @@
      - Added Phase 10 verification checks to `--verify-init` covering stereo `FftAnalyzer` in-phase (`+1.0`), out-of-phase (`-1.0`), and hard-panned L/R metrics, legacy `MiniVisMode::Both` migration, decoupled `FullVisMode` + Aero session persistence, spectrogram/VU progression, Aero translucent vs opaque palette verification, headless `WaylandBackdropBlur` fallback, and full headless Dear ImGui rendering across all 5 themes and 6 studio visualization modes.
      - Bumped version to `v0.6.1`, verified clean `Release` and `Debug` builds + `--verify-init`, merged `develop` into `main`, and tagged `v0.6.1`.
 - **Immediate Next Steps for Next Session**:
-  1. Gather user testing feedback on `v0.6.0` (AutoDJ overhaul & Music Squares) and `v0.6.1` (Visualization Studio & Windows 7 Aero Glass) and plan the next roadmap phase on `develop`.
+  1. **Phase 11 (`v0.6.2` — AutoDJ Music Squares Refinement & Playback Continuity)** on `develop`:
+     - Fix Music Squares Bias Sharpness slider jitter, add an explicit On/Off toggle button, debounce/defer Beam Search updates during pad/slider drags to eliminate CPU spikes, and implement progressive waypoint pathfinding toward the focused circle.
+     - Wire AutoDJ `Next` to seek/trigger the planned `out_cue` transition into Deck B instead of hard-cutting.
+     - Audit and fix EOF queue playback stalls, implement true sample-accurate Deck A $\rightarrow$ Deck B gapless playback, and add configurable `0`–`12 s` standard queue crossfading (outside AutoDJ).
+  2. **Phase 12 (`v0.7.0`)**: Align all remaining dropdowns, move Themes to `View -> Themes`, modularize `src/ui/app_window.cpp` into `src/ui/widgets/` + `src/ui/panels/`, extract INI `.theme` files + `Help -> Custom Theme Guide...`, and refine Windows 7 Aero to Explorer-style accent glass + Light opaque content panes.
+  3. **Phase 13 (`v0.7.1`)**: Implement standalone ITU-R BS.1770-4 / EBU R128 ReplayGain 2.0 Track & Album loudness calculation in the Metadata Editor.
 
 ### Session 14 — 2026-11-23: Phase 9 (`v0.6.0`) — AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias
 - **Completed**:

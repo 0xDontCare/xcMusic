@@ -195,3 +195,50 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
   - [x] Integrate optional Wayland compositor backdrop blur (`ext_background_effect_v1` / `org_kde_kwin_blur` via `SDL_PROP_WINDOW_WAYLAND_*` pointers when advertised by the compositor), plus an OpenGL 3.3 Core in-app frosted-glass blur / specular sheen pass (`Kawase` blur FBO for internal glass panes/popups) so glass surfaces remain cohesive on compositors without native client-blur protocols.
   - [x] Add `ThemeId::Windows7Aero` (`5. Windows 7 Aero (Glass)` in `[Themes]` with glass tint/opacity tuning) featuring Aero double-bevel glass rims (`1px` bright inner highlight + `1px` dark outer rim), diagonal specular light streaks, glossy pill buttons/headers, and soft text-halo legibility over bright or dark wallpapers.
 - [x] **Release `v0.6.1` Checkpoint**: Bump `version.hpp` to `v0.6.1`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+
+---
+
+## Phase 11 (`v0.6.2`): AutoDJ Music Squares Refinement & Playback Continuity
+- [ ] **1. Music Squares Ergonomics, Performance & Progressive Waypoint Pathfinding (`src/autodj/planner.*`, `src/ui/ui_state.*`, `src/ui/app_window.cpp`, `src/db/database.*`)**:
+  - [ ] Fix **Bias Sharpness** slider jittering during dragging and decouple interactive UI drag updates from expensive Beam Search recomputations.
+  - [ ] Add an explicit **Music Squares On/Off toggle** button (persisted in `player_session`) clearly distinguishing neutral harmonic/BPM mixing (`Off`) from mood-guided selection (`On`).
+  - [ ] Eliminate main-thread CPU load spikes while dragging the target circle across the Music Square by debouncing/deferring planner recomputation until drag release (or throttled background planning) while keeping the visual Gaussian halo responsive at full frame rate.
+  - [ ] Implement **Progressive Waypoint Pathfinding** when Music Squares is `On`: smoothly step intermediate lookahead mood waypoints from the currently playing track's `(valence, arousal)` toward the selected target circle over ~2–4 transitions, then hover/orbit continuously inside the focused zone once reached without prematurely exhausting the pool.
+- [ ] **2. AutoDJ Out-Cue Skip on Next Track (`src/audio/audio_engine.*`, `src/autodj/mixer.*`, `src/ui/ui_state.*`)**:
+  - [ ] When AutoDJ is enabled and `Next` is invoked (Top Deck button, `N` / `Ctrl+Right`, or MPRIS2/Tray `Next`), seek Deck A cleanly to just before the scheduled `out_cue` (or arm/trigger the planned `T1`–`T4` transition into Deck B) instead of performing a hard cut.
+- [ ] **3. Sample-Accurate Gapless Playback & Standard Queue Crossfade (`src/audio/audio_engine.*`, `src/ui/ui_state.*`, `src/db/database.*`, `src/ui/app_window.cpp`)**:
+  - [ ] Audit and fix end-of-track playback stalls where playback stops after the active track despite remaining tracks in the Active Queue (eliminate `track_finished_` / `playing_` / `target_playing_` race conditions).
+  - [ ] Implement true **sample-accurate Gapless Playback** in `AudioEngine` when `gapless_playback` is enabled outside AutoDJ: pre-buffer the next queue track on Deck B before Deck A reaches EOF and seamlessly splice remaining block frames from Deck B with zero silence gap and automatic Deck B $\rightarrow$ Deck A promotion.
+  - [ ] Add a user-configurable **Queue Crossfade** setting (`0`–`12` seconds in `[Options]`, persisted in `player_session`, active exclusively outside AutoDJ mode) applying smooth equal-power Deck A $\rightarrow$ Deck B crossfading across track boundaries.
+- [ ] **Release `v0.6.2` Checkpoint**: Bump `version.hpp` to `v0.6.2`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+
+---
+
+## Phase 12 (`v0.7.0`): UI Modularization, Complete Dropdown Alignment & External Custom Theme Engine
+- [ ] **1. Complete Parent-Aligned Dropdown & Subdropdown Menus (`src/ui/widgets/`, `src/ui/app_window.cpp`)**:
+  - [ ] Introduce a unified parent-anchored popup placement helper so **every** dropdown and subdropdown menu across the application (`EQ Presets`, Active Queue `+Add`, `-Rem`, `Sel`, `Misc`, `List Opts`, top-bar menus, and all nested submenus) opens flush-aligned with its parent button or menu item, flipping upward or leftward when viewport space is constrained.
+- [ ] **2. Toolbar & Top Deck Cleanup (`src/ui/app_window.*`, `src/ui/ui_state.*`)**:
+  - [ ] Move theme selection (including Aero tint/opacity tuning, `Reload Themes`, and `Open Themes Folder`) into a `View -> Themes` aligned submenu in the top menu bar.
+  - [ ] Remove `"Color Themes Panel"` from the toolbar `Options` menu and streamline Top Deck Column 2C into two balanced tabs: `[EQ]` and `[Options]`.
+- [ ] **3. UI Modularization (`src/ui/widgets/`, `src/ui/panels/`, `CMakeLists.txt`)**:
+  - [ ] Refactor monolithic `src/ui/app_window.cpp` into focused, maintainable C++20 UI modules: shared popup/table widgets (`src/ui/widgets/popup_helpers.*`, `table_helpers.*`) and dedicated panel modules (`title_bar.*`, `top_deck.*`, `media_library_panel.*`, `autodj_panel.*`, `visualizations_panel.*`, `browser_panel.*`, `playlist_queue_panel.*`, `modals.*`).
+- [ ] **4. External INI-Based Custom Theme Engine & Windows 7 Explorer-Style Aero Glass (`themes/*.theme`, `src/ui/theme_loader.*`, `src/ui/theme.*`, `src/ui/aero_glass.*`)**:
+  - [ ] Implement a zero-dependency INI `.theme` configuration loader (`[meta]`, `[palette]`, `[metrics]`, `[glass]`, `[chrome]`) preserving all core theme capabilities (palette colors, rounding/spacing metrics, translucent compositing, Wayland compositor blur, Kawase frosted glass sheen, double-bevel rims, glossy headers, diagonal streaks, text halo, and spectrogram color ramps) around the shared window template.
+  - [ ] Package all 5 built-in themes as `.theme` files under `themes/` (with compiled-in safe defaults) and dynamically load user custom themes from `~/.config/xcMusic/themes/`.
+  - [ ] Refine **`windows7_aero.theme`** to match **Windows 7 File Explorer**: apply translucent Aero glass strictly to chrome/accents (outer frame, titlebar/menu strip, Top Deck chrome, tab strips, glossy highlights) while using crisp, mostly opaque **Light Explorer content panes** (clean white/ice-gray tables and queue lists with dark ink text and glossy sky-blue selection highlights).
+  - [ ] Add `Help -> Custom Theme Guide...` modal documenting the `.theme` INI format, search paths, all glass/chrome properties, and a ready-to-edit template example.
+- [ ] **Release `v0.7.0` Checkpoint**: Bump `version.hpp` to `v0.7.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+
+---
+
+## Phase 13 (`v0.7.1`): Standards-Compliant ReplayGain 2.0 (EBU R128 / ITU-R BS.1770-4) Scanner
+- [ ] **1. Classical DSP Loudness & True-Peak Scanner (`src/audio/replaygain_scanner.*`)**:
+  - [ ] Implement a standalone, zero-ML **ITU-R BS.1770-4 / EBU R128 / ReplayGain 2.0** loudness analyzer completely decoupled from AutoDJ MIR indexing:
+    - 2-stage K-weighting biquad filter (high-shelf acoustic head filter + RLB high-pass filter) dynamically parameterized for any audio sample rate.
+    - Overlapping `400 ms` momentary loudness blocks (`75%` overlap / `100 ms` hop) with `-70 LKFS` absolute gating and `-10 LU` relative gating referenced to `-18.0 LUFS` (`gain_db = -18.0 - integrated_lufs`).
+    - Sample / `4×` oversampled true-peak tracking (`track_peak` / `album_peak`) and true EBU R128 multi-track **Album Loudness** aggregation pooling gated blocks across all album tracks simultaneously.
+  - [ ] Run loudness calculation on a dedicated cancellable background worker pool with atomic progress counters (`tracks_completed / tracks_total`), completely independent from AutoDJ MIR analysis.
+- [ ] **2. Metadata Editor Integration (`src/ui/ui_state.*`, `src/ui/panels/modals.*`, `src/db/library_scanner.*`, `src/db/database.*`)**:
+  - [ ] Add `[Calculate Track Gain]` and `[Calculate Album Gain]` actions (with live progress bar) inside the Metadata Editor `Credits & DJ / ReplayGain` tab for single and multi-track batch selections, populating `Track Gain (dB)` and `Album Gain (dB)` ready for `Save to Database`, `Write to File`, or `Save Both` (honoring all tracked vs untracked file rules).
+  - [ ] Verify immediate loudness sync in `AudioEngine` and standards-compliant `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` (and Opus `R128_*`) tag persistence via TagLib.
+- [ ] **Release `v0.7.1` Checkpoint**: Bump `version.hpp` to `v0.7.1`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
