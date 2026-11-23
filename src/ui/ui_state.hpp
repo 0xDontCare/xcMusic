@@ -63,43 +63,41 @@ enum class LibraryNavNode : int {
     History    = 3
 };
 
-// Media Library Track Table Column IDs (29 columns, uint64_t visibility bitmask)
+// Media Library Track Table Column IDs (28 columns, uint64_t visibility bitmask)
 enum TrackTableColId : int {
-    COL_ROW_INDEX    = 0,  // #
-    COL_TRACK_NUM    = 1,  // Track #
-    COL_DISC_NUM     = 2,  // Disc
-    COL_TITLE        = 3,  // Title
-    COL_ARTIST       = 4,  // Artist
-    COL_ALBUM        = 5,  // Album
-    COL_GENRE        = 6,  // Genre
-    COL_YEAR         = 7,  // Year
-    COL_RATING       = 8,  // Rating
-    COL_BPM          = 9,  // BPM
-    COL_KEY          = 10, // Key
-    COL_BITRATE      = 11, // Bitrate
-    COL_PLAY_COUNT   = 12, // Play Count
-    COL_LENGTH       = 13, // Length
-    COL_PLAYED_LAST  = 14, // Played Last
-    COL_FILENAME     = 15, // Filename
-    COL_LAST_UPDATED = 16, // Last Updated
-    COL_FILE_TIME    = 17, // File Time
-    COL_COMMENT      = 18, // Comment
-    COL_FILE_SIZE    = 19, // File Size
-    COL_TYPE         = 20, // Type (Codec)
-    COL_ALBUM_ARTIST = 21, // Album Artist
-    COL_FILE_PATH    = 22, // File Path
-    COL_ALBUM_GAIN   = 23, // Album Gain
-    COL_TRACK_GAIN   = 24, // Track Gain
-    COL_PUBLISHER    = 25, // Publisher
-    COL_COMPOSER     = 26, // Composer
-    COL_EXTENSION    = 27, // Extension
-    COL_DATE_ADDED   = 28, // Date Added
-    COL_COUNT        = 29
+    COL_TRACK_NUM    = 0,  // Track #
+    COL_DISC_NUM     = 1,  // Disc
+    COL_TITLE        = 2,  // Title
+    COL_ARTIST       = 3,  // Artist
+    COL_ALBUM        = 4,  // Album
+    COL_GENRE        = 5,  // Genre
+    COL_YEAR         = 6,  // Year
+    COL_RATING       = 7,  // Rating
+    COL_BPM          = 8,  // BPM
+    COL_KEY          = 9,  // Key
+    COL_BITRATE      = 10, // Bitrate
+    COL_PLAY_COUNT   = 11, // Play Count
+    COL_LENGTH       = 12, // Length
+    COL_PLAYED_LAST  = 13, // Played Last
+    COL_FILENAME     = 14, // Filename
+    COL_LAST_UPDATED = 15, // Last Updated
+    COL_FILE_TIME    = 16, // File Time
+    COL_COMMENT      = 17, // Comment
+    COL_FILE_SIZE    = 18, // File Size
+    COL_TYPE         = 19, // Type (Codec)
+    COL_ALBUM_ARTIST = 20, // Album Artist
+    COL_FILE_PATH    = 21, // File Path
+    COL_ALBUM_GAIN   = 22, // Album Gain
+    COL_TRACK_GAIN   = 23, // Track Gain
+    COL_PUBLISHER    = 24, // Publisher
+    COL_COMPOSER     = 25, // Composer
+    COL_EXTENSION    = 26, // Extension
+    COL_DATE_ADDED   = 27, // Date Added
+    COL_COUNT        = 28
 };
 
-// Default visible Track Table columns: #, Track #, Disc, Title, Artist, Album, BPM, Key, Length
+// Default visible Track Table columns: Track #, Disc, Title, Artist, Album, BPM, Key, Length
 constexpr uint64_t kDefaultTrackTableColMask =
-    (1ULL << COL_ROW_INDEX) |
     (1ULL << COL_TRACK_NUM) |
     (1ULL << COL_DISC_NUM)  |
     (1ULL << COL_TITLE)     |
@@ -296,6 +294,7 @@ struct UiState {
     bool            show_manage_library_modal = false;
     bool            show_about_modal = false;
     bool            show_shortcuts_modal = false;
+    bool            show_search_help_modal = false;
     bool            show_playback_error_modal = false;
     std::string     playback_error_msg;
 
@@ -359,7 +358,7 @@ struct UiState {
     int                          selected_library_row = 0;
 
     // Artists / Albums / Tracks table sorting & persistent column layout (order, widths, visibility)
-    int                                  sort_column_idx = 0;
+    int                                  sort_column_idx = -1;
     bool                                 sort_ascending = true;
     std::vector<std::pair<int, bool>>    sort_history; // (TrackTableColId, ascending) oldest -> newest
     uint64_t                             table_column_mask = kDefaultTrackTableColMask;

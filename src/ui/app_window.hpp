@@ -16,6 +16,32 @@ enum class TrackContextSource : int {
     History     = 3
 };
 
+struct SubmenuRect {
+    float min_x = 0.0f;
+    float min_y = 0.0f;
+    float max_x = 0.0f;
+    float max_y = 0.0f;
+};
+
+struct SubmenuPos {
+    float x           = 0.0f;
+    float y           = 0.0f;
+    bool  opened_left = false;
+    bool  opened_up   = false;
+};
+
+// Compute flush parent-aligned submenu placement:
+// - Opens right by default, flips left if insufficient horizontal space.
+// - Aligns first entry with parent entry by default, flips upward aligning last entry
+//   with parent entry if insufficient vertical space below.
+SubmenuPos compute_aligned_submenu_pos(SubmenuRect parent_win,
+                                       SubmenuRect parent_item,
+                                       float submenu_w,
+                                       float submenu_h,
+                                       SubmenuRect outer_bounds,
+                                       float window_pad_y,
+                                       float border_size) noexcept;
+
 class AppWindow {
 public:
     AppWindow() = default;
@@ -38,6 +64,7 @@ public:
     bool verify_headless_ui_pass(xcm_eq10_t* eq_ptr,
                                  AudioEngine* audio_ptr = nullptr,
                                  DatabaseManager* db_ptr = nullptr);
+    static bool verify_full_table_autofit_headless();
 
     UiState& state() noexcept { return state_; }
 
@@ -77,6 +104,7 @@ private:
                                    int queue_pos = -1,
                                    const std::vector<int>& selected_queue_positions = {});
     void render_change_path_modal(const ThemePalette& pal);
+    void render_search_help_modal(const ThemePalette& pal);
     void render_metadata_editor_modal(const ThemePalette& pal);
     void render_modals(const ThemePalette& pal);
 

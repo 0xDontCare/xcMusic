@@ -173,7 +173,7 @@ struct DbSessionState {
     int                   eq_preset_idx        = 0;
     float                 preamp_db            = 0.0f;
     float                 eq_bands_db[10]      = {0.0f};
-    int                   sort_column_idx      = 0;
+    int                   sort_column_idx      = -1;
     bool                  sort_ascending       = true;
     std::string           browser_current_dir;
     int                   audio_backend_idx    = 0;
