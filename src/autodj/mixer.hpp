@@ -190,6 +190,20 @@ public:
                                 TransitionTemplateId fallback_template = TRANS_T1_PHRASE_BLEND_BASS_SWAP);
 
     /**
+     * Phase 11 AutoDJ Out-Cue Skip:
+     *  - When no transition is active yet, seeks Deck A cleanly to the scheduled out_cue
+     *    timestamp and immediately engages the phase-locked T1-T4 transition into Deck B.
+     *  - When a transition is already active, sets `out_promote_immediately = true` so a
+     *    second Next press promotes Deck B immediately.
+     */
+    bool skip_to_out_cue_and_engage(TrackDecoder& deck_a_decoder,
+                                    TrackDecoder& deck_b_decoder,
+                                    bool& out_promote_immediately);
+
+    bool has_scheduled_transition() const noexcept { return has_scheduled_cmd_; }
+    bool is_post_glide_busy() const noexcept { return post_glide_active_ || post_glide_draining_; }
+
+    /**
      * Allows manual override of the transition template and progress slider from UI.
      */
     void set_manual_override(TransitionTemplateId tpl, float progress_0_to_1, bool active);

@@ -362,6 +362,12 @@ void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr, Databas
     autodj_loaded_deck_b_id = 0;
     autodj_pool_status = AutoDjPoolStatus{};
     music_square_bias = MusicSquareBias{};
+    music_square_replan_pending = false;
+    music_square_replan_timer   = 0.0;
+    preloaded_next_queue_pos    = -1;
+    preloaded_next_filepath.clear();
+    pending_shuffle_next_pos    = -1;
+    standard_crossfade_sec      = 0.0f;
     autodj_planner.set_music_square_bias(music_square_bias);
 
     vu_rms_left = vu_rms_right = 0.0f;
@@ -405,6 +411,10 @@ void UiState::init_defaults(xcm_eq10_t* eq_ptr, AudioEngine* engine_ptr, Databas
 
     if (db_manager) {
         load_session_from_db();
+    }
+    if (audio_engine) {
+        audio_engine->set_gapless_enabled(gapless_playback);
+        audio_engine->set_standard_crossfade_sec(standard_crossfade_sec);
     }
     sync_active_replaygain();
 }
@@ -799,6 +809,7 @@ bool UiState::set_autodj_enabled(bool enable) {
         autodj_enabled            = true;
         autodj_prefetch_triggered = false;
         autodj_loaded_deck_b_id   = 0;
+        invalidate_standard_next_preload();
         if (audio_engine) {
             audio_engine->set_autodj_enabled(true);
         }
@@ -838,13 +849,31 @@ void UiState::set_autodj_source(int source_idx) {
     }
 }
 
-void UiState::set_music_square_bias(float valence, float arousal, float sharpness) {
+void UiState::set_music_square_bias(bool enabled,
+                                    float valence,
+                                    float arousal,
+                                    float sharpness,
+                                    bool immediate_replan) {
+    music_square_bias.enabled        = enabled;
     music_square_bias.target_valence = std::clamp(valence,   0.0f, 1.0f);
     music_square_bias.target_arousal = std::clamp(arousal,   0.0f, 1.0f);
     music_square_bias.sharpness      = std::clamp(sharpness, 0.0f, 1.0f);
     autodj_planner.set_music_square_bias(music_square_bias);
-    if (autodj_pool_status.ready && !autodj_transition_active && !autodj_telemetry.transition_active) {
+
+    if (!autodj_pool_status.ready || autodj_transition_active || autodj_telemetry.transition_active) {
+        music_square_replan_pending = false;
+        music_square_replan_timer   = 0.0;
+        return;
+    }
+
+    if (immediate_replan) {
+        music_square_replan_pending = false;
+        music_square_replan_timer   = 0.0;
         compute_autodj_next_plan(false, true);
+    } else {
+        // Defer expensive Beam Search recomputation until dragging pauses/releases (Phase 11)
+        music_square_replan_pending = true;
+        music_square_replan_timer   = 0.18;
     }
 }
 
@@ -1748,7 +1777,147 @@ void UiState::refresh_portable_devices() {
 
 void UiState::reset_shuffle_history() {
     shuffle_history.clear();
-    shuffle_history_cursor = -1;
+    shuffle_history_cursor   = -1;
+    pending_shuffle_next_pos = -1;
+    invalidate_standard_next_preload();
+}
+
+void UiState::invalidate_standard_next_preload() {
+    preloaded_next_queue_pos = -1;
+    preloaded_next_filepath.clear();
+    if (audio_engine && !audio_engine->is_standard_crossfade_active()) {
+        audio_engine->clear_next_queue_track();
+    }
+}
+
+int UiState::peek_next_queue_pos() {
+    if (autodj_enabled || has_cached_active_track || queue_track_indices.empty()) {
+        return -1;
+    }
+    const int q_size = static_cast<int>(queue_track_indices.size());
+    if (repeat_mode == RepeatMode::One) {
+        return std::clamp(active_queue_pos, 0, q_size - 1);
+    }
+
+    if (shuffle_enabled && q_size > 1) {
+        if (shuffle_history.empty()) {
+            record_shuffle_visit(active_queue_pos);
+        }
+        // Replay forward through shuffle_history if user stepped backward with Prev
+        if (shuffle_history_cursor >= 0 &&
+            shuffle_history_cursor + 1 < static_cast<int>(shuffle_history.size())) {
+            int next_pos = shuffle_history[shuffle_history_cursor + 1];
+            if (next_pos >= 0 && next_pos < q_size) {
+                return next_pos;
+            }
+        }
+        // Reuse already pre-chosen next shuffle position so Gapless/Crossfade and Next stay aligned
+        if (pending_shuffle_next_pos >= 0 &&
+            pending_shuffle_next_pos < q_size &&
+            pending_shuffle_next_pos != active_queue_pos) {
+            return pending_shuffle_next_pos;
+        }
+
+        std::vector<int> candidates;
+        candidates.reserve(static_cast<size_t>(q_size));
+        std::set<int> recent;
+        const int lookback = std::min(static_cast<int>(shuffle_history.size()), q_size - 1);
+        for (int i = static_cast<int>(shuffle_history.size()) - lookback;
+             i < static_cast<int>(shuffle_history.size()); ++i) {
+            recent.insert(shuffle_history[i]);
+        }
+        for (int pos = 0; pos < q_size; ++pos) {
+            if (pos != active_queue_pos && recent.count(pos) == 0) {
+                candidates.push_back(pos);
+            }
+        }
+        if (candidates.empty()) {
+            for (int pos = 0; pos < q_size; ++pos) {
+                if (pos != active_queue_pos) candidates.push_back(pos);
+            }
+        }
+        if (candidates.empty()) return -1;
+
+        shuffle_prng_state = shuffle_prng_state * 1664525U + 1013904223U;
+        const int pick_idx = static_cast<int>(shuffle_prng_state % candidates.size());
+        pending_shuffle_next_pos = candidates[pick_idx];
+        return pending_shuffle_next_pos;
+    }
+
+    if (active_queue_pos + 1 < q_size) {
+        return active_queue_pos + 1;
+    }
+    if (repeat_mode == RepeatMode::All) {
+        return 0;
+    }
+    return -1;
+}
+
+void UiState::sync_standard_next_track_preload() {
+    if (!audio_engine) return;
+    audio_engine->set_gapless_enabled(gapless_playback);
+    audio_engine->set_standard_crossfade_sec(standard_crossfade_sec);
+
+    if (autodj_enabled || playback_status != PlaybackStatus::Playing) {
+        return;
+    }
+
+    // Standard continuity requires either Gapless Playback OR Standard Queue Crossfade > 0
+    const bool continuity_active = gapless_playback || (standard_crossfade_sec > 0.05f);
+    if (!continuity_active) {
+        if (preloaded_next_queue_pos != -1 || !preloaded_next_filepath.empty()) {
+            invalidate_standard_next_preload();
+        }
+        return;
+    }
+
+    if (audio_engine->is_standard_crossfade_active()) {
+        return;
+    }
+
+    const double dur = audio_engine->track_duration_sec();
+    const double rem = dur - elapsed_sec;
+    const double preload_window = std::max(15.0, static_cast<double>(standard_crossfade_sec) + 6.0);
+    if (dur <= 0.0 || rem > preload_window) {
+        return;
+    }
+
+    int target_qpos = -1;
+    const UiTrack* target_track = nullptr;
+
+    if (has_cached_active_track) {
+        if (repeat_mode == RepeatMode::One && !cached_active_track.filepath.empty()) {
+            target_qpos  = -2;
+            target_track = &cached_active_track;
+        }
+    } else {
+        target_qpos = peek_next_queue_pos();
+        if (target_qpos >= 0 && target_qpos < static_cast<int>(queue_track_indices.size())) {
+            int tidx = queue_track_indices[target_qpos];
+            if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size())) {
+                target_track = &all_tracks[tidx];
+            }
+        }
+    }
+
+    if (!target_track || target_track->filepath.empty()) {
+        if (preloaded_next_queue_pos != -1 || !preloaded_next_filepath.empty()) {
+            invalidate_standard_next_preload();
+        }
+        return;
+    }
+
+    if (preloaded_next_queue_pos == target_qpos &&
+        preloaded_next_filepath == target_track->filepath) {
+        return;
+    }
+
+    const bool prefer_album = !shuffle_enabled;
+    const float next_rg_db  = target_track->effective_replaygain_db(prefer_album);
+    if (audio_engine->preload_next_queue_track(target_track->filepath, next_rg_db)) {
+        preloaded_next_queue_pos = target_qpos;
+        preloaded_next_filepath  = target_track->filepath;
+    }
 }
 
 void UiState::record_shuffle_visit(int queue_pos) {
@@ -1797,6 +1966,9 @@ void UiState::load_active_queue_track(bool auto_play) {
     seek_preview_sec = 0.0f;
     autodj_prefetch_triggered = false;
     autodj_loaded_deck_b_id   = 0;
+    preloaded_next_queue_pos  = -1;
+    preloaded_next_filepath.clear();
+    pending_shuffle_next_pos  = -1;
 
     if (!queue_track_indices.empty()) {
         int qpos = std::clamp(active_queue_pos, 0, static_cast<int>(queue_track_indices.size()) - 1);
@@ -1808,6 +1980,8 @@ void UiState::load_active_queue_track(bool auto_play) {
 
     if (audio_engine) {
         const bool prefer_album = (!shuffle_enabled && !autodj_enabled);
+        audio_engine->set_gapless_enabled(gapless_playback);
+        audio_engine->set_standard_crossfade_sec(standard_crossfade_sec);
         audio_engine->set_replaygain_enabled(replaygain_enabled);
         audio_engine->set_deck_a_replaygain_db(cur->effective_replaygain_db(prefer_album));
 
@@ -1931,6 +2105,9 @@ void UiState::transport_stop() {
     marquee_scroll_sec = 0.0;
     seek_bar_dragging = false;
     seek_preview_sec = 0.0f;
+    preloaded_next_queue_pos = -1;
+    preloaded_next_filepath.clear();
+    pending_shuffle_next_pos = -1;
     if (audio_engine) {
         audio_engine->stop();
     }
@@ -1979,6 +2156,25 @@ void UiState::transport_prev() {
 }
 
 void UiState::transport_next() {
+    // Phase 11 AutoDJ Out-Cue Skip: instead of hard-cutting, seek Deck A cleanly to its
+    // scheduled out_cue and engage the planned T1-T4 transition into Deck B immediately.
+    if (autodj_enabled && autodj_pool_status.ready && audio_engine &&
+        !has_cached_active_track && playback_status != PlaybackStatus::Stopped) {
+        if (!autodj_telemetry.transition_active &&
+            (!autodj_planner.last_plan().valid || autodj_loaded_deck_b_id == 0 || !autodj_prefetch_triggered)) {
+            compute_autodj_next_plan(false, false);
+        }
+        if (audio_engine->skip_to_autodj_out_cue()) {
+            playback_status            = PlaybackStatus::Playing;
+            elapsed_sec                = audio_engine->playback_pos_sec();
+            autodj_telemetry           = audio_engine->autodj_telemetry();
+            autodj_transition_active   = autodj_telemetry.transition_active;
+            autodj_transition_progress = autodj_telemetry.transition_progress;
+            autodj_active_template     = autodj_telemetry.active_template;
+            return;
+        }
+    }
+
     if (queue_track_indices.empty()) {
         if (has_cached_active_track) {
             transport_stop();
@@ -2004,6 +2200,7 @@ void UiState::transport_next() {
         if (shuffle_history_cursor >= 0 &&
             shuffle_history_cursor + 1 < static_cast<int>(shuffle_history.size())) {
             shuffle_history_cursor++;
+            pending_shuffle_next_pos = -1;
             int next_pos = shuffle_history[shuffle_history_cursor];
             if (next_pos >= 0 && next_pos < static_cast<int>(queue_track_indices.size())) {
                 active_queue_pos = next_pos;
@@ -2013,34 +2210,44 @@ void UiState::transport_next() {
             }
         }
 
-        // 2. Otherwise pick an unvisited track from the current cycle (or any track != active_queue_pos)
+        // 2. Consume pre-selected next shuffle pos if available (keeps Gapless/Crossfade & Next aligned)
         const int q_size = static_cast<int>(queue_track_indices.size());
-        std::vector<int> candidates;
-        candidates.reserve(q_size);
+        if (pending_shuffle_next_pos >= 0 &&
+            pending_shuffle_next_pos < q_size &&
+            pending_shuffle_next_pos != active_queue_pos) {
+            active_queue_pos = pending_shuffle_next_pos;
+            pending_shuffle_next_pos = -1;
+            record_shuffle_visit(active_queue_pos);
+        } else {
+            // Otherwise pick an unvisited track from the current cycle (or any track != active_queue_pos)
+            std::vector<int> candidates;
+            candidates.reserve(q_size);
 
-        // Look at the last (q_size - 1) entries in shuffle_history to avoid repeating tracks prematurely
-        std::set<int> recent;
-        int lookback = std::min(static_cast<int>(shuffle_history.size()), q_size - 1);
-        for (int i = static_cast<int>(shuffle_history.size()) - lookback;
-             i < static_cast<int>(shuffle_history.size()); ++i) {
-            recent.insert(shuffle_history[i]);
-        }
-
-        for (int pos = 0; pos < q_size; ++pos) {
-            if (pos != active_queue_pos && recent.count(pos) == 0) {
-                candidates.push_back(pos);
+            // Look at the last (q_size - 1) entries in shuffle_history to avoid repeating tracks prematurely
+            std::set<int> recent;
+            int lookback = std::min(static_cast<int>(shuffle_history.size()), q_size - 1);
+            for (int i = static_cast<int>(shuffle_history.size()) - lookback;
+                 i < static_cast<int>(shuffle_history.size()); ++i) {
+                recent.insert(shuffle_history[i]);
             }
-        }
-        if (candidates.empty()) {
+
             for (int pos = 0; pos < q_size; ++pos) {
-                if (pos != active_queue_pos) candidates.push_back(pos);
+                if (pos != active_queue_pos && recent.count(pos) == 0) {
+                    candidates.push_back(pos);
+                }
             }
-        }
+            if (candidates.empty()) {
+                for (int pos = 0; pos < q_size; ++pos) {
+                    if (pos != active_queue_pos) candidates.push_back(pos);
+                }
+            }
 
-        shuffle_prng_state = shuffle_prng_state * 1664525U + 1013904223U;
-        int pick_idx = static_cast<int>(shuffle_prng_state % candidates.size());
-        active_queue_pos = candidates[pick_idx];
-        record_shuffle_visit(active_queue_pos);
+            shuffle_prng_state = shuffle_prng_state * 1664525U + 1013904223U;
+            int pick_idx = static_cast<int>(shuffle_prng_state % candidates.size());
+            active_queue_pos = candidates[pick_idx];
+            pending_shuffle_next_pos = -1;
+            record_shuffle_visit(active_queue_pos);
+        }
     } else if (active_queue_pos + 1 < static_cast<int>(queue_track_indices.size())) {
         active_queue_pos++;
     } else if (repeat_mode == RepeatMode::All) {
@@ -3594,6 +3801,8 @@ void UiState::save_session_to_db() {
     s.music_square_valence   = std::clamp(music_square_bias.target_valence, 0.0f, 1.0f);
     s.music_square_arousal   = std::clamp(music_square_bias.target_arousal, 0.0f, 1.0f);
     s.music_square_sharpness = std::clamp(music_square_bias.sharpness,      0.0f, 1.0f);
+    s.music_square_enabled   = music_square_bias.enabled;
+    s.standard_crossfade_sec = std::clamp(standard_crossfade_sec, 0.0f, 12.0f);
     s.full_vis_mode          = std::clamp(static_cast<int>(full_vis_mode), 0, 5);
     s.aero_tint_preset       = std::clamp(aero_tint_preset, 0, 4);
     s.aero_glass_opacity     = std::clamp(aero_glass_opacity, 0.25f, 0.90f);
@@ -3661,13 +3870,17 @@ void UiState::load_session_from_db() {
     audio_backend_idx  = std::clamp(s.audio_backend_idx, 0, 2);
     buffer_latency_ms  = std::clamp(s.buffer_latency_ms, 4, 40);
     gapless_playback   = s.gapless_playback;
+    standard_crossfade_sec = std::clamp(s.standard_crossfade_sec, 0.0f, 12.0f);
     replaygain_enabled = s.replaygain_enabled;
     close_to_tray      = s.close_to_tray;
     ui_scale_mode      = std::clamp(s.ui_scale_mode, 0, 5);
     autodj_source_idx  = std::clamp(s.autodj_source_idx, 0, 2);
+    music_square_bias.enabled        = s.music_square_enabled;
     music_square_bias.target_valence = std::clamp(s.music_square_valence,   0.0f, 1.0f);
     music_square_bias.target_arousal = std::clamp(s.music_square_arousal,   0.0f, 1.0f);
     music_square_bias.sharpness      = std::clamp(s.music_square_sharpness, 0.0f, 1.0f);
+    music_square_replan_pending      = false;
+    music_square_replan_timer        = 0.0;
     autodj_planner.set_music_square_bias(music_square_bias);
     table_column_mask  = (s.table_column_mask != 0)
                              ? ((s.table_column_mask & kAllTrackTableColMask) | (1ULL << COL_TITLE))
@@ -3749,6 +3962,8 @@ void UiState::load_session_from_db() {
     if (audio_engine) {
         audio_engine->set_volume_pan(volume_pct, pan_balance);
         audio_engine->set_replaygain_enabled(replaygain_enabled);
+        audio_engine->set_gapless_enabled(gapless_playback);
+        audio_engine->set_standard_crossfade_sec(standard_crossfade_sec);
     }
 
     // Restore queue (tracked by track_id + untracked lazily parsed from filepath only) & active track
@@ -3881,31 +4096,88 @@ void UiState::tick(double dt_sec) {
         reload_from_database();
     }
 
+    // Debounced Music Squares replan (Phase 11): avoids running Beam Search on every drag frame
+    if (music_square_replan_pending) {
+        music_square_replan_timer -= dt_sec;
+        if (music_square_replan_timer <= 0.0) {
+            music_square_replan_pending = false;
+            music_square_replan_timer   = 0.0;
+            if (autodj_pool_status.ready && !autodj_transition_active && !autodj_telemetry.transition_active) {
+                compute_autodj_next_plan(false, true);
+            }
+        }
+    }
+
     if (audio_engine) {
         audio_engine->set_volume_pan(volume_pct, pan_balance);
         audio_engine->set_autodj_enabled(autodj_enabled);
-        audio_engine->set_playing(playback_status == PlaybackStatus::Playing);
-        sync_active_replaygain();
+        audio_engine->set_gapless_enabled(gapless_playback);
+        audio_engine->set_standard_crossfade_sec(standard_crossfade_sec);
 
-        if (playback_status == PlaybackStatus::Playing) {
-            elapsed_sec = audio_engine->playback_pos_sec();
+        // 1. Handle seamless Standard Queue promotion (Sample-Accurate Gapless or Equal-Power Crossfade)
+        //    BEFORE calling set_playing() to prevent any EOF/state race with the DSP worker.
+        if (audio_engine->consume_queue_next_promoted()) {
+            const int promoted_qpos = preloaded_next_queue_pos;
+            preloaded_next_queue_pos = -1;
+            preloaded_next_filepath.clear();
 
-            // Per AutoDJ Spec Section 7: Trigger Planner & Pre-Fetcher as soon as Deck A
-            // passes 50% of its scheduled playback window
-            const UiTrack* cur = current_track();
-            double window_end = cur ? cur->duration_sec : audio_engine->track_duration_sec();
-            if (autodj_planner.last_plan().valid && autodj_planner.last_plan().command.out_cue.timestamp_sec > 1.0) {
-                window_end = autodj_planner.last_plan().command.out_cue.timestamp_sec;
-            }
-            if (autodj_enabled && autodj_pool_status.ready && !autodj_prefetch_triggered &&
-                !autodj_transition_active && !autodj_telemetry.transition_active &&
-                window_end > 1.0 && elapsed_sec >= 0.5 * window_end) {
-                autodj_prefetch_triggered = true;
-                compute_autodj_next_plan(false);
+            if (promoted_qpos == -2 && has_cached_active_track) {
+                elapsed_sec        = audio_engine->playback_pos_sec();
+                marquee_scroll_sec = 0.0;
+                seek_bar_dragging  = false;
+            } else if (promoted_qpos >= 0 && promoted_qpos < static_cast<int>(queue_track_indices.size())) {
+                if (shuffle_enabled && queue_track_indices.size() > 1 && repeat_mode != RepeatMode::One) {
+                    if (shuffle_history_cursor >= 0 &&
+                        shuffle_history_cursor + 1 < static_cast<int>(shuffle_history.size()) &&
+                        shuffle_history[shuffle_history_cursor + 1] == promoted_qpos) {
+                        shuffle_history_cursor++;
+                    } else {
+                        record_shuffle_visit(promoted_qpos);
+                    }
+                    pending_shuffle_next_pos = -1;
+                }
+                has_cached_active_track = false;
+                active_queue_pos        = promoted_qpos;
+                select_queue_pos(active_queue_pos, false, false);
+                elapsed_sec        = audio_engine->playback_pos_sec();
+                marquee_scroll_sec = 0.0;
+                seek_bar_dragging  = false;
+
+                int tidx = queue_track_indices[active_queue_pos];
+                if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size()) && all_tracks[tidx].in_library) {
+                    autodj_deck_a_track = tidx;
+                }
+
+                AudioStreamInfo sinfo = audio_engine->active_stream_info();
+                if (UiTrack* mut_cur = current_track_mut()) {
+                    mut_cur->sample_rate_hz = sinfo.sample_rate_hz;
+                    mut_cur->channels       = sinfo.channels;
+                    mut_cur->bitrate_kbps   = sinfo.bitrate_kbps;
+                    if (sinfo.duration_sec > 0.1) {
+                        mut_cur->duration_sec = sinfo.duration_sec;
+                    }
+                }
+
+                if (const UiTrack* promoted = current_track()) {
+                    LibraryScanner::extract_cover_art_rgba(
+                        promoted->filepath, cover_art_width, cover_art_height, cover_art_rgba, &cover_art_uri);
+                    cover_art_dirty = true;
+                    if (db_manager && promoted->in_library && promoted->track_id != 0) {
+                        db_manager->record_play_history(promoted->track_id, false);
+                        if (UiTrack* mut_cur = current_track_mut()) {
+                            mut_cur->play_count++;
+                            mut_cur->last_played_at = static_cast<int64_t>(std::time(nullptr));
+                        }
+                        history_records = db_manager->load_play_history(200);
+                    }
+                    if (promoted->in_library && promoted->track_id != 0 && autodj_pool_status.ready) {
+                        compute_autodj_next_plan(false, true);
+                    }
+                }
             }
         }
 
-        // Check if an automated AutoDJ transition (T1-T4) completed and promoted Deck B -> Deck A
+        // 2. Handle automated AutoDJ transition (T1-T4) completion (Deck B -> Deck A)
         if (audio_engine->consume_autodj_transition_completed() &&
             !all_tracks.empty() &&
             autodj_deck_b_track >= 0 &&
@@ -3914,6 +4186,7 @@ void UiState::tick(double dt_sec) {
             autodj_transition_active   = false;
             autodj_transition_progress = 0.0f;
             autodj_prefetch_triggered  = false;
+            autodj_loaded_deck_b_id    = 0;
 
             // Synchronize queue position with promoted track
             int found_qpos = -1;
@@ -3948,16 +4221,7 @@ void UiState::tick(double dt_sec) {
             compute_autodj_next_plan(true);
         }
 
-        autodj_telemetry = audio_engine->autodj_telemetry();
-        if (autodj_telemetry.transition_active) {
-            autodj_transition_active   = true;
-            autodj_transition_progress = autodj_telemetry.transition_progress;
-            autodj_active_template     = autodj_telemetry.active_template;
-        } else {
-            autodj_transition_active   = false;
-            autodj_transition_progress = 0.0f;
-        }
-
+        // 3. Handle true Deck A EOF (when non-gapless or final track in queue) BEFORE set_playing()
         if (audio_engine->consume_track_finished()) {
             if (has_cached_active_track) {
                 // Removed track was kept cached until EOF — stop cleanly now (unless Repeat One)
@@ -3995,6 +4259,42 @@ void UiState::tick(double dt_sec) {
             } else {
                 transport_next();
             }
+        }
+
+        audio_engine->set_playing(playback_status == PlaybackStatus::Playing);
+        sync_active_replaygain();
+
+        if (playback_status == PlaybackStatus::Playing) {
+            elapsed_sec = audio_engine->playback_pos_sec();
+
+            // Per AutoDJ Spec Section 7: Trigger Planner & Pre-Fetcher as soon as Deck A
+            // passes 50% of its scheduled playback window
+            const UiTrack* cur = current_track();
+            double window_end = cur ? cur->duration_sec : audio_engine->track_duration_sec();
+            if (autodj_planner.last_plan().valid && autodj_planner.last_plan().command.out_cue.timestamp_sec > 1.0) {
+                window_end = autodj_planner.last_plan().command.out_cue.timestamp_sec;
+            }
+            if (autodj_enabled && autodj_pool_status.ready && !autodj_prefetch_triggered &&
+                !autodj_transition_active && !autodj_telemetry.transition_active &&
+                window_end > 1.0 && elapsed_sec >= 0.5 * window_end) {
+                autodj_prefetch_triggered = true;
+                compute_autodj_next_plan(false);
+            }
+
+            // Standard Queue Continuity (non-AutoDJ): pre-load upcoming track for Gapless / Crossfade
+            if (!autodj_enabled) {
+                sync_standard_next_track_preload();
+            }
+        }
+
+        autodj_telemetry = audio_engine->autodj_telemetry();
+        if (autodj_telemetry.transition_active) {
+            autodj_transition_active   = true;
+            autodj_transition_progress = autodj_telemetry.transition_progress;
+            autodj_active_template     = autodj_telemetry.active_template;
+        } else {
+            autodj_transition_active   = false;
+            autodj_transition_progress = 0.0f;
         }
     } else {
         const UiTrack* cur = current_track();

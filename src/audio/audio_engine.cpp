@@ -125,6 +125,14 @@ void AudioEngine::shutdown() {
         std::lock_guard<std::mutex> lock(deck_mutex_);
         deck_a_.close();
         deck_b_.close();
+        queue_next_decoder_.close();
+        queue_next_filepath_.clear();
+        queue_next_ready_.store(false, std::memory_order_relaxed);
+        queue_next_promoted_.store(false, std::memory_order_relaxed);
+        std_xfade_active_.store(false, std::memory_order_relaxed);
+        std_xfade_elapsed_sec_ = 0.0;
+        std_xfade_dur_sec_     = 0.0;
+        deck_a_eof_draining_.store(false, std::memory_order_relaxed);
         autodj_mixer_.shutdown();
         fft_analyzer_.shutdown();
         xcm_spsc_free(&visualizer_ring_);
@@ -152,6 +160,14 @@ bool AudioEngine::load_track(const std::string& filepath,
 
     last_error_.clear();
     deck_a_filepath_ = filepath;
+    queue_next_decoder_.close();
+    queue_next_filepath_.clear();
+    queue_next_ready_.store(false, std::memory_order_release);
+    queue_next_promoted_.store(false, std::memory_order_release);
+    std_xfade_active_.store(false, std::memory_order_release);
+    std_xfade_elapsed_sec_ = 0.0;
+    std_xfade_dur_sec_     = 0.0;
+    deck_a_eof_draining_.store(false, std::memory_order_release);
     autodj_mixer_.reset();
     autodj_mixer_.set_deck_a_grid(nominal_bpm, {}, {});
     {
@@ -161,8 +177,8 @@ bool AudioEngine::load_track(const std::string& filepath,
     xcm_spsc_clear(&master_ring_);
     playback_pos_sec_.store(0.0, std::memory_order_relaxed);
     track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
-    track_finished_.store(false, std::memory_order_relaxed);
-    autodj_transition_completed_.store(false, std::memory_order_relaxed);
+    track_finished_.store(false, std::memory_order_release);
+    autodj_transition_completed_.store(false, std::memory_order_release);
     pending_stop_reset_.store(false, std::memory_order_relaxed);
     replaygain_snap_pending_.store(true, std::memory_order_release);
 
@@ -237,12 +253,102 @@ void AudioEngine::set_autodj_manual_override(TransitionTemplateId tpl, float pro
     cached_telemetry_ = autodj_mixer_.telemetry();
 }
 
+bool AudioEngine::skip_to_autodj_out_cue() {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    if (!autodj_enabled_.load(std::memory_order_relaxed) || !deck_a_.is_open() || !deck_b_.is_open()) {
+        return false;
+    }
+
+    bool promote_now = false;
+    if (!autodj_mixer_.skip_to_out_cue_and_engage(deck_a_, deck_b_, promote_now)) {
+        return false;
+    }
+
+    xcm_spsc_clear(&master_ring_);
+    deck_a_eof_draining_.store(false, std::memory_order_release);
+    track_finished_.store(false, std::memory_order_release);
+    pending_stop_reset_.store(false, std::memory_order_relaxed);
+
+    if (promote_now) {
+        deck_a_.close();
+        deck_a_ = std::move(deck_b_);
+        deck_a_filepath_ = std::move(deck_b_filepath_);
+        deck_b_filepath_.clear();
+        replaygain_deck_a_db_.store(replaygain_deck_b_db_.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+        autodj_mixer_.on_deck_b_promoted_to_a();
+        track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
+        playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
+        crossfade_pos_.store(0.0f, std::memory_order_relaxed);
+        crossfade_active_.store(false, std::memory_order_relaxed);
+        autodj_transition_completed_.store(true, std::memory_order_release);
+    } else {
+        playback_pos_sec_.store(autodj_mixer_.telemetry().deck_a_pos_sec, std::memory_order_relaxed);
+        // Smooth ~22 ms micro fade-in across the out_cue jump to prevent seek clicks
+        fade_gain_.store(0.0f, std::memory_order_relaxed);
+    }
+
+    {
+        std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+        cached_telemetry_ = autodj_mixer_.telemetry();
+    }
+
+    target_playing_.store(true, std::memory_order_release);
+    playing_.store(true, std::memory_order_release);
+    return true;
+}
+
+void AudioEngine::set_standard_crossfade_sec(float seconds) noexcept {
+    if (!std::isfinite(seconds)) seconds = 0.0f;
+    standard_crossfade_sec_.store(std::clamp(seconds, 0.0f, 12.0f), std::memory_order_relaxed);
+}
+
+bool AudioEngine::preload_next_queue_track(const std::string& filepath, float replaygain_db) {
+    if (filepath.empty()) {
+        clear_next_queue_track();
+        return false;
+    }
+
+    // Open & validate next track header outside deck_mutex_ so active playback DSP never stalls
+    TrackDecoder temp_decoder;
+    if (!temp_decoder.open(filepath, static_cast<uint32_t>(sample_rate_))) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    if (std_xfade_active_.load(std::memory_order_relaxed)) {
+        // Never swap out a preloaded track while an equal-power standard crossfade is actively reading it
+        return false;
+    }
+    queue_next_decoder_ = std::move(temp_decoder);
+    queue_next_filepath_ = filepath;
+    if (!std::isfinite(replaygain_db)) replaygain_db = 0.0f;
+    queue_next_rg_db_.store(std::clamp(replaygain_db, -24.0f, 18.0f), std::memory_order_relaxed);
+    queue_next_ready_.store(true, std::memory_order_release);
+    return true;
+}
+
+void AudioEngine::clear_next_queue_track() {
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    queue_next_decoder_.close();
+    queue_next_filepath_.clear();
+    queue_next_ready_.store(false, std::memory_order_release);
+    std_xfade_active_.store(false, std::memory_order_release);
+    std_xfade_elapsed_sec_ = 0.0;
+    std_xfade_dur_sec_     = 0.0;
+}
+
 AutoDjTelemetry AudioEngine::autodj_telemetry() const {
     std::lock_guard<std::mutex> tlock(telemetry_mutex_);
     return cached_telemetry_;
 }
 
 void AudioEngine::set_playing(bool play) {
+    if (play && (track_finished_.load(std::memory_order_acquire) ||
+                 deck_a_eof_draining_.load(std::memory_order_acquire))) {
+        // Never re-wake an already-exhausted EOF deck before UI loads the next track or seeks
+        return;
+    }
     bool prev_target = target_playing_.exchange(play, std::memory_order_acq_rel);
     if (play) {
         pending_stop_reset_.store(false, std::memory_order_relaxed);
@@ -256,6 +362,8 @@ void AudioEngine::set_playing(bool play) {
 void AudioEngine::stop() {
     target_playing_.store(false, std::memory_order_release);
     playback_pos_sec_.store(0.0, std::memory_order_relaxed);
+    deck_a_eof_draining_.store(false, std::memory_order_release);
+    track_finished_.store(false, std::memory_order_release);
 
     if (device_started_ && playing_.load(std::memory_order_relaxed) &&
         fade_gain_.load(std::memory_order_relaxed) > 0.01f) {
@@ -269,12 +377,29 @@ void AudioEngine::stop() {
     pending_stop_reset_.store(false, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(deck_mutex_);
     deck_a_.seek_to_second(0.0);
+    queue_next_decoder_.close();
+    queue_next_filepath_.clear();
+    queue_next_ready_.store(false, std::memory_order_release);
+    queue_next_promoted_.store(false, std::memory_order_release);
+    std_xfade_active_.store(false, std::memory_order_release);
+    std_xfade_elapsed_sec_ = 0.0;
+    std_xfade_dur_sec_     = 0.0;
     xcm_spsc_clear(&master_ring_);
 }
 
 void AudioEngine::seek(double position_sec) {
     std::lock_guard<std::mutex> lock(deck_mutex_);
     deck_a_.seek_to_second(position_sec);
+    deck_a_eof_draining_.store(false, std::memory_order_release);
+    track_finished_.store(false, std::memory_order_release);
+    if (std_xfade_active_.load(std::memory_order_relaxed)) {
+        std_xfade_active_.store(false, std::memory_order_release);
+        std_xfade_elapsed_sec_ = 0.0;
+        std_xfade_dur_sec_     = 0.0;
+        if (queue_next_decoder_.is_open()) {
+            queue_next_decoder_.seek_to_second(0.0);
+        }
+    }
     xcm_spsc_clear(&master_ring_);
     playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
 }
@@ -312,6 +437,14 @@ bool AudioEngine::suspend_file_if_open(const std::string& filepath, double& out_
     if (deck_b_.is_open() && deck_b_filepath_ == filepath) {
         deck_b_.close();
         deck_b_filepath_.clear();
+    }
+    if (queue_next_decoder_.is_open() && queue_next_filepath_ == filepath) {
+        queue_next_decoder_.close();
+        queue_next_filepath_.clear();
+        queue_next_ready_.store(false, std::memory_order_release);
+        std_xfade_active_.store(false, std::memory_order_release);
+        std_xfade_elapsed_sec_ = 0.0;
+        std_xfade_dur_sec_     = 0.0;
     }
     if (deck_a_.is_open() && deck_a_filepath_ == filepath) {
         out_pos_sec     = deck_a_.current_time_sec();
@@ -368,82 +501,232 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
             return 0;
         }
 
-        const bool adj_on   = autodj_enabled_.load(std::memory_order_relaxed);
-        const bool xfade_on = crossfade_active_.load(std::memory_order_relaxed);
+        const bool  adj_on      = autodj_enabled_.load(std::memory_order_relaxed);
+        const bool  xfade_on    = crossfade_active_.load(std::memory_order_relaxed);
+        const bool  gapless_on  = gapless_enabled_.load(std::memory_order_relaxed);
+        const float std_xf_sec  = standard_crossfade_sec_.load(std::memory_order_relaxed);
+        bool        rg_applied  = false;
+        AutoDjTelemetry cur_tel{};
 
-        // If legacy set_crossfade() was called directly without AutoDjMixer manual override, sync it
-        if (xfade_on && !adj_on) {
-            autodj_mixer_.set_manual_override(
-                autodj_mixer_.telemetry().active_template,
-                crossfade_pos_.load(std::memory_order_relaxed),
-                true
-            );
-        }
-
-        bool promote_deck_b = false;
-        got_a = autodj_mixer_.process_block(deck_a_, deck_b_, buf_a, n, adj_on || xfade_on, promote_deck_b);
-
-        if (promote_deck_b && deck_b_.is_open()) {
-            // Seamless Dual-Deck promotion: move Deck B (at its exact post-transition playback
-            // position) into Deck A and engage the 4-bar post-transition pitch/tempo recovery glide!
-            deck_a_.close();
-            deck_a_ = std::move(deck_b_);
-            deck_a_filepath_ = std::move(deck_b_filepath_);
-            deck_b_filepath_.clear();
-            replaygain_deck_a_db_.store(replaygain_deck_b_db_.load(std::memory_order_relaxed),
-                                        std::memory_order_relaxed);
-            autodj_mixer_.on_deck_b_promoted_to_a();
-            track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
-            playback_pos_sec_.store(autodj_mixer_.telemetry().deck_a_pos_sec, std::memory_order_relaxed);
-            crossfade_pos_.store(0.0f, std::memory_order_relaxed);
-            crossfade_active_.store(false, std::memory_order_relaxed);
-            autodj_transition_completed_.store(true, std::memory_order_release);
-        } else if (!pending_stop_reset_.load(std::memory_order_relaxed)) {
-            playback_pos_sec_.store(autodj_mixer_.telemetry().deck_a_pos_sec, std::memory_order_relaxed);
-        }
-
-        const AutoDjTelemetry cur_tel = autodj_mixer_.telemetry();
-        {
-            std::lock_guard<std::mutex> tlock(telemetry_mutex_);
-            cached_telemetry_ = cur_tel;
-        }
-
-        if (got_a == 0) {
+        auto finalize_eof_or_drain = [&]() -> size_t {
+            if (has_hw_device_.load(std::memory_order_relaxed) &&
+                xcm_spsc_available_read(&master_ring_) > 0) {
+                // Let the remaining ~185 ms already queued in master_ring_ finish playing cleanly
+                // before signalling track_finished_ to the UI thread.
+                deck_a_eof_draining_.store(true, std::memory_order_release);
+                return 0;
+            }
+            deck_a_eof_draining_.store(false, std::memory_order_release);
             track_finished_.store(true, std::memory_order_release);
             playing_.store(false, std::memory_order_release);
             target_playing_.store(false, std::memory_order_release);
             fade_gain_.store(0.0f, std::memory_order_relaxed);
             return 0;
+        };
+
+        auto promote_queue_next_to_a = [&]() {
+            deck_a_.close();
+            deck_a_ = std::move(queue_next_decoder_);
+            deck_a_filepath_ = std::move(queue_next_filepath_);
+            queue_next_filepath_.clear();
+            queue_next_ready_.store(false, std::memory_order_release);
+            replaygain_deck_a_db_.store(queue_next_rg_db_.load(std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+            autodj_mixer_.reset();
+            track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
+            playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
+            std_xfade_active_.store(false, std::memory_order_release);
+            std_xfade_elapsed_sec_ = 0.0;
+            std_xfade_dur_sec_     = 0.0;
+            deck_a_eof_draining_.store(false, std::memory_order_release);
+            queue_next_promoted_.store(true, std::memory_order_release);
+        };
+
+        if (adj_on || xfade_on || autodj_mixer_.is_post_glide_busy()) {
+            // AutoDJ / Manual Dual-Deck path — standard crossfade is strictly disabled here
+            if (std_xfade_active_.load(std::memory_order_relaxed)) {
+                std_xfade_active_.store(false, std::memory_order_release);
+                std_xfade_elapsed_sec_ = 0.0;
+                std_xfade_dur_sec_     = 0.0;
+            }
+
+            // If legacy set_crossfade() was called directly without AutoDjMixer manual override, sync it
+            if (xfade_on && !adj_on) {
+                autodj_mixer_.set_manual_override(
+                    autodj_mixer_.telemetry().active_template,
+                    crossfade_pos_.load(std::memory_order_relaxed),
+                    true
+                );
+            }
+
+            bool promote_deck_b = false;
+            got_a = autodj_mixer_.process_block(deck_a_, deck_b_, buf_a, n, adj_on || xfade_on, promote_deck_b);
+
+            if (promote_deck_b && deck_b_.is_open()) {
+                // Seamless Dual-Deck promotion: move Deck B (at its exact post-transition playback
+                // position) into Deck A and engage the 4-bar post-transition pitch/tempo recovery glide!
+                deck_a_.close();
+                deck_a_ = std::move(deck_b_);
+                deck_a_filepath_ = std::move(deck_b_filepath_);
+                deck_b_filepath_.clear();
+                replaygain_deck_a_db_.store(replaygain_deck_b_db_.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+                autodj_mixer_.on_deck_b_promoted_to_a();
+                track_duration_sec_.store(deck_a_.duration_sec(), std::memory_order_relaxed);
+                playback_pos_sec_.store(autodj_mixer_.telemetry().deck_a_pos_sec, std::memory_order_relaxed);
+                crossfade_pos_.store(0.0f, std::memory_order_relaxed);
+                crossfade_active_.store(false, std::memory_order_relaxed);
+                autodj_transition_completed_.store(true, std::memory_order_release);
+            } else if (!pending_stop_reset_.load(std::memory_order_relaxed)) {
+                playback_pos_sec_.store(autodj_mixer_.telemetry().deck_a_pos_sec, std::memory_order_relaxed);
+            }
+
+            cur_tel = autodj_mixer_.telemetry();
+            {
+                std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+                cached_telemetry_ = cur_tel;
+            }
+
+            if (got_a == 0) {
+                return finalize_eof_or_drain();
+            }
+        } else {
+            // Standard Queue Playback Continuity Path (non-AutoDJ):
+            //  1) Equal-power Standard Queue Crossfade (0.05..12.0 s)
+            //  2) Sample-Accurate Gapless Playback (zero-sample splice across Deck A EOF)
+            //  3) Clean non-gapless EOF with hardware buffer drain
+            const bool next_ready = queue_next_ready_.load(std::memory_order_acquire) &&
+                                    queue_next_decoder_.is_open();
+            const bool rg_on      = replaygain_enabled_.load(std::memory_order_relaxed);
+            const float rg_a_lin  = rg_on
+                                        ? std::pow(10.0f, std::clamp(replaygain_deck_a_db_.load(std::memory_order_relaxed), -24.0f, 18.0f) / 20.0f)
+                                        : 1.0f;
+            const float rg_b_lin  = rg_on
+                                        ? std::pow(10.0f, std::clamp(queue_next_rg_db_.load(std::memory_order_relaxed), -24.0f, 18.0f) / 20.0f)
+                                        : 1.0f;
+
+            // Check if standard equal-power queue crossfade should engage now
+            if (next_ready && !std_xfade_active_.load(std::memory_order_relaxed) && std_xf_sec > 0.05f) {
+                const double dur_a = deck_a_.duration_sec();
+                const double pos_a = deck_a_.current_time_sec();
+                const double rem_a = dur_a - pos_a;
+                const double dur_b = queue_next_decoder_.duration_sec();
+                const double max_safe_xf = std::max(0.10, std::min(dur_a, dur_b) * 0.45);
+                const double eff_xf = std::min<double>(static_cast<double>(std_xf_sec), max_safe_xf);
+                if (dur_a > 0.20 && rem_a <= eff_xf + 0.005) {
+                    std_xfade_dur_sec_     = std::max(0.08, std::min(eff_xf, std::max(0.08, rem_a)));
+                    std_xfade_elapsed_sec_ = 0.0;
+                    std_xfade_active_.store(true, std::memory_order_release);
+                }
+            }
+
+            if (std_xfade_active_.load(std::memory_order_relaxed) && next_ready) {
+                float buf_b[kMaxBlock * 2] = {0.0f};
+                const size_t ra = deck_a_.read_stereo_frames(buf_a, n);
+                const size_t rb = queue_next_decoder_.read_stereo_frames(buf_b, n);
+                got_a = std::max(ra, rb);
+
+                float p_end = 1.0f;
+                const double inv_sr = 1.0 / static_cast<double>(sample_rate_);
+                const double safe_dur = std::max(0.05, std_xfade_dur_sec_);
+                for (size_t i = 0; i < got_a; ++i) {
+                    const double t_i = std_xfade_elapsed_sec_ + static_cast<double>(i) * inv_sr;
+                    const float  p   = static_cast<float>(std::clamp(t_i / safe_dur, 0.0, 1.0));
+                    const float  ang = static_cast<float>(0.5 * M_PI) * p;
+                    const float  ga  = std::cos(ang) * rg_a_lin;
+                    const float  gb  = std::sin(ang) * rg_b_lin;
+                    buf_a[2 * i]     = buf_a[2 * i]     * ga + buf_b[2 * i]     * gb;
+                    buf_a[2 * i + 1] = buf_a[2 * i + 1] * ga + buf_b[2 * i + 1] * gb;
+                    p_end = p;
+                }
+                std_xfade_elapsed_sec_ += static_cast<double>(got_a) * inv_sr;
+                replaygain_smoothed_linear_.store(rg_a_lin * (1.0f - p_end) + rg_b_lin * p_end,
+                                                  std::memory_order_relaxed);
+                replaygain_snap_pending_.store(false, std::memory_order_relaxed);
+                rg_applied = true;
+
+                if (std_xfade_elapsed_sec_ >= std_xfade_dur_sec_ || ra == 0) {
+                    promote_queue_next_to_a();
+                } else if (!pending_stop_reset_.load(std::memory_order_relaxed)) {
+                    playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
+                }
+            } else {
+                // Normal single-deck read with true sample-accurate gapless splice on EOF
+                got_a = deck_a_.read_stereo_frames(buf_a, n);
+
+                if (got_a < n && next_ready && ((gapless_on && std_xf_sec <= 0.05f) || got_a == 0)) {
+                    // Exact 0-sample gapless handover (or fallback promotion if track duration metadata was short)
+                    const size_t first_part = got_a;
+                    promote_queue_next_to_a();
+                    const size_t rem = n - first_part;
+                    const size_t got_b = deck_a_.read_stereo_frames(&buf_a[first_part * 2], rem);
+                    got_a = first_part + got_b;
+
+                    // Apply click-free 1-pole ReplayGain smoothing across the Track A -> Track B sample seam
+                    float rg_lin = replaygain_smoothed_linear_.load(std::memory_order_relaxed);
+                    if (replaygain_snap_pending_.exchange(false, std::memory_order_acq_rel)) {
+                        rg_lin = rg_a_lin;
+                    }
+                    const float rg_alpha = 1.0f - std::exp(-1.0f / std::max(16.0f, 0.012f * sample_rate_));
+                    for (size_t i = 0; i < got_a; ++i) {
+                        const float tgt = (i < first_part) ? rg_a_lin : rg_b_lin;
+                        rg_lin += rg_alpha * (tgt - rg_lin);
+                        buf_a[2 * i]     *= rg_lin;
+                        buf_a[2 * i + 1] *= rg_lin;
+                    }
+                    replaygain_smoothed_linear_.store(rg_lin, std::memory_order_relaxed);
+                    rg_applied = true;
+                }
+
+                if (!pending_stop_reset_.load(std::memory_order_relaxed)) {
+                    playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+                cached_telemetry_.autodj_enabled      = false;
+                cached_telemetry_.transition_active   = false;
+                cached_telemetry_.transition_progress = 0.0f;
+                cached_telemetry_.deck_a_pos_sec      = playback_pos_sec_.load(std::memory_order_relaxed);
+                cur_tel = cached_telemetry_;
+            }
+
+            if (got_a == 0) {
+                return finalize_eof_or_drain();
+            }
         }
 
         // Master Bus 0: ReplayGain Loudness Normalization (click-free 12 ms 1-pole smoother)
-        float target_rg_db = 0.0f;
-        if (replaygain_enabled_.load(std::memory_order_relaxed)) {
-            const float rg_a = replaygain_deck_a_db_.load(std::memory_order_relaxed);
-            if (cur_tel.transition_active) {
-                const float rg_b = replaygain_deck_b_db_.load(std::memory_order_relaxed);
-                const float p    = std::clamp(cur_tel.transition_progress, 0.0f, 1.0f);
-                target_rg_db     = rg_a * (1.0f - p) + rg_b * p;
+        if (!rg_applied) {
+            float target_rg_db = 0.0f;
+            if (replaygain_enabled_.load(std::memory_order_relaxed)) {
+                const float rg_a = replaygain_deck_a_db_.load(std::memory_order_relaxed);
+                if (cur_tel.transition_active) {
+                    const float rg_b = replaygain_deck_b_db_.load(std::memory_order_relaxed);
+                    const float p    = std::clamp(cur_tel.transition_progress, 0.0f, 1.0f);
+                    target_rg_db     = rg_a * (1.0f - p) + rg_b * p;
+                } else {
+                    target_rg_db = rg_a;
+                }
+            }
+            const float target_rg_lin = std::pow(10.0f, std::clamp(target_rg_db, -24.0f, 18.0f) / 20.0f);
+            float rg_lin = replaygain_smoothed_linear_.load(std::memory_order_relaxed);
+            if (replaygain_snap_pending_.exchange(false, std::memory_order_acq_rel)) {
+                rg_lin = target_rg_lin;
+            }
+            const float rg_alpha = 1.0f - std::exp(-1.0f / std::max(16.0f, 0.012f * sample_rate_));
+            if (std::fabs(rg_lin - 1.0f) > 1e-5f || std::fabs(target_rg_lin - 1.0f) > 1e-5f) {
+                for (size_t i = 0; i < got_a; ++i) {
+                    rg_lin += rg_alpha * (target_rg_lin - rg_lin);
+                    buf_a[2 * i]     *= rg_lin;
+                    buf_a[2 * i + 1] *= rg_lin;
+                }
             } else {
-                target_rg_db = rg_a;
+                rg_lin = 1.0f;
             }
+            replaygain_smoothed_linear_.store(rg_lin, std::memory_order_relaxed);
         }
-        const float target_rg_lin = std::pow(10.0f, std::clamp(target_rg_db, -24.0f, 18.0f) / 20.0f);
-        float rg_lin = replaygain_smoothed_linear_.load(std::memory_order_relaxed);
-        if (replaygain_snap_pending_.exchange(false, std::memory_order_acq_rel)) {
-            rg_lin = target_rg_lin;
-        }
-        const float rg_alpha = 1.0f - std::exp(-1.0f / std::max(16.0f, 0.012f * sample_rate_));
-        if (std::fabs(rg_lin - 1.0f) > 1e-5f || std::fabs(target_rg_lin - 1.0f) > 1e-5f) {
-            for (size_t i = 0; i < got_a; ++i) {
-                rg_lin += rg_alpha * (target_rg_lin - rg_lin);
-                buf_a[2 * i]     *= rg_lin;
-                buf_a[2 * i + 1] *= rg_lin;
-            }
-        } else {
-            rg_lin = 1.0f;
-        }
-        replaygain_smoothed_linear_.store(rg_lin, std::memory_order_relaxed);
     }
 
     // Master Bus 1: 10-Band Cascaded Biquad Graphic Equalizer + Preamp
@@ -481,6 +764,12 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
         if (pending_stop_reset_.exchange(false, std::memory_order_acq_rel)) {
             std::lock_guard<std::mutex> lock(deck_mutex_);
             deck_a_.seek_to_second(0.0);
+            queue_next_decoder_.close();
+            queue_next_filepath_.clear();
+            queue_next_ready_.store(false, std::memory_order_release);
+            std_xfade_active_.store(false, std::memory_order_release);
+            std_xfade_elapsed_sec_ = 0.0;
+            std_xfade_dur_sec_     = 0.0;
             playback_pos_sec_.store(0.0, std::memory_order_relaxed);
         }
     }
@@ -501,6 +790,20 @@ void AudioEngine::dsp_worker_loop() {
     );
 
     while (worker_running_.load(std::memory_order_acquire)) {
+        if (deck_a_eof_draining_.load(std::memory_order_acquire)) {
+            if (!has_hw_device_.load(std::memory_order_relaxed) ||
+                xcm_spsc_available_read(&master_ring_) == 0) {
+                deck_a_eof_draining_.store(false, std::memory_order_release);
+                track_finished_.store(true, std::memory_order_release);
+                playing_.store(false, std::memory_order_release);
+                target_playing_.store(false, std::memory_order_release);
+                fade_gain_.store(0.0f, std::memory_order_relaxed);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            continue;
+        }
+
         if (!playing_.load(std::memory_order_relaxed) &&
             !target_playing_.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));

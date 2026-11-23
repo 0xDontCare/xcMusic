@@ -21,20 +21,25 @@ struct PlannerWeights {
 };
 
 /**
- * Music Squares 2D Absolute Fuzzy Bias Target (Phase 9).
+ * Music Squares 2D Fuzzy Bias Target (Phase 9, extended in Phase 11 with explicit On/Off
+ * toggle and Progressive Waypoint Pathfinding).
  *
  *  - Horizontal axis (valence): Passionate (0.0) <-> Joyful (1.0)
  *  - Vertical axis   (arousal): Calm (0.0)       <-> Exciting (1.0)
- *  - Sharpness       [0.0, 1.0]: 0.0 = Off/Neutral, 1.0 = Tight Gaussian focus (high gamma)
+ *  - Sharpness       [0.0, 1.0]: Controls Gaussian kernel focus (gamma) when enabled
+ *  - Enabled         bool: Explicit On/Off toggle separating neutral harmonic/BPM mixing
+ *                          (false) from mood-guided progressive pathfinding (true)
  *
- * Always evaluated strictly as an absolute target zone across the entire active Mix Pool
- * (never relative to the currently playing track) using a smooth Gaussian affinity penalty,
- * preventing premature pool exhaustion while continuously biasing selection.
+ * When enabled and the current track sits outside the focused target zone, the planner
+ * interpolates smooth intermediate waypoints over 2-4 transitions toward (target_valence,
+ * target_arousal), then continuously hovers/orbits inside the absolute target circle once
+ * reached using a bounded Gaussian affinity kernel that prevents premature pool exhaustion.
  */
 struct MusicSquareBias {
     float target_valence = 0.50f;
     float target_arousal = 0.50f;
     float sharpness      = 0.35f;
+    bool  enabled        = false;
 };
 
 struct PlannerTrackNode {
@@ -93,7 +98,11 @@ struct TransitionPlanResult {
     std::vector<uint64_t>          selected_beam_path; // [v_0, v_1, ..., v_D]
     std::vector<BeamPathCandidate> top_beam_paths;     // Up to W = 8 beam candidates
     MusicSquareBias                applied_bias{};
-    int                            transition_index = 0;
+    bool                           has_progressive_waypoint = false;
+    float                          waypoint_valence         = 0.50f;
+    float                          waypoint_arousal         = 0.50f;
+    int                            waypoint_steps_remaining = 0;
+    int                            transition_index         = 0;
 };
 
 /**
@@ -158,13 +167,27 @@ public:
     void record_track_played(uint64_t track_id);
 
     /**
-     * Computes smooth absolute Gaussian mood penalty for candidate (valence, arousal)
-     * relative to MusicSquareBias (target_valence, target_arousal, sharpness).
-     * Returns 0.0 when sharpness <= 0.0; never hard-excludes any track.
+     * Computes smooth Gaussian mood penalty for candidate (valence, arousal)
+     * relative to MusicSquareBias (target_valence, target_arousal, sharpness, enabled).
+     * Returns 0.0 when !bias.enabled or sharpness <= 0.0; never hard-excludes any track.
      */
     static float compute_mood_distance(float valence,
                                        float arousal,
                                        const MusicSquareBias& bias) noexcept;
+
+    /**
+     * Computes the progressive waypoint target for Beam Search hop `hop_d` (0-indexed)
+     * starting from the currently playing track's `(start_valence, start_arousal)`.
+     *  - If `!bias.enabled` or distance <= focused zone radius, targets `(target_valence, target_arousal)` directly.
+     *  - Otherwise interpolates linearly over 2..4 transitions toward the target circle.
+     * Returns the planned total step count `N_steps` (1 if already inside the zone, 2..4 while traveling).
+     */
+    static int compute_progressive_waypoint(float start_valence,
+                                            float start_arousal,
+                                            const MusicSquareBias& bias,
+                                            int hop_d,
+                                            float& out_wp_valence,
+                                            float& out_wp_arousal) noexcept;
 
     /**
      * Computes relative tempo distance delta and d_bpm per Section 5.1.
@@ -193,19 +216,22 @@ public:
 
     /**
      * Evaluates a specific (c_out, c_in) cue pair between Track A and Track B.
+     * When override_bias is non-null, evaluates mood affinity against that hop's progressive waypoint.
      */
     CuePairEvaluation evaluate_cue_pair(const PlannerTrackNode& track_a,
                                         const CuePoint& c_out,
                                         const PlannerTrackNode& track_b,
                                         const CuePoint& c_in,
-                                        int step_index = 0) const noexcept;
+                                        int step_index = 0,
+                                        const MusicSquareBias* override_bias = nullptr) const noexcept;
 
     /**
      * Selects the optimal (c_out, c_in) cue pair minimizing J_edge between Track A and Track B.
      */
     CuePairEvaluation select_best_cue_pair(const PlannerTrackNode& track_a,
                                            const PlannerTrackNode& track_b,
-                                           int step_index = 0) const noexcept;
+                                           int step_index = 0,
+                                           const MusicSquareBias* override_bias = nullptr) const noexcept;
 
     /**
      * Executes Depth-3, Width-8 Lookahead Beam Search from current_track_id,

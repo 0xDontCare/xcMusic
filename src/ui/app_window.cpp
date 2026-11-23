@@ -1696,7 +1696,11 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     if (ImGui::Button("Next", ImVec2(45.0f * s, 22.0f * s))) {
         state_.transport_next();
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Next Track (N / Ctrl+Right)");
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", state_.autodj_enabled
+                                    ? "Next Track — Skip to AutoDJ Out-Cue (N / Ctrl+Right)"
+                                    : "Next Track (N / Ctrl+Right)");
+    }
 
     ImGui::SameLine();
     if (ImGui::Button("Eject", ImVec2(45.0f * s, 22.0f * s))) {
@@ -2001,8 +2005,8 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
         ImGui::PopStyleVar(2);
 
     } else if (state_.top_deck_tab == TopDeckRightTab::Options) {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(5.0f * s, 3.0f * s));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * s, 2.0f * s));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(5.0f * s, std::round(2.0f * s)));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * s, std::round(1.0f * s)));
         static const char* kBackends[] = {"Out: PipeWire", "Out: PulseAudio", "Out: ALSA Direct"};
         ImGui::SetCursorPosX(7.0f * s);
         ImGui::SetNextItemWidth(width - 14.0f * s);
@@ -2024,8 +2028,39 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
         ImGui::SetNextItemWidth(width - 14.0f * s);
         ImGui::Combo("##UIScaleMode", &state_.ui_scale_mode, kScaleModes, 6);
 
+        // Standard Queue Crossfade (0..12s, active exclusively outside AutoDJ mode)
         ImGui::SetCursorPosX(7.0f * s);
-        ImGui::Checkbox("Gapless", &state_.gapless_playback);
+        ImGui::SetNextItemWidth(width - 14.0f * s);
+        ImGui::BeginDisabled(state_.autodj_enabled);
+        const char* xfade_fmt = (state_.standard_crossfade_sec < 0.05f)
+                                    ? "Crossfade: Off"
+                                    : "Crossfade: %.1f s";
+        if (ImGui::SliderFloat("##StdCrossfade", &state_.standard_crossfade_sec, 0.0f, 12.0f, xfade_fmt)) {
+            if (state_.standard_crossfade_sec < 0.05f) {
+                state_.standard_crossfade_sec = 0.0f;
+            }
+            if (state_.audio_engine) {
+                state_.audio_engine->set_standard_crossfade_sec(state_.standard_crossfade_sec);
+            }
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (state_.autodj_enabled) {
+                ImGui::SetTooltip("Queue Crossfade is bypassed while AutoDJ is enabled\n(AutoDJ manages beat-matched T1-T4 transitions).");
+            } else {
+                ImGui::SetTooltip("Smooth equal-power crossfade duration across standard queue track boundaries\n(0.0 s = Off; uses sample-accurate Gapless Playback when Gapless is enabled).");
+            }
+        }
+
+        ImGui::SetCursorPosX(7.0f * s);
+        if (ImGui::Checkbox("Gapless", &state_.gapless_playback)) {
+            if (state_.audio_engine) {
+                state_.audio_engine->set_gapless_enabled(state_.gapless_playback);
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Sample-accurate gapless playback across standard queue tracks\n(active outside AutoDJ when Crossfade is Off).");
+        }
         ImGui::SameLine(0.0f, 8.0f * s);
         ImGui::Checkbox("ReplayGain", &state_.replaygain_enabled);
         ImGui::SetCursorPosX(7.0f * s);
@@ -3886,21 +3921,42 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     dl->AddText(ImVec2(ms_min.x + ms_in_pad, ms_min.y + std::round(7.0f * s)),
                 pal.text_primary, "Music Squares — Mood Bias");
 
-    // Quick [Center] & [Off] buttons in top-right of Music Squares card
+    // Explicit [ON]/[OFF] toggle & [Center] buttons in top-right of Music Squares card (Phase 11)
     const float small_btn_h = std::round(19.0f * s);
-    const float off_btn_w   = std::round(36.0f * s);
+    const float tog_btn_w   = std::round(44.0f * s);
     const float ctr_btn_w   = std::round(50.0f * s);
-    ImGui::SetCursorPos(ImVec2((ms_max.x - p0.x) - ms_in_pad - off_btn_w - ctr_btn_w - 4.0f * s,
+    ImGui::SetCursorPos(ImVec2((ms_max.x - p0.x) - ms_in_pad - tog_btn_w - ctr_btn_w - 4.0f * s,
                                (ms_min.y - p0.y) + std::round(5.0f * s)));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * s, 1.0f * s));
     if (ImGui::Button("Center##MSCenter", ImVec2(ctr_btn_w, small_btn_h))) {
-        state_.set_music_square_bias(0.50f, 0.50f, std::max(0.35f, state_.music_square_bias.sharpness));
+        state_.set_music_square_bias(true, 0.50f, 0.50f,
+                                     std::max(0.35f, state_.music_square_bias.sharpness),
+                                     true);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Center target at Balanced (0.50, 0.50) and enable Music Squares");
     }
     ImGui::SameLine(0.0f, 4.0f * s);
-    if (ImGui::Button("Off##MSOff", ImVec2(off_btn_w, small_btn_h))) {
-        state_.set_music_square_bias(state_.music_square_bias.target_valence,
+    const bool ms_enabled = state_.music_square_bias.enabled;
+    if (ms_enabled) {
+        ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(10, 14, 20, 255));
+    }
+    if (ImGui::Button(ms_enabled ? "ON##MSToggle" : "OFF##MSToggle", ImVec2(tog_btn_w, small_btn_h))) {
+        const float next_sharp = std::max(0.15f, state_.music_square_bias.sharpness);
+        state_.set_music_square_bias(!ms_enabled,
+                                     state_.music_square_bias.target_valence,
                                      state_.music_square_bias.target_arousal,
-                                     0.0f);
+                                     next_sharp,
+                                     true);
+    }
+    if (ms_enabled) {
+        ImGui::PopStyleColor(2);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", ms_enabled
+                                    ? "Music Squares ON — progressive mood-guided pathfinding active.\nClick to switch to neutral harmonic/BPM mixing."
+                                    : "Music Squares OFF — neutral harmonic/BPM mixing only.\nClick to enable progressive mood-guided selection.");
     }
     ImGui::PopStyleVar();
 
@@ -3938,10 +3994,11 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     const float sq_mid_x = (sq_min.x + sq_max.x) * 0.5f;
     const float sq_mid_y = (sq_min.y + sq_max.y) * 0.5f;
 
-    dl->AddRectFilled(sq_min, ImVec2(sq_mid_x, sq_mid_y), scale_alpha(pal.vis_peak,         0.08f)); // Exciting/Passionate
-    dl->AddRectFilled(ImVec2(sq_mid_x, sq_min.y), ImVec2(sq_max.x, sq_mid_y), scale_alpha(pal.accent_primary,   0.08f)); // Exciting/Joyful
-    dl->AddRectFilled(ImVec2(sq_min.x, sq_mid_y), ImVec2(sq_mid_x, sq_max.y), scale_alpha(pal.vis_bar_low,      0.08f)); // Calm/Passionate
-    dl->AddRectFilled(ImVec2(sq_mid_x, sq_mid_y), sq_max,                     scale_alpha(pal.accent_secondary, 0.08f)); // Calm/Joyful
+    const float quad_alpha = ms_enabled ? 0.09f : 0.04f;
+    dl->AddRectFilled(sq_min, ImVec2(sq_mid_x, sq_mid_y), scale_alpha(pal.vis_peak,         quad_alpha)); // Exciting/Passionate
+    dl->AddRectFilled(ImVec2(sq_mid_x, sq_min.y), ImVec2(sq_max.x, sq_mid_y), scale_alpha(pal.accent_primary,   quad_alpha)); // Exciting/Joyful
+    dl->AddRectFilled(ImVec2(sq_min.x, sq_mid_y), ImVec2(sq_mid_x, sq_max.y), scale_alpha(pal.vis_bar_low,      quad_alpha)); // Calm/Passionate
+    dl->AddRectFilled(ImVec2(sq_mid_x, sq_mid_y), sq_max,                     scale_alpha(pal.accent_secondary, quad_alpha)); // Calm/Joyful
 
     dl->AddLine(ImVec2(sq_mid_x, sq_min.y), ImVec2(sq_mid_x, sq_max.y), scale_alpha(pal.border_subtle, 0.65f), 1.0f);
     dl->AddLine(ImVec2(sq_min.x, sq_mid_y), ImVec2(sq_max.x, sq_mid_y), scale_alpha(pal.border_subtle, 0.65f), 1.0f);
@@ -3950,8 +4007,8 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     const ImVec2 tgt_pt(sq_min.x + bias.target_valence * sq_size,
                         sq_max.y - bias.target_arousal * sq_size);
 
-    // Visualize Gaussian Kernel Affinity Halo (gamma = 0.5 + 11.5 * sharpness^2 -> sigma = 1/sqrt(2*gamma))
-    if (bias.sharpness > 0.005f) {
+    // Visualize Gaussian Kernel Affinity Halo when Music Squares is ON
+    if (bias.enabled && bias.sharpness > 0.005f) {
         const float gamma    = 0.5f + 11.5f * bias.sharpness * bias.sharpness;
         const float sigma    = 1.0f / std::sqrt(2.0f * gamma);
         const float r1_px    = sigma * sq_size;
@@ -3962,9 +4019,31 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
         dl->AddCircle(tgt_pt, r2_px, scale_alpha(pal.accent_primary, 0.25f), 40, 1.0f);
     }
 
-    // Plot Analyzed Mix Pool Tracks as Dots inside the Music Square
+    // Draw Progressive Waypoint Journey Guide (Deck A -> Hop-0 Waypoint -> Target Circle)
     const uint64_t deck_a_id = ptr_a ? ptr_a->track_id : 0;
     const uint64_t deck_b_id = (last_plan.valid) ? last_plan.command.incoming_track_id : (ptr_b ? ptr_b->track_id : 0);
+    if (bias.enabled && deck_a_id != 0) {
+        if (const PlannerTrackNode* node_a_sq = state_.autodj_planner.find_node(deck_a_id)) {
+            const ImVec2 pt_a(sq_min.x + std::clamp(node_a_sq->valence, 0.0f, 1.0f) * sq_size,
+                              sq_max.y - std::clamp(node_a_sq->arousal, 0.0f, 1.0f) * sq_size);
+            float wp0_v = bias.target_valence;
+            float wp0_a = bias.target_arousal;
+            const int n_steps = AutoDjPlanner::compute_progressive_waypoint(
+                node_a_sq->valence, node_a_sq->arousal, bias, 0, wp0_v, wp0_a);
+            if (n_steps >= 2) {
+                const ImVec2 wp_pt(sq_min.x + wp0_v * sq_size, sq_max.y - wp0_a * sq_size);
+                dl->AddLine(pt_a, tgt_pt, scale_alpha(pal.accent_secondary, 0.42f), 1.2f);
+                const float dm = 4.2f * s;
+                dl->AddQuadFilled(ImVec2(wp_pt.x, wp_pt.y - dm),
+                                  ImVec2(wp_pt.x + dm, wp_pt.y),
+                                  ImVec2(wp_pt.x, wp_pt.y + dm),
+                                  ImVec2(wp_pt.x - dm, wp_pt.y),
+                                  scale_alpha(pal.accent_secondary, 0.78f));
+            }
+        }
+    }
+
+    // Plot Analyzed Mix Pool Tracks as Dots inside the Music Square
     const PlannerTrackNode* hovered_node = nullptr;
     float hovered_dist_sq = (8.0f * s) * (8.0f * s);
     const ImVec2 mouse_pos = ImGui::GetMousePos();
@@ -3995,9 +4074,9 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     }
 
     // Draw Target Crosshair & Handle
-    const ImU32 cross_col = (bias.sharpness > 0.005f)
+    const ImU32 cross_col = (bias.enabled && bias.sharpness > 0.005f)
                                 ? pal.accent_primary
-                                : scale_alpha(pal.text_secondary, 0.55f);
+                                : scale_alpha(pal.text_secondary, 0.45f);
     const float arm = std::round(8.0f * s);
     dl->AddLine(ImVec2(tgt_pt.x - arm, tgt_pt.y), ImVec2(tgt_pt.x + arm, tgt_pt.y), cross_col, 1.5f);
     dl->AddLine(ImVec2(tgt_pt.x, tgt_pt.y - arm), ImVec2(tgt_pt.x, tgt_pt.y + arm), cross_col, 1.5f);
@@ -4006,17 +4085,31 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     dl->PopClipRect();
     dl->AddRect(sq_min, sq_max, pal.border_strong, 0.0f, 0, 1.0f);
 
-    // Interactive InvisibleButton overlay for click/drag selection inside the Music Square
+    // Interactive InvisibleButton overlay for smooth zero-CPU drag selection inside the Music Square.
+    // Visual target updates immediately at full FPS; Beam Search replan is debounced/deferred to release!
     ImGui::SetCursorPos(ImVec2(sq_min.x - p0.x, sq_min.y - p0.y));
     ImGui::InvisibleButton("##MusicSquarePad", ImVec2(sq_size, sq_size));
     if (ImGui::IsItemActive() && sq_size > 1.0f) {
         const float new_val = std::clamp((mouse_pos.x - sq_min.x) / sq_size, 0.0f, 1.0f);
         const float new_aro = std::clamp((sq_max.y - mouse_pos.y) / sq_size, 0.0f, 1.0f);
-        const float new_shp = (bias.sharpness < 0.05f && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
-                                  ? 0.35f
-                                  : bias.sharpness;
-        state_.set_music_square_bias(new_val, new_aro, new_shp);
-    } else if (ImGui::IsItemHovered() && hovered_node) {
+        const float new_shp = (bias.sharpness < 0.05f) ? 0.35f : bias.sharpness;
+        const bool  changed = (!bias.enabled ||
+                               std::fabs(new_val - bias.target_valence) > 1e-4f ||
+                               std::fabs(new_aro - bias.target_arousal) > 1e-4f);
+        if (changed) {
+            state_.set_music_square_bias(true, new_val, new_aro, new_shp, false);
+        }
+    }
+    if (ImGui::IsItemDeactivated()) {
+        // Commit Beam Search immediately upon releasing mouse button after click/drag
+        if (state_.music_square_replan_pending) {
+            state_.set_music_square_bias(state_.music_square_bias.enabled,
+                                         state_.music_square_bias.target_valence,
+                                         state_.music_square_bias.target_arousal,
+                                         state_.music_square_bias.sharpness,
+                                         true);
+        }
+    } else if (!ImGui::IsItemActive() && ImGui::IsItemHovered() && hovered_node) {
         ImGui::SetTooltip("%s — %s\n%.1f BPM | %s | %s",
                           hovered_node->artist.c_str(),
                           hovered_node->title.c_str(),
@@ -4025,28 +4118,39 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
                           AutoDjPlanner::mood_quadrant_label(hovered_node->valence, hovered_node->arousal));
     }
 
-    // Bias Sharpness Slider below Music Square
+    // Bias Sharpness Slider below Music Square (jitter-free float % format + deferred replan on release)
     ImGui::SetCursorPos(ImVec2(ms_in_pad, (ms_max.y - p0.y) - std::round(26.0f * s)));
-    float sharpness_ui = state_.music_square_bias.sharpness;
-    char sharp_fmt[64];
-    if (sharpness_ui <= 0.005f) {
-        std::snprintf(sharp_fmt, sizeof(sharp_fmt), "Bias Sharpness: Off (Neutral)");
-    } else {
-        const char* strength = (sharpness_ui < 0.30f) ? "Wide"
-                               : ((sharpness_ui < 0.65f) ? "Balanced" : "Focused");
-        std::snprintf(sharp_fmt, sizeof(sharp_fmt), "Bias Sharpness: %.0f%% (%s)",
-                      sharpness_ui * 100.0f, strength);
-    }
+    float sharp_pct = std::clamp(state_.music_square_bias.sharpness * 100.0f, 5.0f, 100.0f);
     ImGui::SetNextItemWidth((ms_max.x - ms_min.x) - ms_in_pad * 2.0f);
-    if (ImGui::SliderFloat("##BiasSharpness", &sharpness_ui, 0.0f, 1.0f, sharp_fmt)) {
-        state_.set_music_square_bias(state_.music_square_bias.target_valence,
+    ImGui::BeginDisabled(!state_.music_square_bias.enabled);
+    if (ImGui::SliderFloat("##BiasSharpness", &sharp_pct, 5.0f, 100.0f,
+                           state_.music_square_bias.enabled ? "Sharpness: %.0f%%" : "Sharpness: Off (Neutral)")) {
+        state_.set_music_square_bias(true,
+                                     state_.music_square_bias.target_valence,
                                      state_.music_square_bias.target_arousal,
-                                     sharpness_ui);
+                                     std::clamp(sharp_pct * 0.01f, 0.05f, 1.0f),
+                                     false);
     }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Controls how tightly AutoDJ favors tracks near your Music Square target (%s)\nrelative to harmonic and tempo compatibility.",
-                          AutoDjPlanner::mood_quadrant_label(state_.music_square_bias.target_valence,
-                                                             state_.music_square_bias.target_arousal));
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        state_.set_music_square_bias(true,
+                                     state_.music_square_bias.target_valence,
+                                     state_.music_square_bias.target_arousal,
+                                     std::clamp(sharp_pct * 0.01f, 0.05f, 1.0f),
+                                     true);
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (!state_.music_square_bias.enabled) {
+            ImGui::SetTooltip("Music Squares is OFF (neutral harmonic/BPM mixing).\nClick [OFF] or inside the square to enable mood-guided pathfinding.");
+        } else {
+            const char* strength = (state_.music_square_bias.sharpness < 0.30f) ? "Wide"
+                                   : ((state_.music_square_bias.sharpness < 0.65f) ? "Balanced" : "Focused");
+            ImGui::SetTooltip("Kernel Focus: %s (%.0f%%) around %s.\nHigher sharpness tightens selection around progressive waypoints and the target zone.",
+                              strength,
+                              sharp_pct,
+                              AutoDjPlanner::mood_quadrant_label(state_.music_square_bias.target_valence,
+                                                                 state_.music_square_bias.target_arousal));
+        }
     }
 
     // ---- Bottom Right: Upcoming & Candidate Tracks Musical Table ----
@@ -4059,12 +4163,18 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     dl->AddText(ImVec2(up_min.x + up_in_pad, up_min.y + std::round(7.0f * s)),
                 pal.text_primary, "Upcoming & Candidate Tracks");
 
-    char target_summary[96];
-    if (state_.music_square_bias.sharpness <= 0.005f) {
+    char target_summary[112];
+    if (!state_.music_square_bias.enabled || state_.music_square_bias.sharpness <= 0.005f) {
         std::snprintf(target_summary, sizeof(target_summary), "Mood Bias: Off  |  Pool: %zu",
                       pool.ready_graph_nodes);
+    } else if (last_plan.valid && last_plan.has_progressive_waypoint && last_plan.waypoint_steps_remaining >= 2) {
+        std::snprintf(target_summary, sizeof(target_summary), "Mood: %s (~%d steps)  |  Pool: %zu",
+                      AutoDjPlanner::mood_quadrant_label(state_.music_square_bias.target_valence,
+                                                         state_.music_square_bias.target_arousal),
+                      last_plan.waypoint_steps_remaining,
+                      pool.ready_graph_nodes);
     } else {
-        std::snprintf(target_summary, sizeof(target_summary), "Mood Target: %s  |  Pool: %zu",
+        std::snprintf(target_summary, sizeof(target_summary), "Mood: %s (Zone)  |  Pool: %zu",
                       AutoDjPlanner::mood_quadrant_label(state_.music_square_bias.target_valence,
                                                          state_.music_square_bias.target_arousal),
                       pool.ready_graph_nodes);
