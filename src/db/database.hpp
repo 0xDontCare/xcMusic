@@ -63,16 +63,24 @@ struct DbTableLayout {
     static bool deserialize(const std::string& text, DbTableLayout& out_layout);
 };
 
+// Current MIR analysis schema/feature version (v4: multi-band waveform_blob + continuous arousal/valence)
+inline constexpr int    kCurrentMirVersion = 4;
+inline constexpr size_t kMirWaveformBins   = 160; // 160 temporal bins x 3 bands (Low, Mid, High) = 480 bytes
+
 struct MirTrackAnalysis {
     uint64_t              track_id       = 0;
     int                   status         = 0; // 0=PENDING, 1=DONE, 2=FAILED
+    int                   mir_version    = 0; // Per-track MIR version freshness (fresh when >= kCurrentMirVersion)
     float                 nominal_bpm    = 120.0f;
     uint8_t               camelot_key    = 7; // 0..23
     float                 global_energy  = 0.70f;
     float                 vocal_activity = 0.25f;
-    std::vector<double>   beat_timestamps;    // Length = num_beats
-    std::vector<uint8_t>  is_downbeat;        // Length = num_beats (1 if Bar Beat 1)
-    std::vector<CuePoint> cues;               // Up to 16 candidate entry/exit keypoints
+    float                 arousal        = 0.50f; // Continuous [0.0, 1.0]: Calm <-> Exciting
+    float                 valence        = 0.50f; // Continuous [0.0, 1.0]: Passionate <-> Joyful
+    std::vector<double>   beat_timestamps;        // Length = num_beats
+    std::vector<uint8_t>  is_downbeat;            // Length = num_beats (1 if Bar Beat 1)
+    std::vector<uint8_t>  waveform_rgb;           // Length = kMirWaveformBins * 3 (Low, Mid, High u8 per bin)
+    std::vector<CuePoint> cues;                   // Up to 16 candidate entry/exit keypoints
 };
 
 struct DbTrackRecord {
@@ -112,11 +120,14 @@ struct DbTrackRecord {
 
     // AutoDJ analysis descriptors (joined from autodj_analysis & autodj_cues)
     int         mir_status      = 0;      // 0=PENDING, 1=DONE, 2=FAILED
+    int         mir_version     = 0;      // Per-track MIR version freshness
     float       mir_bpm         = 0.0f;   // Raw MIR-estimated BPM from autodj_analysis
     float       nominal_bpm     = 120.0f; // Effective BPM (authoritative tag_bpm > 0 ? tag_bpm : mir_bpm)
     uint8_t     camelot_key     = 7;      // 0..23
     float       global_energy   = 0.70f;
     float       vocal_activity  = 0.25f;
+    float       arousal         = 0.50f;  // Continuous [0.0, 1.0]: Calm <-> Exciting
+    float       valence         = 0.50f;  // Continuous [0.0, 1.0]: Passionate <-> Joyful
     uint32_t    num_beats       = 0;
 };
 
@@ -186,6 +197,10 @@ struct DbSessionState {
     std::string                      tracks_table_layout;      // Serialized DbTableLayout for Local Media Tracks
     std::string                      artists_table_layout;     // Serialized DbTableLayout for Local Media Artists
     std::string                      albums_table_layout;      // Serialized DbTableLayout for Local Media Albums
+    int                              autodj_source_idx       = 0;     // 0=Current Queue, 1=Entire Library, 2=Active Filter View
+    float                            music_square_valence    = 0.50f; // [0.0, 1.0] Passionate <-> Joyful
+    float                            music_square_arousal    = 0.50f; // [0.0, 1.0] Calm <-> Exciting
+    float                            music_square_sharpness  = 0.35f; // [0.0, 1.0] Bias sharpness (0 = off/neutral)
     std::vector<uint64_t>            queue_track_ids;          // Legacy tracked-only queue IDs
     std::vector<DbSessionQueueItem>  queue_items;              // Tracked (track_id) + untracked (filepath only) queue items
 };
@@ -229,8 +244,10 @@ public:
     bool clear_track_metadata_override(uint64_t track_id, uint32_t clear_mask = 0xFFFFFFFFu);
     bool update_track_after_file_write(const DbTrackRecord& updated_rec, uint32_t clear_override_mask = 0xFFFFFFFFu);
 
-    // AutoDJ MIR Analysis & Structural Cues Persistence (Phase 5)
+    // AutoDJ MIR Analysis & Structural Cues Persistence (Phase 5 & Phase 9)
     std::vector<DbTrackRecord> load_pending_mir_tracks(bool include_failed = false);
+    std::vector<DbTrackRecord> load_mir_tracks_by_ids(const std::vector<uint64_t>& track_ids,
+                                                      bool only_stale_or_pending = true);
     bool save_mir_analysis(const MirTrackAnalysis& analysis);
     bool save_mir_analysis_batch(const std::vector<MirTrackAnalysis>& batch);
     bool mark_mir_analysis_failed(uint64_t track_id);

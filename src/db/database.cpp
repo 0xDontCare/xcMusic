@@ -125,6 +125,10 @@ void hydrate_track_row_from_stmt(sqlite3_stmt* stmt, DbTrackRecord& r) {
         }
     }
 
+    r.mir_version     = sqlite3_column_int(stmt, 52);
+    r.arousal         = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 53), 0.0, 1.0));
+    r.valence         = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 54), 0.0, 1.0));
+
     // Authoritative BPM precedence: populated tag_bpm (file tag or DB override) overrides MIR nominal_bpm
     if (r.tag_bpm > 0.0f) {
         r.nominal_bpm = r.tag_bpm;
@@ -159,7 +163,10 @@ static constexpr const char* kSelectTrackFullColumnsSql = R"SQL(
         COALESCE(o.composer, ''), COALESCE(o.publisher, ''), COALESCE(o.comment, ''),
         COALESCE(o.year, 0), COALESCE(o.track_num, 0), COALESCE(o.disc_num, 1),
         COALESCE(o.tag_bpm, 0.0), COALESCE(o.camelot_key, 7),
-        o.album_gain_db, o.track_gain_db
+        o.album_gain_db, o.track_gain_db,
+        COALESCE(a.mir_version, 0),
+        COALESCE(a.arousal, 0.5),
+        COALESCE(a.valence, 0.5)
     FROM tracks t
     LEFT JOIN autodj_analysis a ON a.track_id = t.track_id
     LEFT JOIN track_metadata_overrides o ON o.track_id = t.track_id
@@ -362,7 +369,10 @@ bool DatabaseManager::initialize_schema() {
             global_energy   REAL NOT NULL DEFAULT 0.0,
             num_beats       INTEGER NOT NULL DEFAULT 0,
             beats_blob      BLOB,
-            mir_version     INTEGER NOT NULL DEFAULT 3
+            mir_version     INTEGER NOT NULL DEFAULT 0,
+            waveform_blob   BLOB,
+            arousal         REAL NOT NULL DEFAULT 0.5,
+            valence         REAL NOT NULL DEFAULT 0.5
         );
 
         CREATE TABLE IF NOT EXISTS autodj_cues (
@@ -439,9 +449,13 @@ bool DatabaseManager::initialize_schema() {
             close_to_tray        INTEGER NOT NULL DEFAULT 0,
             ui_scale_mode        INTEGER NOT NULL DEFAULT 0,
             table_column_mask    INTEGER NOT NULL DEFAULT 0,
-            tracks_table_layout  TEXT NOT NULL DEFAULT '',
-            artists_table_layout TEXT NOT NULL DEFAULT '',
-            albums_table_layout  TEXT NOT NULL DEFAULT ''
+            tracks_table_layout    TEXT NOT NULL DEFAULT '',
+            artists_table_layout   TEXT NOT NULL DEFAULT '',
+            albums_table_layout    TEXT NOT NULL DEFAULT '',
+            autodj_source_idx      INTEGER NOT NULL DEFAULT 0,
+            music_square_valence   REAL NOT NULL DEFAULT 0.5,
+            music_square_arousal   REAL NOT NULL DEFAULT 0.5,
+            music_square_sharpness REAL NOT NULL DEFAULT 0.35
         );
 
         CREATE TABLE IF NOT EXISTS session_queue (
@@ -499,8 +513,22 @@ bool DatabaseManager::initialize_schema() {
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE autodj_analysis ADD COLUMN mir_version INTEGER NOT NULL DEFAULT 1;",
                  nullptr, nullptr, nullptr);
-    sqlite3_exec(db_, "UPDATE autodj_analysis SET status = 0, mir_version = 3 WHERE mir_version < 3;",
+    sqlite3_exec(db_, "ALTER TABLE autodj_analysis ADD COLUMN waveform_blob BLOB;",
                  nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE autodj_analysis ADD COLUMN arousal REAL NOT NULL DEFAULT 0.5;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE autodj_analysis ADD COLUMN valence REAL NOT NULL DEFAULT 0.5;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN autodj_source_idx INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN music_square_valence REAL NOT NULL DEFAULT 0.5;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN music_square_arousal REAL NOT NULL DEFAULT 0.5;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN music_square_sharpness REAL NOT NULL DEFAULT 0.35;",
+                 nullptr, nullptr, nullptr);
+    // Note (Phase 9): Never force automatic MIR re-analysis on mir_version bumps;
+    // per-track mir_version freshness is tracked and gated per selected Mix Pool subset.
     return true;
 }
 
@@ -697,8 +725,8 @@ bool DatabaseManager::upsert_tracks_batch(const std::vector<DbTrackRecord>& reco
 
     static constexpr const char* kUpsertMirSql = R"SQL(
         INSERT OR IGNORE INTO autodj_analysis (
-            track_id, status, nominal_bpm, camelot_key, global_energy, num_beats
-        ) SELECT track_id, ?2, ?3, ?4, ?5, 0 FROM tracks WHERE filepath = ?1;
+            track_id, status, nominal_bpm, camelot_key, global_energy, num_beats, mir_version
+        ) SELECT track_id, ?2, ?3, ?4, ?5, 0, 0 FROM tracks WHERE filepath = ?1;
     )SQL";
 
     sqlite3_stmt* stmt_track = nullptr;
@@ -1203,10 +1231,11 @@ std::vector<DbTrackRecord> DatabaseManager::load_pending_mir_tracks(bool include
     std::vector<DbTrackRecord> out;
     if (!db_) return out;
 
+    const std::string ver_str = std::to_string(kCurrentMirVersion);
     std::string sql = std::string(kSelectTrackFullColumnsSql) +
         (include_failed
-            ? " WHERE COALESCE(a.status, 0) != 1 ORDER BY t.track_id ASC;"
-            : " WHERE COALESCE(a.status, 0) = 0 ORDER BY t.track_id ASC;");
+            ? (" WHERE COALESCE(a.status, 0) != 1 OR COALESCE(a.mir_version, 0) < " + ver_str + " ORDER BY t.track_id ASC;")
+            : (" WHERE COALESCE(a.status, 0) = 0 OR (COALESCE(a.status, 0) = 1 AND COALESCE(a.mir_version, 0) < " + ver_str + ") ORDER BY t.track_id ASC;"));
 
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
@@ -1217,6 +1246,35 @@ std::vector<DbTrackRecord> DatabaseManager::load_pending_mir_tracks(bool include
         DbTrackRecord r;
         hydrate_track_row_from_stmt(stmt, r);
         out.push_back(std::move(r));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+std::vector<DbTrackRecord> DatabaseManager::load_mir_tracks_by_ids(const std::vector<uint64_t>& track_ids,
+                                                                   bool only_stale_or_pending) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbTrackRecord> out;
+    if (!db_ || track_ids.empty()) return out;
+
+    std::string sql = std::string(kSelectTrackFullColumnsSql) + " WHERE t.track_id = ?1;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+        return out;
+    }
+
+    out.reserve(track_ids.size());
+    for (uint64_t tid : track_ids) {
+        if (tid == 0) continue;
+        sqlite3_reset(stmt);
+        sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(tid));
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            DbTrackRecord r;
+            hydrate_track_row_from_stmt(stmt, r);
+            if (!only_stale_or_pending || r.mir_status != 1 || r.mir_version < kCurrentMirVersion) {
+                out.push_back(std::move(r));
+            }
+        }
     }
     sqlite3_finalize(stmt);
     return out;
@@ -1234,8 +1292,9 @@ bool DatabaseManager::save_mir_analysis_batch(const std::vector<MirTrackAnalysis
 
     static constexpr const char* kUpsertAnalysisSql = R"SQL(
         INSERT INTO autodj_analysis (
-            track_id, status, nominal_bpm, camelot_key, global_energy, num_beats, beats_blob, mir_version
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 3)
+            track_id, status, nominal_bpm, camelot_key, global_energy, num_beats, beats_blob,
+            mir_version, waveform_blob, arousal, valence
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         ON CONFLICT(track_id) DO UPDATE SET
             status        = excluded.status,
             nominal_bpm   = excluded.nominal_bpm,
@@ -1243,7 +1302,10 @@ bool DatabaseManager::save_mir_analysis_batch(const std::vector<MirTrackAnalysis
             global_energy = excluded.global_energy,
             num_beats     = excluded.num_beats,
             beats_blob    = excluded.beats_blob,
-            mir_version   = 3;
+            mir_version   = excluded.mir_version,
+            waveform_blob = excluded.waveform_blob,
+            arousal       = excluded.arousal,
+            valence       = excluded.valence;
     )SQL";
 
     static constexpr const char* kDeleteCuesSql =
@@ -1298,6 +1360,16 @@ bool DatabaseManager::save_mir_analysis_batch(const std::vector<MirTrackAnalysis
         } else {
             sqlite3_bind_null(stmt_ana, 7);
         }
+        const int save_ver = (a.mir_version > 0) ? a.mir_version : kCurrentMirVersion;
+        sqlite3_bind_int(stmt_ana, 8, save_ver);
+        if (!a.waveform_rgb.empty()) {
+            sqlite3_bind_blob(stmt_ana, 9, a.waveform_rgb.data(),
+                              static_cast<int>(a.waveform_rgb.size()), SQLITE_TRANSIENT);
+        } else {
+            sqlite3_bind_null(stmt_ana, 9);
+        }
+        sqlite3_bind_double(stmt_ana, 10, static_cast<double>(std::clamp(a.arousal, 0.0f, 1.0f)));
+        sqlite3_bind_double(stmt_ana, 11, static_cast<double>(std::clamp(a.valence, 0.0f, 1.0f)));
         sqlite3_step(stmt_ana);
 
         sqlite3_reset(stmt_del);
@@ -1360,7 +1432,8 @@ bool DatabaseManager::load_mir_analysis(uint64_t track_id, MirTrackAnalysis& out
     if (!db_ || track_id == 0) return false;
 
     static constexpr const char* kSelectAnaSql = R"SQL(
-        SELECT status, nominal_bpm, camelot_key, global_energy, num_beats, beats_blob
+        SELECT status, nominal_bpm, camelot_key, global_energy, num_beats, beats_blob,
+               COALESCE(mir_version, 0), waveform_blob, COALESCE(arousal, 0.5), COALESCE(valence, 0.5)
         FROM autodj_analysis
         WHERE track_id = ?1;
     )SQL";
@@ -1393,6 +1466,16 @@ bool DatabaseManager::load_mir_analysis(uint64_t track_id, MirTrackAnalysis& out
         std::memcpy(out_analysis.beat_timestamps.data(), raw, ts_bytes);
         std::memcpy(out_analysis.is_downbeat.data(), raw + ts_bytes, static_cast<size_t>(num_beats));
     }
+
+    out_analysis.mir_version = sqlite3_column_int(stmt, 6);
+    const void* wf_ptr       = sqlite3_column_blob(stmt, 7);
+    int wf_bytes             = sqlite3_column_bytes(stmt, 7);
+    if (wf_ptr && wf_bytes > 0) {
+        out_analysis.waveform_rgb.resize(static_cast<size_t>(wf_bytes));
+        std::memcpy(out_analysis.waveform_rgb.data(), wf_ptr, static_cast<size_t>(wf_bytes));
+    }
+    out_analysis.arousal = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 8), 0.0, 1.0));
+    out_analysis.valence = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 9), 0.0, 1.0));
     sqlite3_finalize(stmt);
 
     static constexpr const char* kSelectCuesSql = R"SQL(
@@ -1763,7 +1846,8 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             sort_column_idx, sort_ascending, browser_current_dir,
             audio_backend_idx, buffer_latency_ms, gapless_playback, replaygain_enabled,
             close_to_tray, ui_scale_mode, table_column_mask,
-            tracks_table_layout, artists_table_layout, albums_table_layout
+            tracks_table_layout, artists_table_layout, albums_table_layout,
+            autodj_source_idx, music_square_valence, music_square_arousal, music_square_sharpness
         ) VALUES (
             1,
             ?1, ?2, ?3,
@@ -1774,7 +1858,8 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
             ?16, ?17, ?18, ?19, ?20,
             ?21, ?22, ?23,
             ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-            ?31, ?32, ?33
+            ?31, ?32, ?33,
+            ?34, ?35, ?36, ?37
         );
     )SQL";
 
@@ -1818,6 +1903,10 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
     sqlite3_bind_text(stmt,   31, state.tracks_table_layout.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt,   32, state.artists_table_layout.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt,   33, state.albums_table_layout.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt,    34, state.autodj_source_idx);
+    sqlite3_bind_double(stmt, 35, static_cast<double>(state.music_square_valence));
+    sqlite3_bind_double(stmt, 36, static_cast<double>(state.music_square_arousal));
+    sqlite3_bind_double(stmt, 37, static_cast<double>(state.music_square_sharpness));
 
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
@@ -1880,7 +1969,11 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
             COALESCE(table_column_mask, 0),
             COALESCE(tracks_table_layout, ''),
             COALESCE(artists_table_layout, ''),
-            COALESCE(albums_table_layout, '')
+            COALESCE(albums_table_layout, ''),
+            COALESCE(autodj_source_idx, 0),
+            COALESCE(music_square_valence, 0.5),
+            COALESCE(music_square_arousal, 0.5),
+            COALESCE(music_square_sharpness, 0.35)
         FROM player_session
         WHERE session_id = 1;
     )SQL";
@@ -1931,9 +2024,13 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
     out_state.close_to_tray        = (sqlite3_column_int(stmt, 27) != 0);
     out_state.ui_scale_mode        = sqlite3_column_int(stmt, 28);
     out_state.table_column_mask    = static_cast<uint64_t>(sqlite3_column_int64(stmt, 29));
-    out_state.tracks_table_layout  = safe_column_text(stmt, 30);
-    out_state.artists_table_layout = safe_column_text(stmt, 31);
-    out_state.albums_table_layout  = safe_column_text(stmt, 32);
+    out_state.tracks_table_layout    = safe_column_text(stmt, 30);
+    out_state.artists_table_layout   = safe_column_text(stmt, 31);
+    out_state.albums_table_layout    = safe_column_text(stmt, 32);
+    out_state.autodj_source_idx      = sqlite3_column_int(stmt, 33);
+    out_state.music_square_valence   = static_cast<float>(sqlite3_column_double(stmt, 34));
+    out_state.music_square_arousal   = static_cast<float>(sqlite3_column_double(stmt, 35));
+    out_state.music_square_sharpness = static_cast<float>(sqlite3_column_double(stmt, 36));
 
     sqlite3_finalize(stmt);
 

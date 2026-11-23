@@ -212,13 +212,26 @@ int run_headless_verification() {
     }
 
     for (const auto& mrec : mir_records) {
-        if (mrec.status != 1 || mrec.beat_timestamps.size() < 8 ||
+        if (mrec.status != 1 || mrec.mir_version < xcm::kCurrentMirVersion ||
+            mrec.beat_timestamps.size() < 8 ||
             mrec.beat_timestamps.size() != mrec.is_downbeat.size() ||
             mrec.cues.size() < 2 || mrec.camelot_key >= 24 ||
-            mrec.nominal_bpm < 85.0f || mrec.nominal_bpm > 176.0f) {
-            std::fprintf(stderr, "[FAIL] Phase 5 Milestone 5.1 invalid MIR descriptor for track 0x%llx (bpm=%.1f, beats=%zu, cues=%zu).\n",
-                         static_cast<unsigned long long>(mrec.track_id),
-                         mrec.nominal_bpm, mrec.beat_timestamps.size(), mrec.cues.size());
+            mrec.nominal_bpm < 85.0f || mrec.nominal_bpm > 176.0f ||
+            mrec.waveform_rgb.size() != xcm::kMirWaveformBins * 3 ||
+            mrec.arousal < 0.0f || mrec.arousal > 1.0f ||
+            mrec.valence < 0.0f || mrec.valence > 1.0f) {
+            std::fprintf(stderr, "[FAIL] Phase 5 Milestone 5.1 invalid MIR descriptor for track 0x%llx (ver=%d, bpm=%.1f, beats=%zu, cues=%zu, wf=%zu).\n",
+                         static_cast<unsigned long long>(mrec.track_id), mrec.mir_version,
+                         mrec.nominal_bpm, mrec.beat_timestamps.size(), mrec.cues.size(), mrec.waveform_rgb.size());
+            return 1;
+        }
+        bool any_wf_nonzero = false;
+        for (uint8_t b : mrec.waveform_rgb) {
+            if (b > 0) { any_wf_nonzero = true; break; }
+        }
+        if (!any_wf_nonzero) {
+            std::fprintf(stderr, "[FAIL] Phase 9 MIR multi-band waveform_rgb is all zeros for track 0x%llx.\n",
+                         static_cast<unsigned long long>(mrec.track_id));
             return 1;
         }
         // Verify downbeat alignment on extracted cues
@@ -275,8 +288,31 @@ int run_headless_verification() {
             n.global_camelot_key = static_cast<uint8_t>(i % 24);
             n.global_energy      = 0.18f + 0.72f * static_cast<float>((i * 37) % 100) / 100.0f;
             n.vocal_activity     = 0.10f + 0.50f * static_cast<float>((i * 13) % 100) / 100.0f;
+            n.arousal            = static_cast<float>((i * 29) % 100) / 100.0f;
+            n.valence            = static_cast<float>((i * 43) % 100) / 100.0f;
             n.mir_status         = 1;
-            xcm::AutoDjPlanner::ensure_fallback_cues(n);
+            n.mir_version        = xcm::kCurrentMirVersion;
+            const double beat_sec = 60.0 / static_cast<double>(n.nominal_bpm);
+            auto add_sim_cue = [&](SectionType role, double rel_t, uint8_t bars) {
+                CuePoint c{};
+                c.timestamp_sec      = n.duration_sec * rel_t;
+                c.beat_index         = static_cast<uint32_t>(std::round(c.timestamp_sec / beat_sec)) & ~3U;
+                c.type               = role;
+                c.phrase_length_bars = bars;
+                c.camelot_key        = n.global_camelot_key % 24;
+                c.rms_low            = 0.35f * n.global_energy;
+                c.rms_mid            = 0.45f * n.global_energy;
+                c.rms_high           = 0.20f * n.global_energy;
+                c.vocal_activity     = (role == SEC_INTRO || role == SEC_OUTRO) ? (n.vocal_activity * 0.5f) : n.vocal_activity;
+                for (int m = 0; m < 13; ++m) {
+                    c.mfcc_mean[m] = (m == 0) ? 2.5f : (0.1f * static_cast<float>(((i + m) % 7) - 3));
+                }
+                n.cues.push_back(c);
+            };
+            add_sim_cue(SEC_INTRO, 0.10, 8);
+            add_sim_cue(SEC_BODY,  0.30, 16);
+            add_sim_cue(SEC_DROP,  0.65, 16);
+            add_sim_cue(SEC_OUTRO, 0.82, 8);
             sim_pool.push_back(std::move(n));
         }
 
@@ -1379,6 +1415,299 @@ int run_headless_verification() {
         }
     }
     std::printf("  [OK] Patch v0.5.1 Refinements (Aligned Submenus, 28-Col Track Table w/o '#', Full-Table Auto-Fit, Help Search Query Ref)\n");
+
+    // 5e. Verify Phase 9 (v0.6.0): Mix Pool Integrity, Subset MIR Readiness Gate, No Auto-Reanalysis,
+    //     Multi-Band Waveform + Continuous Arousal/Valence MIR, and Music Squares 2D Absolute Fuzzy Bias
+    {
+        fs::path p9_lib_dir = tmp_dir / "p9_library";
+        fs::path p9_ext_dir = tmp_dir / "p9_external";
+        fs::create_directories(p9_lib_dir, ec);
+        fs::create_directories(p9_ext_dir, ec);
+
+        std::string p9_w1  = (p9_lib_dir / "01_Exciting_Major.wav").string();
+        std::string p9_w2  = (p9_lib_dir / "02_Energetic_Major.wav").string();
+        std::string p9_w3  = (p9_lib_dir / "03_Calm_Minor.wav").string();
+        std::string p9_w4  = (p9_lib_dir / "04_Deep_Minor.wav").string();
+        std::string p9_ext = (p9_ext_dir / "99_External_Untracked.wav").string();
+
+        write_test_wav_file(p9_w1,  44100, 6000, 134.0f, true);
+        write_test_wav_file(p9_w2,  44100, 6000, 128.0f, true);
+        write_test_wav_file(p9_w3,  44100, 6000,  96.0f, false);
+        write_test_wav_file(p9_w4,  44100, 6000,  92.0f, false);
+        write_test_wav_file(p9_ext, 44100, 6000, 124.0f, true);
+
+        auto tag_p9 = [](const std::string& fp, const char* title, const char* artist) {
+            xcm::TrackTagUpdate u{};
+            u.field_mask = xcm::OVR_TITLE | xcm::OVR_ARTIST;
+            u.title  = title;
+            u.artist = artist;
+            return xcm::LibraryScanner::write_tags_to_file(fp, u);
+        };
+        if (!tag_p9(p9_w1, "Solar Pulse", "PoolGroupA") ||
+            !tag_p9(p9_w2, "Bright Horizon", "PoolGroupA") ||
+            !tag_p9(p9_w3, "Midnight Drift", "PoolGroupB") ||
+            !tag_p9(p9_w4, "Velvet Shadow", "PoolGroupB") ||
+            !tag_p9(p9_ext, "Outside Track", "Guest")) {
+            std::fprintf(stderr, "[FAIL] Phase 9 test WAV tagging failed.\n");
+            return 1;
+        }
+
+        xcm::DatabaseManager p9_db;
+        if (!p9_db.open(":memory:")) return 1;
+        p9_db.add_library_folder(p9_lib_dir.string());
+        xcm::LibraryScanner p9_scan;
+        if (p9_scan.scan_directories_sync(p9_db, {p9_lib_dir.string()}) != 4) {
+            std::fprintf(stderr, "[FAIL] Phase 9 scan did not index 4 tracked library files.\n");
+            return 1;
+        }
+
+        // (a) Simulate legacy mir_version = 3 row and verify initialize_schema() does NOT wipe status to 0
+        auto p9_recs = p9_db.load_all_tracks();
+        uint64_t stale_tid = p9_recs[2].track_id;
+        {
+            char sql[256];
+            std::snprintf(sql, sizeof(sql),
+                          "UPDATE autodj_analysis SET status = 1, mir_version = 3 WHERE track_id = %lld;",
+                          static_cast<long long>(stale_tid));
+            sqlite3_exec(p9_db.handle(), sql, nullptr, nullptr, nullptr);
+            if (!p9_db.initialize_schema()) {
+                std::fprintf(stderr, "[FAIL] Phase 9 re-running initialize_schema failed.\n");
+                return 1;
+            }
+            xcm::MirTrackAnalysis stale_check;
+            if (!p9_db.load_mir_analysis(stale_tid, stale_check) ||
+                stale_check.status != 1 || stale_check.mir_version != 3) {
+                std::fprintf(stderr, "[FAIL] Phase 9 schema init forcibly wiped legacy mir_version=3 track (status=%d, ver=%d).\n",
+                             stale_check.status, stale_check.mir_version);
+                return 1;
+            }
+        }
+
+        // (b) Initialize UiState: must NOT auto-start MIR indexing; Entire Library must be blocked
+        xcm::UiState p9_ui;
+        p9_ui.init_defaults(&audio.master_eq(), nullptr, &p9_db);
+        if (p9_ui.mir_indexer.is_indexing()) {
+            std::fprintf(stderr, "[FAIL] Phase 9 init_defaults unexpectedly auto-started MIR indexing.\n");
+            return 1;
+        }
+
+        p9_ui.set_autodj_source(1); // Entire Library
+        if (p9_ui.autodj_pool_status.ready ||
+            p9_ui.autodj_pool_status.pending_or_stale_cnt != 4 ||
+            !p9_ui.autodj_planner.nodes().empty() ||
+            p9_ui.set_autodj_enabled(true) ||
+            p9_ui.autodj_enabled) {
+            std::fprintf(stderr, "[FAIL] Phase 9 Entire Library with pending/stale MIR was not blocked.\n");
+            return 1;
+        }
+
+        // (c) Verify Current Queue with 0, 1 tracked, and 1 tracked + 1 untracked NEVER falls back to Entire Library
+        p9_ui.set_autodj_source(0); // Current Queue
+        if (p9_ui.autodj_pool_status.ready || !p9_ui.autodj_planner.nodes().empty() || p9_ui.set_autodj_enabled(true)) {
+            std::fprintf(stderr, "[FAIL] Phase 9 empty Current Queue must not be ready or fall back to Entire Library.\n");
+            return 1;
+        }
+
+        int idx_a1 = -1, idx_a2 = -1, idx_b1 = -1;
+        for (int i = 0; i < static_cast<int>(p9_ui.all_tracks.size()); ++i) {
+            if (p9_ui.all_tracks[i].title == "Solar Pulse")    idx_a1 = i;
+            if (p9_ui.all_tracks[i].title == "Bright Horizon") idx_a2 = i;
+            if (p9_ui.all_tracks[i].title == "Midnight Drift") idx_b1 = i;
+        }
+        if (idx_a1 < 0 || idx_a2 < 0 || idx_b1 < 0) {
+            std::fprintf(stderr, "[FAIL] Phase 9 could not locate scanned test tracks.\n");
+            return 1;
+        }
+
+        p9_ui.queue_play_tracks({idx_a1});
+        p9_ui.enqueue_external_file(p9_ext, false); // 1 tracked + 1 untracked
+        if (p9_ui.autodj_pool_status.tracked_count != 1 ||
+            p9_ui.autodj_pool_status.untracked_count != 1 ||
+            p9_ui.autodj_pool_status.ready ||
+            !p9_ui.autodj_planner.nodes().empty() ||
+            p9_ui.toggle_autodj_enabled()) {
+            std::fprintf(stderr, "[FAIL] Phase 9 1-tracked + 1-untracked queue failed strict exclusion/gate.\n");
+            return 1;
+        }
+
+        // (d) Add 2nd tracked queue item & run subset MIR analysis ONLY for Current Queue (2 of 4 library tracks!)
+        p9_ui.queue_enqueue_tracks({idx_a2});
+        if (p9_ui.autodj_pool_status.tracked_count != 2 ||
+            p9_ui.autodj_pool_status.stale_or_pending_ids.size() != 2 ||
+            p9_ui.autodj_pool_status.ready) {
+            std::fprintf(stderr, "[FAIL] Phase 9 2-tracked unanalyzed queue did not report 2 pending tracks.\n");
+            return 1;
+        }
+
+        xcm::MirIndexer p9_mir;
+        size_t sub_done = p9_mir.analyze_tracks_sync(p9_db, p9_ui.autodj_pool_status.stale_or_pending_ids, false);
+        p9_ui.reload_from_database();
+        if (sub_done != 2 ||
+            !p9_ui.autodj_pool_status.ready ||
+            p9_ui.autodj_pool_status.ready_graph_nodes != 2 ||
+            p9_ui.autodj_pool_status.untracked_count != 1 ||
+            !p9_ui.toggle_autodj_enabled() ||
+            !p9_ui.autodj_enabled) {
+            std::fprintf(stderr, "[FAIL] Phase 9 subset MIR analysis failed to unlock Current Queue AutoDJ (done=%zu, ready=%d, nodes=%zu).\n",
+                         sub_done, p9_ui.autodj_pool_status.ready ? 1 : 0, p9_ui.autodj_pool_status.ready_graph_nodes);
+            return 1;
+        }
+
+        // Verify waveform_rgb & continuous arousal/valence loaded into planner nodes
+        for (const auto& pn : p9_ui.autodj_planner.nodes()) {
+            if (pn.mir_version < xcm::kCurrentMirVersion ||
+                pn.waveform_rgb.size() != xcm::kMirWaveformBins * 3 ||
+                pn.cues.empty() ||
+                pn.arousal < 0.0f || pn.arousal > 1.0f ||
+                pn.valence < 0.0f || pn.valence > 1.0f) {
+                std::fprintf(stderr, "[FAIL] Phase 9 PlannerTrackNode missing fresh MIR waveform/mood/cues.\n");
+                return 1;
+            }
+        }
+
+        // Switching to Entire Library (which still has 2 unanalyzed/stale tracks) must auto-disengage AutoDJ!
+        p9_ui.set_autodj_source(1);
+        if (p9_ui.autodj_pool_status.ready || p9_ui.autodj_enabled || p9_ui.set_autodj_enabled(true)) {
+            std::fprintf(stderr, "[FAIL] Phase 9 switching to unready Entire Library failed to auto-disengage AutoDJ.\n");
+            return 1;
+        }
+
+        // Switching to Active Filter View: 1 matching track -> must NOT fall back; 2 analyzed tracks -> ready!
+        p9_ui.set_autodj_source(2);
+        std::snprintf(p9_ui.search_query, sizeof(p9_ui.search_query), "?title=\"Solar Pulse\"");
+        p9_ui.rebuild_library_filters();
+        if (p9_ui.autodj_pool_status.ready ||
+            p9_ui.autodj_planner.nodes().size() != 1 ||
+            p9_ui.set_autodj_enabled(true)) {
+            std::fprintf(stderr, "[FAIL] Phase 9 Active Filter View with 1 track fell back or allowed AutoDJ (nodes=%zu).\n",
+                         p9_ui.autodj_planner.nodes().size());
+            return 1;
+        }
+
+        std::snprintf(p9_ui.search_query, sizeof(p9_ui.search_query), "?artist=\"PoolGroupA\"");
+        p9_ui.rebuild_library_filters();
+        if (!p9_ui.autodj_pool_status.ready ||
+            p9_ui.autodj_planner.nodes().size() != 2 ||
+            !p9_ui.set_autodj_enabled(true)) {
+            std::fprintf(stderr, "[FAIL] Phase 9 Active Filter View with 2 analyzed tracks failed to enable AutoDJ.\n");
+            return 1;
+        }
+
+        // Verify removing a queue track below 2 immediately disengages AutoDJ on Current Queue
+        p9_ui.set_autodj_source(0);
+        p9_ui.set_autodj_enabled(true);
+        p9_ui.select_queue_pos(0, false, false);
+        p9_ui.queue_remove_selected();
+        if (p9_ui.autodj_enabled || p9_ui.autodj_pool_status.ready || p9_ui.autodj_planner.nodes().size() != 1) {
+            std::fprintf(stderr, "[FAIL] Phase 9 shrinking Current Queue below 2 tracks did not disengage AutoDJ.\n");
+            return 1;
+        }
+
+        // (e) Verify Session Persistence of autodj_source_idx & MusicSquareBias
+        p9_ui.set_autodj_source(2);
+        p9_ui.set_music_square_bias(0.82f, 0.28f, 0.65f);
+        p9_ui.save_session_to_db();
+        xcm::UiState p9_restored;
+        p9_restored.init_defaults(&audio.master_eq(), nullptr, &p9_db);
+        if (p9_restored.autodj_source_idx != 2 ||
+            std::fabs(p9_restored.music_square_bias.target_valence - 0.82f) > 1e-3f ||
+            std::fabs(p9_restored.music_square_bias.target_arousal - 0.28f) > 1e-3f ||
+            std::fabs(p9_restored.music_square_bias.sharpness      - 0.65f) > 1e-3f) {
+            std::fprintf(stderr, "[FAIL] Phase 9 session persistence of Mix Pool source & MusicSquareBias failed.\n");
+            return 1;
+        }
+
+        // (f) Verify Music Squares 2D Absolute Fuzzy Bias steering & non-exhaustion across 4 quadrants
+        {
+            if (xcm::AutoDjPlanner::compute_mood_distance(0.1f, 0.9f, {0.9f, 0.1f, 0.0f}) != 0.0f) {
+                std::fprintf(stderr, "[FAIL] Phase 9 Music Square sharpness=0 must yield 0.0 mood penalty.\n");
+                return 1;
+            }
+
+            std::vector<xcm::PlannerTrackNode> ms_pool;
+            ms_pool.reserve(17);
+            auto make_ms_node = [](uint64_t id, float val, float aro) {
+                xcm::PlannerTrackNode n;
+                n.track_id           = id;
+                n.title              = "MS_" + std::to_string(id);
+                n.artist             = "Artist_" + std::to_string(id);
+                n.album              = "Album_" + std::to_string(id);
+                n.artist_hash        = static_cast<uint32_t>(id * 17U);
+                n.album_hash         = static_cast<uint32_t>(id * 31U);
+                n.duration_sec       = 200.0;
+                n.nominal_bpm        = 124.0f;
+                n.global_camelot_key = 7; // Exact key match so Music Square mood bias drives selection cleanly
+                n.global_energy      = aro;
+                n.vocal_activity     = 0.15f;
+                n.valence            = val;
+                n.arousal            = aro;
+                n.mir_status         = 1;
+                n.mir_version        = xcm::kCurrentMirVersion;
+                CuePoint ci{}; ci.timestamp_sec = 20.0;  ci.type = SEC_INTRO; ci.phrase_length_bars = 8; ci.camelot_key = 7; ci.rms_low = 0.3f; ci.rms_mid = 0.3f;
+                CuePoint co{}; co.timestamp_sec = 160.0; co.type = SEC_OUTRO; co.phrase_length_bars = 8; co.camelot_key = 7; co.rms_low = 0.3f; co.rms_mid = 0.3f;
+                n.cues = {ci, co};
+                return n;
+            };
+
+            // Seed center track (id=1) + 4 tracks in each of the 4 mood quadrants
+            ms_pool.push_back(make_ms_node(1, 0.50f, 0.50f));
+            for (int k = 0; k < 4; ++k) {
+                const float j = static_cast<float>(k) * 0.02f;
+                ms_pool.push_back(make_ms_node(10 + k, 0.86f + j, 0.86f + j)); // Exciting · Joyful
+                ms_pool.push_back(make_ms_node(20 + k, 0.10f + j, 0.86f + j)); // Exciting · Passionate
+                ms_pool.push_back(make_ms_node(30 + k, 0.86f + j, 0.10f + j)); // Calm · Joyful
+                ms_pool.push_back(make_ms_node(40 + k, 0.10f + j, 0.10f + j)); // Calm · Passionate
+            }
+
+            xcm::AutoDjPlanner ms_planner;
+            ms_planner.set_track_pool(ms_pool);
+            ms_planner.set_music_square_bias({0.90f, 0.90f, 0.85f}); // Exciting · Joyful, focused
+
+            uint64_t cur = 1;
+            int ej_hits_first_4 = 0;
+            for (int step = 0; step < 12; ++step) {
+                auto pl = ms_planner.plan_next_transition(cur, true, true);
+                if (!pl.valid || pl.command.incoming_track_id == 0 || pl.command.incoming_track_id == cur) {
+                    std::fprintf(stderr, "[FAIL] Phase 9 Music Square planner stalled/exhausted at step %d.\n", step);
+                    return 1;
+                }
+                const auto* chosen = ms_planner.find_node(pl.command.incoming_track_id);
+                if (step < 4 && chosen && chosen->valence > 0.70f && chosen->arousal > 0.70f) {
+                    ej_hits_first_4++;
+                }
+                cur = pl.command.incoming_track_id;
+            }
+            if (ej_hits_first_4 < 4) {
+                std::fprintf(stderr, "[FAIL] Phase 9 Music Square Exciting·Joyful bias only hit %d/4 target tracks.\n",
+                             ej_hits_first_4);
+                return 1;
+            }
+
+            // Now steer toward opposite quadrant (Calm · Passionate)
+            ms_planner.reset_session();
+            ms_planner.set_music_square_bias({0.10f, 0.10f, 0.85f});
+            cur = 1;
+            int cp_hits_first_4 = 0;
+            for (int step = 0; step < 4; ++step) {
+                auto pl = ms_planner.plan_next_transition(cur, true, true);
+                const auto* chosen = ms_planner.find_node(pl.command.incoming_track_id);
+                if (!pl.valid || !chosen) {
+                    std::fprintf(stderr, "[FAIL] Phase 9 Music Square Calm·Passionate transition failed.\n");
+                    return 1;
+                }
+                if (chosen->valence < 0.30f && chosen->arousal < 0.30f) {
+                    cp_hits_first_4++;
+                }
+                cur = pl.command.incoming_track_id;
+            }
+            if (cp_hits_first_4 < 4) {
+                std::fprintf(stderr, "[FAIL] Phase 9 Music Square Calm·Passionate bias only hit %d/4 target tracks.\n",
+                             cp_hits_first_4);
+                return 1;
+            }
+        }
+    }
+    std::printf("  [OK] Phase 9 AutoDJ Overhaul (Strict Pool Gate, Subset MIR, Multi-Band Waveform, Arousal/Valence, Music Squares Bias)\n");
 
     // 6. Verify Phase 4 & 4.5 MPRIS2 D-Bus (including mpris:artUrl & xesam:discNumber) + System Tray
     xcm_mpris_service_t* mpris_test = xcm_mpris_create();

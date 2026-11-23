@@ -63,10 +63,11 @@ flowchart LR
    - Passes the summed stereo signal through **Master Bus 0** (click-free ReplayGain loudness normalization using tracked `track_gain_db` / `album_gain_db`), **Master Bus 1** (Preamp, 10-Band Graphic Equalizer), **Master Bus 2** (Volume/Balance), and **Master Bus 3** (Play/Pause/Stop micro-fade envelope), pushing frames to both the Audio Output `SPSC` buffer and the Visualizer `SPSC` tap.
 4. **Planner & Pre-Fetcher Thread (`src/autodj/`)**:
    - Triggered when the active deck passes $50\%$ of its scheduled playback window.
-   - Executes Depth-3, Width-8 Beam Search with Tabu set and artist/album cooldown queues, selects incoming Track B and transition template (`T1`–`T4`), pre-decodes Track B around `c_in`, and posts a `TransitionCommand` to the DSP Mixing Worker.
+   - Strictly restricts the track graph to the currently selected Mix Pool (`Current Queue`, `Entire Library`, or `Active Filter View`) with per-track `mir_version` freshness gating (`>= 2` validly analyzed tracked tracks, zero synthetic fallback cues, and no silent fallback to `Entire Library`).
+   - Executes Depth-3, Width-8 Beam Search with Tabu set, artist/album cooldown queues, and a **Music Squares** 2D absolute fuzzy Gaussian mood bias (`valence` $\times$ `arousal` with controllable Bias Sharpness $\gamma$), selects incoming Track B and transition template (`T1`–`T4`), pre-decodes Track B around `c_in`, and posts a `TransitionCommand` to the DSP Mixing Worker.
 5. **Offline Library & MIR Indexer Thread Pool (`src/db/`, `src/autodj/`)**:
    - **Pass 1 (Fast Tag Scan)**: Uses `TagLib` to index metadata and cover art into `tracks`.
-   - **Pass 2 (Deep MIR Scan)**: Resamples tracks to $44.1\text{ kHz}$ mono/stereo float PCM, executes Hann-windowed STFT ($N=2048, H=512$) via `fftw3f`, extracts beat grid, downbeats, Foote's checkerboard novelty cues, Mid/Side vocal activity, MFCCs, and Krumhansl-Kessler Camelot keys at $\ge 20\times$ real-time per core.
+   - **Pass 2 (On-Demand Deep MIR Scan per Mix Pool)**: Triggered explicitly via `[Analyze MIR]` for stale/pending tracks in the selected Mix Pool. Resamples tracks to $44.1\text{ kHz}$ stereo float PCM, executes Hann-windowed STFT ($N=2048, H=512$) via `fftw3f`, and extracts beat grid, downbeats, Foote's checkerboard novelty cues, Mid/Side vocal activity, MFCCs, Krumhansl-Kessler Camelot keys, a compact 160-bin 3-band RMS waveform (`waveform_blob`), and Zero-ML continuous `arousal` / `valence` coordinates at $\ge 20\times$ real-time per core.
 
 ---
 
@@ -149,11 +150,15 @@ CREATE TABLE IF NOT EXISTS track_metadata_overrides (
 CREATE TABLE IF NOT EXISTS autodj_analysis (
     track_id        INTEGER PRIMARY KEY REFERENCES tracks(track_id) ON DELETE CASCADE,
     status          INTEGER NOT NULL DEFAULT 0, -- 0=PENDING, 1=DONE, 2=FAILED
+    mir_version     INTEGER NOT NULL DEFAULT 0, -- Per-track MIR feature schema freshness (current = 4)
     nominal_bpm     REAL NOT NULL DEFAULT 0.0,
     camelot_key     INTEGER NOT NULL DEFAULT 0, -- 0..23 (1A..12A, 1B..12B)
     global_energy   REAL NOT NULL DEFAULT 0.0,  -- [0.0, 1.0]
+    arousal         REAL NOT NULL DEFAULT 0.5,  -- Continuous [0.0, 1.0]: Calm <-> Exciting
+    valence         REAL NOT NULL DEFAULT 0.5,  -- Continuous [0.0, 1.0]: Passionate <-> Joyful
     num_beats       INTEGER NOT NULL DEFAULT 0,
-    beats_blob      BLOB                        -- Packed beat_timestamps[] + is_downbeat[]
+    beats_blob      BLOB,                       -- Packed beat_timestamps[] + is_downbeat[]
+    waveform_blob   BLOB                        -- Packed 160-bin x 3-band (Low, Mid, High) uint8 waveform (480 bytes)
 );
 
 CREATE TABLE IF NOT EXISTS autodj_cues (

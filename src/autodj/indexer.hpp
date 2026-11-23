@@ -64,19 +64,36 @@ public:
      * Correlates a 12-bin pitch-class chroma vector (C=0, C#=1, ..., B=11)
      * against the 24 Krumhansl-Kessler major/minor profiles and returns
      * the corresponding Camelot wheel index 0..23 (0..11 = 1A..12A, 12..23 = 1B..12B).
+     * Optionally outputs continuous major-vs-minor correlation margin (best_major - best_minor).
      */
-    static uint8_t classify_krumhansl_camelot_key(const float chroma[12]);
+    static uint8_t classify_krumhansl_camelot_key(const float chroma[12],
+                                                  float* out_major_minor_margin = nullptr);
 
     /**
-     * Synchronous multi-threaded MIR indexing pass over all pending tracks in db.
+     * Synchronous multi-threaded MIR indexing pass over pending/stale tracks in db.
      * Returns the number of tracks successfully analyzed and persisted to autodj_analysis & autodj_cues.
      */
     size_t analyze_pending_sync(DatabaseManager& db, bool reanalyze_all = false);
 
     /**
-     * Starts an asynchronous background MIR indexing pass over pending tracks in db.
+     * Synchronous multi-threaded MIR indexing pass restricted to a specific subset of track_ids
+     * (e.g., Current Queue or Active Filter View).
+     */
+    size_t analyze_tracks_sync(DatabaseManager& db,
+                               const std::vector<uint64_t>& track_ids,
+                               bool force_reanalyze = false);
+
+    /**
+     * Starts an asynchronous background MIR indexing pass over pending/stale tracks in db.
      */
     void start_async_indexing(DatabaseManager& db, bool reanalyze_all = false);
+
+    /**
+     * Starts an asynchronous background MIR indexing pass restricted to a specific subset of track_ids.
+     */
+    void start_async_indexing_subset(DatabaseManager& db,
+                                     const std::vector<uint64_t>& track_ids,
+                                     bool force_reanalyze = false);
     void stop();
 
     bool   is_indexing() const noexcept { return indexing_.load(std::memory_order_acquire); }
@@ -90,6 +107,8 @@ public:
     }
 
 private:
+    size_t run_indexing_batch(DatabaseManager& db, const std::vector<DbTrackRecord>& pending);
+
     std::atomic<bool>   indexing_{false};
     std::atomic<bool>   cancel_requested_{false};
     std::atomic<bool>   completed_flag_{false};

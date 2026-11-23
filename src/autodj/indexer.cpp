@@ -290,7 +290,11 @@ void MirIndexer::resample_stereo_to_44k1(const float* src_lr,
     }
 }
 
-uint8_t MirIndexer::classify_krumhansl_camelot_key(const float chroma[12]) {
+uint8_t MirIndexer::classify_krumhansl_camelot_key(const float chroma[12],
+                                                   float* out_major_minor_margin) {
+    if (out_major_minor_margin) {
+        *out_major_minor_margin = 0.0f;
+    }
     const auto& tables = MirDspTables::instance();
 
     float mean = 0.0f;
@@ -313,17 +317,27 @@ uint8_t MirIndexer::classify_krumhansl_camelot_key(const float chroma[12]) {
         centered[p] *= inv_norm;
     }
 
-    uint8_t best_camelot = 7;
-    float   best_corr    = -2.0f;
+    uint8_t best_camelot    = 7;
+    float   best_corr       = -2.0f;
+    float   best_minor_corr = -2.0f;
+    float   best_major_corr = -2.0f;
     for (uint8_t ck = 0; ck < 24; ++ck) {
         float corr = 0.0f;
         for (int p = 0; p < 12; ++p) {
             corr += centered[p] * tables.camelot_profiles[ck][p];
         }
+        if (ck < 12) {
+            if (corr > best_minor_corr) best_minor_corr = corr;
+        } else {
+            if (corr > best_major_corr) best_major_corr = corr;
+        }
         if (corr > best_corr) {
             best_corr    = corr;
             best_camelot = ck;
         }
+    }
+    if (out_major_minor_margin) {
+        *out_major_minor_margin = std::clamp(best_major_corr - best_minor_corr, -1.0f, 1.0f);
     }
     return best_camelot;
 }
@@ -391,6 +405,14 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
 
     std::array<float, kNumChroma> global_chroma_accum{};
     global_chroma_accum.fill(0.0f);
+
+    // Accumulators for continuous Zero-ML Spectral Centroid (brightness) & 6-band Octave Spectral Contrast
+    double centroid_hz_weighted_sum = 0.0;
+    double centroid_weight_sum      = 0.0;
+    double contrast_db_weighted_sum = 0.0;
+    double contrast_weight_sum      = 0.0;
+    std::vector<float> band_scratch;
+    band_scratch.reserve(256);
 
     constexpr float kGamma = 10.0f;
     constexpr float kEps   = 1e-10f;
@@ -468,6 +490,55 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
         frame_rms_mid[f]  = std::sqrt(p_mid  / static_cast<float>(kRmsMidHi - kRmsLowHi)) / static_cast<float>(kStftSize);
         frame_rms_high[f] = std::sqrt(p_high / static_cast<float>(kRmsHighHi - kRmsMidHi)) / static_cast<float>(kStftSize);
 
+        // Energy-weighted Spectral Centroid (brightness) & 6-Band Octave Spectral Contrast (every 4 frames)
+        const float frame_energy_w = frame_rms_low[f] + frame_rms_mid[f] + frame_rms_high[f];
+        if (frame_energy_w > 1e-4f) {
+            float mag_sum = 0.0f;
+            float f_mag_sum = 0.0f;
+            for (int k = 1; k < kNumBins; ++k) {
+                float mk = mag[k];
+                mag_sum   += mk;
+                f_mag_sum += mk * (static_cast<float>(k) * kBinHz);
+            }
+            if (mag_sum > 1e-6f) {
+                centroid_hz_weighted_sum += static_cast<double>(f_mag_sum / mag_sum) * static_cast<double>(frame_energy_w);
+                centroid_weight_sum      += static_cast<double>(frame_energy_w);
+            }
+
+            if ((f & 3U) == 0U) {
+                static constexpr int kContrastEdges[7] = {4, 8, 16, 32, 64, 128, 372};
+                float frame_contrast = 0.0f;
+                int valid_bands = 0;
+                for (int b = 0; b < 6; ++b) {
+                    int b0 = kContrastEdges[b];
+                    int b1 = std::min(kNumBins, kContrastEdges[b + 1]);
+                    int cnt = b1 - b0;
+                    if (cnt < 2) continue;
+                    band_scratch.resize(static_cast<size_t>(cnt));
+                    for (int j = 0; j < cnt; ++j) {
+                        band_scratch[static_cast<size_t>(j)] = mag[b0 + j];
+                    }
+                    std::sort(band_scratch.begin(), band_scratch.end());
+                    int q_cnt = std::max(1, cnt / 5);
+                    float valley_sum = 0.0f;
+                    float peak_sum   = 0.0f;
+                    for (int j = 0; j < q_cnt; ++j) {
+                        valley_sum += band_scratch[static_cast<size_t>(j)];
+                        peak_sum   += band_scratch[static_cast<size_t>(cnt - 1 - j)];
+                    }
+                    float valley = (valley_sum / static_cast<float>(q_cnt)) + 1e-6f;
+                    float peak   = (peak_sum   / static_cast<float>(q_cnt)) + 1e-6f;
+                    frame_contrast += 20.0f * std::log10(peak / valley);
+                    valid_bands++;
+                }
+                if (valid_bands > 0) {
+                    contrast_db_weighted_sum += static_cast<double>(frame_contrast / static_cast<float>(valid_bands)) *
+                                                static_cast<double>(frame_energy_w);
+                    contrast_weight_sum      += static_cast<double>(frame_energy_w);
+                }
+            }
+        }
+
         // Vocal Bandpass B_v = [300 Hz, 3400 Hz] Mid power & Spectral Flatness (Wiener entropy)
         float v_power_sum = 0.0f;
         float v_log_sum   = 0.0f;
@@ -529,8 +600,10 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
 
     // -------------------------------------------------------------------------
     // 4.4 Global Harmonic Key Detection (Krumhansl-Kessler 24-Key Profiles)
+    //     + Major-vs-Minor correlation margin for continuous valence estimation
     // -------------------------------------------------------------------------
-    out_analysis.camelot_key = classify_krumhansl_camelot_key(global_chroma_accum.data());
+    float major_minor_margin = 0.0f;
+    out_analysis.camelot_key = classify_krumhansl_camelot_key(global_chroma_accum.data(), &major_minor_margin);
 
     // -------------------------------------------------------------------------
     // 4.1.2 ODF Local Mean Normalization & 4/4 Metrical Comb Tempo Estimator
@@ -1216,7 +1289,105 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
     out_analysis.vocal_activity = !out_analysis.cues.empty()
         ? (total_vocal_accum / static_cast<float>(out_analysis.cues.size()))
         : 0.0f;
-    out_analysis.status = 1; // DONE
+
+    // -------------------------------------------------------------------------
+    // Phase 9: Compact Multi-Band RMS Waveform Envelope (kMirWaveformBins x 3 u8)
+    // -------------------------------------------------------------------------
+    out_analysis.waveform_rgb.assign(kMirWaveformBins * 3, 0);
+    {
+        std::vector<float> bin_low(kMirWaveformBins, 0.0f);
+        std::vector<float> bin_mid(kMirWaveformBins, 0.0f);
+        std::vector<float> bin_high(kMirWaveformBins, 0.0f);
+        std::vector<float> bin_tot(kMirWaveformBins, 0.0f);
+
+        for (size_t b = 0; b < kMirWaveformBins; ++b) {
+            size_t f0 = (b * num_stft_frames) / kMirWaveformBins;
+            size_t f1 = ((b + 1) * num_stft_frames) / kMirWaveformBins;
+            if (f1 <= f0) f1 = std::min(num_stft_frames, f0 + 1);
+            float sum_l = 0.0f, sum_m = 0.0f, sum_h = 0.0f;
+            float pk_l = 0.0f, pk_m = 0.0f, pk_h = 0.0f;
+            const size_t cnt = f1 - f0;
+            for (size_t f = f0; f < f1; ++f) {
+                float rl = frame_rms_low[f];
+                float rm = frame_rms_mid[f];
+                float rh = frame_rms_high[f];
+                sum_l += rl; sum_m += rm; sum_h += rh;
+                if (rl > pk_l) pk_l = rl;
+                if (rm > pk_m) pk_m = rm;
+                if (rh > pk_h) pk_h = rh;
+            }
+            const float inv_c = 1.0f / static_cast<float>(std::max<size_t>(1, cnt));
+            // Blend RMS mean (65%) + local peak (35%) so kick transients & sustained pads both read clearly
+            bin_low[b]  = 0.65f * (sum_l * inv_c) + 0.35f * pk_l;
+            bin_mid[b]  = 0.65f * (sum_m * inv_c) + 0.35f * pk_m;
+            bin_high[b] = 0.65f * (sum_h * inv_c) + 0.35f * pk_h;
+            bin_tot[b]  = bin_low[b] + bin_mid[b] + bin_high[b];
+        }
+
+        // Normalize to 98th percentile total energy so single clipped transients don't squash the waveform
+        std::vector<float> sorted_tot = bin_tot;
+        std::sort(sorted_tot.begin(), sorted_tot.end());
+        float ref_scale = sorted_tot[std::min(sorted_tot.size() - 1, (sorted_tot.size() * 98) / 100)];
+        if (ref_scale < 1e-6f) ref_scale = sorted_tot.back();
+        if (ref_scale < 1e-6f) ref_scale = 1.0f;
+
+        for (size_t b = 0; b < kMirWaveformBins; ++b) {
+            auto quant = [&](float val, float band_gain) -> uint8_t {
+                float norm = std::clamp((val * band_gain) / ref_scale, 0.0f, 1.0f);
+                float comp = std::pow(norm, 0.65f);
+                return static_cast<uint8_t>(std::clamp(std::round(comp * 255.0f), 0.0f, 255.0f));
+            };
+            out_analysis.waveform_rgb[b * 3 + 0] = quant(bin_low[b],  1.35f);
+            out_analysis.waveform_rgb[b * 3 + 1] = quant(bin_mid[b],  1.65f);
+            out_analysis.waveform_rgb[b * 3 + 2] = quant(bin_high[b], 2.40f);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 9: Continuous Zero-ML Arousal & Valence Coordinates (NO hard clustering)
+    //   Arousal (Calm <-> Exciting): loudness, effective BPM, rhythmic onset density, brightness
+    //   Valence (Passionate <-> Joyful): Krumhansl major-minor margin, brightness, spectral contrast, tempo
+    // -------------------------------------------------------------------------
+    {
+        const float eff_bpm = (bpm_hint > 0.0f) ? bpm_hint : out_analysis.nominal_bpm;
+        const float f_loudness = std::clamp(out_analysis.global_energy, 0.0f, 1.0f);
+        const float f_tempo    = std::clamp((eff_bpm - 65.0f) / 105.0f, 0.0f, 1.0f);
+
+        // Rhythmic onset density (local ODF peaks per second + mean normalized ODF intensity)
+        int onset_peaks = 0;
+        double odf_sum  = 0.0;
+        for (size_t f = 1; f + 1 < num_stft_frames; ++f) {
+            odf_sum += static_cast<double>(odf_norm[f]);
+            if (odf_norm[f] > 0.22f && odf_norm[f] >= odf_norm[f - 1] && odf_norm[f] > odf_norm[f + 1]) {
+                onset_peaks++;
+            }
+        }
+        const float onsets_per_sec = static_cast<float>(onset_peaks) / static_cast<float>(std::max(1.0, total_dur_sec));
+        const float mean_odf       = static_cast<float>(odf_sum / static_cast<double>(std::max<size_t>(1, num_stft_frames)));
+        const float f_onset        = std::clamp(0.65f * (onsets_per_sec / 5.5f) + 0.35f * (mean_odf / 0.28f), 0.0f, 1.0f);
+
+        const float mean_centroid_hz = (centroid_weight_sum > 1e-6)
+                                           ? static_cast<float>(centroid_hz_weighted_sum / centroid_weight_sum)
+                                           : 1200.0f;
+        const float f_centroid = std::clamp(std::log2(std::max(150.0f, mean_centroid_hz) / 380.0f) / 3.3f, 0.0f, 1.0f);
+
+        const float mean_contrast_db = (contrast_weight_sum > 1e-6)
+                                           ? static_cast<float>(contrast_db_weighted_sum / contrast_weight_sum)
+                                           : 18.0f;
+        const float f_contrast = std::clamp((mean_contrast_db - 8.0f) / 26.0f, 0.0f, 1.0f);
+
+        const float f_mode_margin = std::clamp(0.5f + 0.5f * std::tanh(major_minor_margin * 3.5f), 0.0f, 1.0f);
+
+        out_analysis.arousal = std::clamp(
+            0.32f * f_loudness + 0.26f * f_tempo + 0.24f * f_onset + 0.18f * f_centroid,
+            0.0f, 1.0f);
+        out_analysis.valence = std::clamp(
+            0.45f * f_mode_margin + 0.25f * f_centroid + 0.20f * f_contrast + 0.10f * f_tempo,
+            0.0f, 1.0f);
+    }
+
+    out_analysis.mir_version = kCurrentMirVersion;
+    out_analysis.status      = 1; // DONE
     return true;
 }
 
@@ -1269,15 +1440,10 @@ bool MirIndexer::analyze_single_file(uint64_t track_id,
     return analyze_stereo_pcm_44k1(track_id, raw_lr.data(), raw_frames, out_analysis, bpm_hint);
 }
 
-size_t MirIndexer::analyze_pending_sync(DatabaseManager& db, bool reanalyze_all) {
+size_t MirIndexer::run_indexing_batch(DatabaseManager& db, const std::vector<DbTrackRecord>& pending) {
     // Ensure static DSP lookup tables are initialized before launching threads
     (void)MirDspTables::instance();
 
-    if (reanalyze_all) {
-        db.reset_all_mir_status();
-    }
-
-    auto pending = db.load_pending_mir_tracks(reanalyze_all);
     total_count_.store(pending.size(), std::memory_order_relaxed);
     completed_count_.store(0, std::memory_order_relaxed);
     failed_count_.store(0, std::memory_order_relaxed);
@@ -1354,6 +1520,21 @@ size_t MirIndexer::analyze_pending_sync(DatabaseManager& db, bool reanalyze_all)
     return total_persisted;
 }
 
+size_t MirIndexer::analyze_pending_sync(DatabaseManager& db, bool reanalyze_all) {
+    if (reanalyze_all) {
+        db.reset_all_mir_status();
+    }
+    auto pending = db.load_pending_mir_tracks(reanalyze_all);
+    return run_indexing_batch(db, pending);
+}
+
+size_t MirIndexer::analyze_tracks_sync(DatabaseManager& db,
+                                       const std::vector<uint64_t>& track_ids,
+                                       bool force_reanalyze) {
+    auto pending = db.load_mir_tracks_by_ids(track_ids, !force_reanalyze);
+    return run_indexing_batch(db, pending);
+}
+
 void MirIndexer::start_async_indexing(DatabaseManager& db, bool reanalyze_all) {
     if (indexing_.load(std::memory_order_acquire)) {
         return;
@@ -1368,6 +1549,27 @@ void MirIndexer::start_async_indexing(DatabaseManager& db, bool reanalyze_all) {
 
     worker_thread_ = std::thread([this, &db, reanalyze_all]() {
         analyze_pending_sync(db, reanalyze_all);
+        indexing_.store(false, std::memory_order_release);
+        completed_flag_.store(true, std::memory_order_release);
+    });
+}
+
+void MirIndexer::start_async_indexing_subset(DatabaseManager& db,
+                                             const std::vector<uint64_t>& track_ids,
+                                             bool force_reanalyze) {
+    if (indexing_.load(std::memory_order_acquire) || track_ids.empty()) {
+        return;
+    }
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
+
+    cancel_requested_.store(false, std::memory_order_release);
+    completed_flag_.store(false, std::memory_order_release);
+    indexing_.store(true, std::memory_order_release);
+
+    worker_thread_ = std::thread([this, &db, track_ids, force_reanalyze]() {
+        analyze_tracks_sync(db, track_ids, force_reanalyze);
         indexing_.store(false, std::memory_order_release);
         completed_flag_.store(true, std::memory_order_release);
     });

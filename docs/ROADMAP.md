@@ -161,27 +161,27 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 9 (`v0.6.0`): AutoDJ UI/UX Redesign, Pool Integrity & Music Squares Search Bias
-- [ ] **1. Mix Pool Integrity & Subset MIR Readiness Gate (`src/autodj/planner.*`, `src/db/database.cpp`, `src/ui/ui_state.*`)**:
-  - [ ] Fix `rebuild_autodj_planner_pool()` so `Current Queue` and `Active Filter View` with `< 2` tracks never fall back silently to `Entire Library`; resync the pool immediately on session restore, queue edits, filter changes, and external/MPRIS AutoDJ toggles.
-  - [ ] Strictly exclude untracked tracks and unanalyzed/outdated tracks from AutoDJ pools, removing synthetic fallback cue usage in live playback.
-  - [ ] Stop forcing automatic MIR re-analysis on `mir_version` bumps or library scans; track per-track `mir_version` freshness and allow AutoDJ enablement whenever **all tracks in the currently selected Mix Pool subset** are analyzed and up-to-date (`>= 2` valid tracked tracks), blocking enablement otherwise (in UI, `Options` menu, and MPRIS2/Tray) until `[Analyze MIR]` completes for that pool.
-- [ ] **2. Extended Classical MIR Features & Waveform Extraction (`src/autodj/indexer.*`, `src/db/database.*`)**:
-  - [ ] Extract and persist a compact normalized multi-band RMS/energy waveform envelope (`waveform_blob` in `autodj_analysis`) during MIR indexing.
-  - [ ] Extract and persist additional Zero-ML acoustic/harmonic descriptors needed for fuzzy biased search (continuous `arousal` / `valence` coordinates derived from loudness, rhythmic onset density, `tag_bpm`/`nominal_bpm`, spectral centroid/brightness, spectral contrast, and Krumhansl major-vs-minor correlation margin — with no hard clustering or discrete buckets formed during preprocessing).
-- [ ] **3. Autonomous AutoDJ Interface Overhaul (`src/ui/app_window.cpp`)**:
-  - [ ] Remove `[Trigger Transition Now]`, `T1`–`T4` transition template radio buttons, and the interactive crossfade progress slider (`set_autodj_manual_override` UI controls).
-  - [ ] Replace the placeholder sine-wave graphic in Deck A / Deck B cue timelines with the true MIR-extracted audio energy waveform aligned to beat-grid ticks, cue points, active phrase windows, `T2` loop region, and live playhead.
-  - [ ] Visualize live **BPM Multiplier / Pitch Glide** and per-deck **3-Band LR4 Crossover Gains (`Low`, `Mid`, `High`)** as unmodifiable visual sliders/faders instead of raw telemetry strings.
-  - [ ] Remove internal Beam Search parameters/jargon (`D=3, W=8, tau=0.12`, `Tabu`, `Arc t=`, `J_edge`, `v0..v3`) and present **Upcoming & Candidate Tracks** in a clean musical table (Artist/Title, BPM, Camelot match, Transition style, Energy/Mood).
-- [ ] **4. Music Squares Planner Replacement (`src/autodj/planner.*`, `src/ui/app_window.cpp`)**:
-  - [ ] Replace the unguided 10-track sinusoidal energy-arc model (`E_target(t)`) in `AutoDjPlanner` with a **Music Squares** 2D bias model (`Exciting` $\leftrightarrow$ `Calm` vertical axis, `Passionate` $\leftrightarrow$ `Joyful` horizontal axis).
-  - [ ] Treat the selected Music Square position as a fuzzy **absolute target zone** across the pool (never relative to the current track, avoiding premature pool exhaustion).
-  - [ ] Add a **Bias Sharpness** slider (analogous to Gaussian kernel $\gamma$) controlling how sharply tracks outside the selected zone are penalized relative to harmonic/BPM compatibility.
-- [ ] **Release `v0.6.0` Checkpoint**: Bump `version.hpp` to `v0.6.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+- [x] **1. Mix Pool Integrity & Subset MIR Readiness Gate (`src/autodj/planner.*`, `src/db/database.cpp`, `src/ui/ui_state.*`)**:
+  - [x] Fix `rebuild_autodj_planner_pool()` so `Current Queue` and `Active Filter View` with `< 2` tracks never fall back silently to `Entire Library`; resync the pool immediately on session restore, queue edits, filter changes, and external/MPRIS AutoDJ toggles.
+  - [x] Strictly exclude untracked tracks and unanalyzed/outdated tracks from AutoDJ pools, removing synthetic fallback cue usage in live playback.
+  - [x] Stop forcing automatic MIR re-analysis on `mir_version` bumps or library scans; track per-track `mir_version` freshness and allow AutoDJ enablement whenever **all tracks in the currently selected Mix Pool subset** are analyzed and up-to-date (`>= 2` valid tracked tracks), blocking enablement otherwise (in UI, `Options` menu, and MPRIS2/Tray) until `[Analyze MIR]` completes for that pool.
+- [x] **2. Extended Classical MIR Features & Waveform Extraction (`src/autodj/indexer.*`, `src/db/database.*`)**:
+  - [x] Extract and persist a compact normalized multi-band RMS/energy waveform envelope (`waveform_blob` in `autodj_analysis`) during MIR indexing.
+  - [x] Extract and persist additional Zero-ML acoustic/harmonic descriptors needed for fuzzy biased search (continuous `arousal` / `valence` coordinates derived from loudness, rhythmic onset density, `tag_bpm`/`nominal_bpm`, spectral centroid/brightness, spectral contrast, and Krumhansl major-vs-minor correlation margin — with no hard clustering or discrete buckets formed during preprocessing).
+- [x] **3. Autonomous AutoDJ Interface Overhaul (`src/ui/app_window.cpp`)**:
+  - [x] Remove `[Trigger Transition Now]`, `T1`–`T4` transition template radio buttons, and the interactive crossfade progress slider (`set_autodj_manual_override` UI controls).
+  - [x] Replace the placeholder sine-wave graphic in Deck A / Deck B cue timelines with the true MIR-extracted audio energy waveform aligned to beat-grid ticks, cue points, active phrase windows, `T2` loop region, and live playhead.
+  - [x] Visualize live **BPM Multiplier / Pitch Glide** and per-deck **3-Band LR4 Crossover Gains (`Low`, `Mid`, `High`)** as unmodifiable visual sliders/faders instead of raw telemetry strings.
+  - [x] Remove internal Beam Search parameters/jargon (`D=3, W=8, tau=0.12`, `Tabu`, `Arc t=`, `J_edge`, `v0..v3`) and present **Upcoming & Candidate Tracks** in a clean musical table (Artist/Title, BPM, Camelot match, Transition style, Energy/Mood).
+- [x] **4. Music Squares Planner Replacement (`src/autodj/planner.*`, `src/ui/app_window.cpp`)**:
+  - [x] Replace the unguided 10-track sinusoidal energy-arc model (`E_target(t)`) in `AutoDjPlanner` with a **Music Squares** 2D bias model (`Exciting` $\leftrightarrow$ `Calm` vertical axis, `Passionate` $\leftrightarrow$ `Joyful` horizontal axis).
+  - [x] Treat the selected Music Square position as a fuzzy **absolute target zone** across the pool (never relative to the current track, avoiding premature pool exhaustion).
+  - [x] Add a **Bias Sharpness** slider (analogous to Gaussian kernel $\gamma$) controlling how sharply tracks outside the selected zone are penalized relative to harmonic/BPM compatibility.
+- [x] **Release `v0.6.0` Checkpoint**: Bump `version.hpp` to `v0.6.0`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
 
 ---
 
-## Phase 10 (`v0.6.1`): Visualization Studio Expansion
+## Phase 10 (`v0.6.1`): Visualization Studio Expansion & Windows 7 Aero Glass Theme
 - [ ] **1. Mode Cleanup & Stereo/Beat DSP Tap (`src/dsp/fft_analyzer.*`, `src/ui/ui_state.*`, `src/ui/theme.cpp`)**:
   - [ ] Remove the `Combined (Spectrum + Oscilloscope)` (`MiniVisMode::Both`) option from Top Deck and `[Visualizations]`.
   - [ ] Decouple Top Deck mini-visualizer modes (`MiniVisMode`) from `[Visualizations]` studio modes (`FullVisMode`) and extend `FftAnalyzer` to expose real stereo Left/Right scope buffers (`scope_left[256]`, `scope_right[256]`) and sub-band beat/onset energy telemetry.
@@ -190,4 +190,8 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
   - [ ] **Stereo Vectorscope (Goniometer)**: Real-time Lissajous `(L - R, L + R)` phase/stereo-width scope using stereo PCM from `FftAnalyzer`.
   - [ ] **Scrolling Waterfall Spectrogram**: Time-frequency heatmap rolling buffer across the 64 logarithmic FFT bands.
   - [ ] **Dual Stereo VU / Peak Meter + Phase Correlation Bar**: Classic segmented stereo level meters with peak hold and `[-1, +1]` phase correlation indicator.
+- [ ] **3. Windows 7 Aero Glass Theme (`src/ui/app_window.cpp`, `src/ui/theme.*`, `src/ui/ui_state.*`)**:
+  - [ ] Enable true translucent Wayland/OpenGL framebuffer compositing (`SDL_WINDOW_TRANSPARENT`, `SDL_GL_ALPHA_SIZE = 8`, premultiplied-alpha `glClearColor` + opaque fallback when non-Aero themes are active) so desktop/background windows show cleanly behind glass surfaces.
+  - [ ] Integrate optional Wayland compositor backdrop blur (`ext_background_effect_v1` / `org_kde_kwin_blur` via `SDL_PROP_WINDOW_WAYLAND_*` pointers when advertised by the compositor), plus an OpenGL 3.3 Core in-app frosted-glass blur / specular sheen pass (`Kawase` blur FBO for internal glass panes/popups) so glass surfaces remain cohesive on compositors without native client-blur protocols.
+  - [ ] Add `ThemeId::Windows7Aero` (`5. Windows 7 Aero (Glass)` in `[Themes]` with glass tint/opacity tuning) featuring Aero double-bevel glass rims (`1px` bright inner highlight + `1px` dark outer rim), diagonal specular light streaks, glossy pill buttons/headers, and soft text-halo legibility over bright or dark wallpapers.
 - [ ] **Release `v0.6.1` Checkpoint**: Bump `version.hpp` to `v0.6.1`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.

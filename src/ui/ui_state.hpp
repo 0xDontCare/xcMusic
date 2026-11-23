@@ -267,9 +267,16 @@ struct UiTrack {
     uint8_t     camelot_key     = 7;      // 0..23
     float       global_energy   = 0.72f;
     float       vocal_activity  = 0.25f;
+    float       arousal         = 0.50f;  // Continuous [0.0, 1.0]: Calm <-> Exciting
+    float       valence         = 0.50f;  // Continuous [0.0, 1.0]: Passionate <-> Joyful
     int         mir_status      = 0;      // 0=PENDING, 1=DONE, 2=FAILED
+    int         mir_version     = 0;      // Per-track MIR version freshness
     uint32_t    num_beats       = 0;
     uint32_t    override_mask   = 0;
+
+    bool is_mir_fresh() const noexcept {
+        return in_library && track_id != 0 && mir_status == 1 && mir_version >= kCurrentMirVersion;
+    }
 
     float effective_replaygain_db(bool prefer_album) const noexcept {
         if (prefer_album) {
@@ -281,6 +288,20 @@ struct UiTrack {
         if (has_album_gain) return album_gain_db;
         return 0.0f;
     }
+};
+
+struct AutoDjPoolStatus {
+    size_t                total_items          = 0; // All entries in selected Mix Pool source
+    size_t                tracked_count        = 0; // Unique tracked library tracks in source
+    size_t                untracked_count      = 0; // Untracked/external items excluded from AutoDJ
+    size_t                analyzed_fresh_count = 0; // Tracked items with status==1 & mir_version>=kCurrentMirVersion
+    size_t                pending_or_stale_cnt = 0; // Tracked items missing or outdated MIR analysis
+    size_t                failed_count         = 0; // Tracked items with status==2 at current mir_version
+    size_t                ready_graph_nodes    = 0; // Valid planner graph nodes with real MIR cues
+    bool                  ready                = false;
+    std::string           block_reason;
+    std::vector<uint64_t> pool_tracked_ids;         // Unique tracked IDs in selected Mix Pool
+    std::vector<uint64_t> stale_or_pending_ids;     // Tracked IDs needing MIR analysis
 };
 
 struct UiState {
@@ -413,14 +434,16 @@ struct UiState {
 
     // AutoDJ state
     bool                 autodj_enabled = false;
-    int                  autodj_source_idx = 0; // 0=Current Queue, 1=Entire Library, 2=Filtered View
+    int                  autodj_source_idx = 0; // 0=Current Queue, 1=Entire Library, 2=Active Filter View
     TransitionTemplateId autodj_active_template = TRANS_T1_PHRASE_BLEND_BASS_SWAP;
     float                autodj_transition_progress = 0.0f; // 0.0 .. 1.0
     bool                 autodj_transition_active = false;
     bool                 autodj_prefetch_triggered = false;
-    int                  autodj_deck_a_track = 0;
-    int                  autodj_deck_b_track = 0;
-    int                  autodj_tracks_played_in_arc = 0;
+    int                  autodj_deck_a_track = -1;
+    int                  autodj_deck_b_track = -1;
+    uint64_t             autodj_loaded_deck_b_id = 0;
+    AutoDjPoolStatus     autodj_pool_status{};
+    MusicSquareBias      music_square_bias{};
     AutoDjTelemetry      autodj_telemetry{};
 
     // Full Visualizations tab state
@@ -446,9 +469,13 @@ struct UiState {
     void remove_watched_folder(const std::string& folder_path);
     void trigger_library_rescan();
     void trigger_mir_indexing(bool reanalyze_all = false);
+    void trigger_mir_indexing_for_pool(bool force_reanalyze = false);
     void rebuild_autodj_planner_pool();
-    void compute_autodj_next_plan(bool commit_step = false);
-    void trigger_autodj_transition_now();
+    bool set_autodj_enabled(bool enable);
+    bool toggle_autodj_enabled();
+    void set_autodj_source(int source_idx);
+    void set_music_square_bias(float valence, float arousal, float sharpness);
+    void compute_autodj_next_plan(bool commit_step = false, bool deterministic_preview = false);
     void prune_library_missing_files();
     void clear_library_database();
     int  remove_tracks_from_library(const std::vector<int>& track_indices);
