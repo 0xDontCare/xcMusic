@@ -279,8 +279,13 @@ public:
     static std::vector<std::string> import_m3u8(const std::string& m3u_path);
 
     // Persistent Player Session State (Volume, Seek, Queue, EQ, Layout)
-    bool save_session_state(const DbSessionState& state);
+    bool save_session_state(const DbSessionState& state,
+                            bool write_session_row = true,
+                            bool write_queue = true);
     bool load_session_state(DbSessionState& out_state);
+
+    uint64_t session_row_write_count() const noexcept { return session_row_writes_; }
+    uint64_t session_queue_write_count() const noexcept { return session_queue_writes_; }
 
     // Hashing Utilities
     static uint64_t compute_track_id(const std::string& canonical_path, int64_t mtime);
@@ -293,6 +298,8 @@ private:
 
     mutable std::mutex mutex_;
     sqlite3* db_ = nullptr;
+    uint64_t session_row_writes_   = 0;
+    uint64_t session_queue_writes_ = 0;
 };
 
 } // namespace xcm

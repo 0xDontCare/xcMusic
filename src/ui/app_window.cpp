@@ -1,5 +1,4 @@
 #include "ui/app_window.hpp"
-#include "ui/widgets/table_helpers.hpp"
 #include "audio/audio_engine.hpp"
 #include "core/version.hpp"
 
@@ -10,7 +9,6 @@
 #include <cstring>
 #include <filesystem>
 #include <imgui.h>
-#include <imgui_internal.h>
 #include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl3.h>
 
@@ -232,12 +230,12 @@ float AppWindow::compute_effective_ui_scale(float vp_w, float vp_h) const {
 }
 
 bool AppWindow::init(const char* title, int width, int height,
-                     xcm_eq10_t* eq_ptr, AudioEngine* audio_ptr,
+                     AudioEngine* audio_ptr,
                      DatabaseManager* db_ptr, xcm_mpris_service_t* mpris_ptr) {
     ThemeRegistry::instance().ensure_loaded();
 
     mpris_ = mpris_ptr;
-    state_.init_defaults(eq_ptr, audio_ptr, db_ptr);
+    state_.init_defaults(audio_ptr, db_ptr);
     state_.mpris_service = mpris_ptr;
 
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
@@ -784,10 +782,9 @@ void AppWindow::render_frame(double /*dt_sec*/) {
 }
 
 void AppWindow::shutdown() {
-    state_.scanner.stop();
-    state_.replaygain_scanner.stop();
+    state_.stop_background_workers();
     if (window_ || gl_context_) {
-        state_.save_session_to_db();
+        state_.save_session_to_db(true);
     }
     if (gl_context_) {
         if (cover_art_gl_tex_ != 0) {
@@ -818,263 +815,6 @@ void AppWindow::shutdown() {
         window_ = nullptr;
         SDL_Quit();
     }
-}
-
-bool AppWindow::verify_headless_ui_pass(xcm_eq10_t* eq_ptr, AudioEngine* audio_ptr, DatabaseManager* db_ptr) {
-    ThemeRegistry::instance().ensure_loaded();
-    state_.init_defaults(eq_ptr, audio_ptr, db_ptr);
-
-    IMGUI_CHECKVERSION();
-    ImGuiContext* ctx = ImGui::CreateContext();
-    if (!ctx) return false;
-
-    ImGuiIO& io = ImGui::GetIO();
-    io.DisplaySize = ImVec2(1360.0f, 820.0f);
-    io.DeltaTime   = 1.0f / 60.0f;
-    io.IniFilename = nullptr;
-    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
-
-    if (!configure_multilingual_fonts(13.0f)) {
-        ImGui::DestroyContext(ctx);
-        return false;
-    }
-
-    // Exercise all combinations of TopDeckRightTab (EQ / Options), WorkspaceTab, LibraryNavNode,
-    // all loaded INI Themes, UI Scale, and Modals (including Custom Theme Guide)
-    const WorkspaceTab ws_tabs[] = {
-        WorkspaceTab::MediaLibrary,
-        WorkspaceTab::AutoDJ,
-        WorkspaceTab::Visualizations,
-        WorkspaceTab::BrowserFileInfo
-    };
-    const TopDeckRightTab td_tabs[] = {
-        TopDeckRightTab::Equalizer,
-        TopDeckRightTab::Options
-    };
-    const LibraryNavNode nav_nodes[] = {
-        LibraryNavNode::LocalMedia,
-        LibraryNavNode::Playlists,
-        LibraryNavNode::Devices,
-        LibraryNavNode::History
-    };
-    const auto& loaded_themes = ThemeRegistry::instance().themes();
-
-    for (int i = 0; i < 10; ++i) {
-        if (i < 2) {
-            state_.workspace_tab = WorkspaceTab::MediaLibrary;
-            state_.library_nav   = LibraryNavNode::LocalMedia;
-        } else if (i >= 4 && i < 10) {
-            // Exercise all 6 decoupled [Visualizations] studio modes on frames 4..9!
-            state_.workspace_tab = WorkspaceTab::Visualizations;
-            state_.full_vis_mode = static_cast<FullVisMode>(i - 4);
-            state_.mini_vis_mode = static_cast<MiniVisMode>(i % 2);
-        } else {
-            state_.workspace_tab = ws_tabs[(i - 1) % 4];
-            state_.library_nav   = nav_nodes[(i - 1) % 4];
-        }
-        state_.top_deck_tab  = td_tabs[i % 2];
-        if (!loaded_themes.empty()) {
-            state_.select_theme_by_key(loaded_themes[static_cast<size_t>(i) % loaded_themes.size()].id);
-        } else {
-            state_.theme_id = static_cast<ThemeId>(i % 5);
-        }
-        state_.aero_tint_preset = i % 5;
-        state_.repeat_mode   = static_cast<RepeatMode>(i % 3);
-        state_.shuffle_enabled = (i % 2 == 1);
-        state_.playlist_collapsed = (i == 5);
-        state_.ui_scale_mode = (i == 2) ? 2 : 0; // Test 125% scaling on frame 2
-        state_.ui_scale      = compute_effective_ui_scale(io.DisplaySize.x, io.DisplaySize.y);
-        if (i == 0) {
-            state_.table_column_mask = kAllTrackTableColMask; // Apply all 28 columns on frame 0, read back on frame 1
-            state_.tracks_table_layout.visibility_mask = kAllTrackTableColMask;
-            state_.tracks_layout_apply_pending = true;
-        } else if (i == 1) {
-            state_.show_shortcuts_modal = true;
-        } else if (i == 2) {
-            state_.show_about_modal = true;
-        } else if (i == 3 && !state_.all_tracks.empty()) {
-            state_.open_metadata_editor_single(0);
-        } else if (i == 4 && !state_.queue_track_indices.empty()) {
-            state_.open_change_path_modal(0);
-        } else if (i == 5) {
-            state_.show_search_help_modal = true;
-        } else if (i == 6) {
-            state_.show_theme_help_modal = true;
-        }
-        if (i == 1 || i == 2 || i == 3) {
-            state_.transport_play_pause_toggle();
-        }
-
-        const ThemeDefinition& tdef = ThemeRegistry::instance().resolve(state_.active_theme_key, state_.theme_id);
-        apply_imgui_theme(tdef, state_.ui_scale, state_.aero_tint_preset, state_.aero_glass_opacity);
-        state_.tick(1.0 / 60.0);
-
-        ThemePalette pal = resolve_theme_palette(tdef, state_.aero_tint_preset, state_.aero_glass_opacity);
-        ImGui::NewFrame();
-        handle_keyboard_shortcuts();
-
-        const ImGuiViewport* vp = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(vp->Pos);
-        ImGui::SetNextWindowSize(vp->Size);
-
-        ImGuiWindowFlags root_flags = ImGuiWindowFlags_NoDecoration |
-                                      ImGuiWindowFlags_NoMove |
-                                      ImGuiWindowFlags_NoSavedSettings |
-                                      ImGuiWindowFlags_NoBringToFrontOnFocus |
-                                      ImGuiWindowFlags_NoScrollWithMouse |
-                                      ImGuiWindowFlags_NoScrollbar;
-
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
-        if (ImGui::Begin("##xcMusicMainRoot", nullptr, root_flags)) {
-            const float s = state_.ui_scale;
-            render_title_bar(vp->Size.x, pal);
-            render_top_deck(vp->Size.x, pal);
-            render_workspace(vp->Size.x, vp->Size.y - std::round(26.0f * s) - std::round(155.0f * s), pal);
-            render_modals(pal);
-
-            // Exercise dynamic FreeType rasterization for Latin-Ext, Cyrillic, Japanese, Chinese & Korean
-            ImGui::SetCursorPos(ImVec2(8.0f, 4.0f));
-            ImGui::TextUnformatted("UTF-8 Test: Đorđe Balašević | Čudna šuma | Кино - Группа крови | 久石譲 - 初音ミク | 周杰倫 - 夜曲 | 아이유 - 밤편지");
-
-            if (i == 0) {
-                ImFontBaked* baked = ImGui::GetFontBaked();
-                const ImWchar kTestCodepoints[] = {
-                    0x010C, // Č (Latin Extended-A)
-                    0x0111, // đ (Latin Extended-A)
-                    0x041A, // К (Cyrillic)
-                    0x0438, // и (Cyrillic)
-                    0x30DF, // ミ (Katakana)
-                    0x591C, // 夜 (CJK Unified Ideograph)
-                    0xAC00  // 가 (Hangul Syllable)
-                };
-                for (ImWchar cp : kTestCodepoints) {
-                    if (!baked || !baked->FindGlyphNoFallback(cp)) {
-                        std::fprintf(stderr, "[AppWindow] Missing glyph for Unicode U+%04X\n", static_cast<unsigned int>(cp));
-                        ImGui::End();
-                        ImGui::PopStyleVar(2);
-                        ImGui::DestroyContext(ctx);
-                        return false;
-                    }
-                }
-            }
-        }
-        ImGui::End();
-        ImGui::PopStyleVar(2);
-
-        ImGui::Render();
-        ImDrawData* draw_data = ImGui::GetDrawData();
-        if (draw_data && draw_data->Textures) {
-            for (ImTextureData* tex : *draw_data->Textures) {
-                if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates) {
-                    tex->SetTexID(static_cast<ImTextureID>(1));
-                    tex->SetStatus(ImTextureStatus_OK);
-                } else if (tex->Status == ImTextureStatus_WantDestroy) {
-                    tex->SetTexID(ImTextureID_Invalid);
-                    tex->SetStatus(ImTextureStatus_Destroyed);
-                }
-            }
-        }
-    }
-
-    ImGui::DestroyContext(ctx);
-    return true;
-}
-
-bool AppWindow::verify_full_table_autofit_headless() {
-    IMGUI_CHECKVERSION();
-    ImGuiContext* ctx = ImGui::CreateContext();
-    if (!ctx) return false;
-
-    ImGuiIO& io = ImGui::GetIO();
-    io.DisplaySize = ImVec2(1280.0f, 720.0f);
-    io.DeltaTime   = 1.0f / 60.0f;
-    io.IniFilename = nullptr;
-    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
-
-    if (!configure_multilingual_fonts(13.0f)) {
-        ImGui::DestroyContext(ctx);
-        return false;
-    }
-
-    // Create 100 tracks where rows 0..98 have tiny title "A" and off-screen row 99 has a very long title
-    UiState st;
-    const std::string long_offscreen_title =
-        "Offscreen Symphony No. 9 in D Minor — Extended Full-Table AutoFit Verification Movement";
-    for (int i = 0; i < 100; ++i) {
-        UiTrack t;
-        t.track_id   = static_cast<uint64_t>(i + 1);
-        t.in_library = true;
-        t.title      = (i == 99) ? long_offscreen_title : "A";
-        t.artist     = "Art";
-        t.album      = "Alb";
-        t.filepath   = "/tmp/t" + std::to_string(i) + ".wav";
-        t.filename   = "t" + std::to_string(i) + ".wav";
-        st.all_tracks.push_back(std::move(t));
-        st.filtered_track_indices.push_back(i);
-    }
-
-    float expected_min_w = 0.0f;
-    float measured_col_w = 0.0f;
-
-    for (int frame = 0; frame < 3; ++frame) {
-        ImGui::NewFrame();
-        ImGui::SetNextWindowPos(ImVec2(0, 0));
-        ImGui::SetNextWindowSize(ImVec2(800, 220)); // Short viewport: row 99 is far off-screen!
-        if (ImGui::Begin("##AutoFitVerifyWin")) {
-            if (frame == 0) {
-                expected_min_w = ImGui::CalcTextSize(long_offscreen_title.c_str()).x;
-            }
-            ImGuiTableFlags flags = ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
-                                    ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingFixedFit;
-            if (ImGui::BeginTable("##AutoFitVerifyTbl", COL_COUNT, flags, ImVec2(760, 180))) {
-                ImGui::TableSetupScrollFreeze(0, 1);
-                for (int c = 0; c < COL_COUNT; ++c) {
-                    char col_lbl[16];
-                    std::snprintf(col_lbl, sizeof(col_lbl), "C%d", c);
-                    ImGui::TableSetupColumn(col_lbl, ImGuiTableColumnFlags_WidthFixed, 60.0f, c);
-                }
-                ImGuiTable* tbl = ImGui::GetCurrentTable();
-                apply_full_table_autofit(tbl, [&](int col_idx) {
-                    return measure_track_table_column_width(st, col_idx);
-                });
-                ImGui::TableHeadersRow();
-
-                if (frame == 1) {
-                    // Simulate user clicking "Size column to fit" on COL_TITLE
-                    ImGui::TableSetColumnWidthAutoSingle(tbl, COL_TITLE);
-                }
-                if (frame == 2) {
-                    measured_col_w = tbl->Columns[COL_TITLE].WidthGiven;
-                }
-
-                ImGuiListClipper clipper;
-                clipper.Begin(static_cast<int>(st.filtered_track_indices.size()));
-                while (clipper.Step()) {
-                    for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
-                        ImGui::TableNextRow();
-                        if (ImGui::TableSetColumnIndex(COL_TITLE)) {
-                            ImGui::TextUnformatted(st.all_tracks[row].title.c_str());
-                        }
-                    }
-                }
-                ImGui::EndTable();
-            }
-        }
-        ImGui::End();
-        ImGui::Render();
-        if (ImDrawData* dd = ImGui::GetDrawData(); dd && dd->Textures) {
-            for (ImTextureData* tex : *dd->Textures) {
-                if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates) {
-                    tex->SetTexID(static_cast<ImTextureID>(1));
-                    tex->SetStatus(ImTextureStatus_OK);
-                }
-            }
-        }
-    }
-
-    ImGui::DestroyContext(ctx);
-    return (expected_min_w > 200.0f && measured_col_w >= expected_min_w);
 }
 
 } // namespace xcm

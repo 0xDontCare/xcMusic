@@ -23,8 +23,8 @@ At the start of any new session or subagent task:
 - **Languages**: **C17** (low-level audio callbacks, lock-free ring buffers, biquad filters, DSP primitives, `sd-bus` MPRIS2) and **C++20** (application state, SQLite3 database layer, TagLib scanner, AutoDJ Beam Search planner, Dear ImGui UI).
 - **Build System**: **CMake** ($\ge 3.25$) + **Ninja**, assisted by helper scripts in `scripts/`.
 - **Key Dependencies**:
-  - **System (`pkg-config`)**: `sdl3`, `wayland-client`, `opengl`, `egl`, `libpipewire-0.3`, `libpulse`, `alsa`, `sqlite3`, `taglib`, `vorbisfile`, `opusfile`, `flac`, `freetype2`, `rubberband`, `fftw3f`, `libxxhash`, `libsystemd` (`sd-bus`).
-  - **Vendored (`third_party/`, fetched via `scripts/setup_deps.sh`)**: `Dear ImGui` (docking branch + `imgui_freetype`), `miniaudio.h`, `stb_image.h`.
+  - **System (`pkg-config`)**: `sdl3`, `wayland-client`, `opengl`, `egl`, `libpipewire-0.3`, `libpulse`, `alsa`, `sqlite3`, `taglib`, `vorbisfile`, `opusfile`, `freetype2`, `fontconfig`, `rubberband`, `fftw3f`, `libxxhash`, `libsystemd` (`sd-bus`).
+  - **Vendored (`third_party/`, fetched via `scripts/setup_deps.sh`)**: `Dear ImGui` (docking branch + `imgui_freetype`, without `imgui_demo.cpp`), `miniaudio.h` (including `dr_flac`/`dr_mp3`/`dr_wav`), `stb_image.h`.
 
 ---
 
@@ -33,7 +33,7 @@ At the start of any new session or subagent task:
 ```text
 xcMusic/
 ├── AGENTS.md                 # This guide (entry point for all agents)
-├── CMakeLists.txt            # Root CMake build configuration
+├── CMakeLists.txt            # Root CMake build (xcmusic_core, xcMusic, optional xcMusic_tests/CTest)
 ├── _temp/                    # Original design specs (UI prototype HTML/PNG & AutoDJ_Spec.md)
 ├── docs/
 │   ├── ARCHITECTURE.md       # Threading model, SQLite WAL schema, DSP & UI architecture
@@ -41,17 +41,27 @@ xcMusic/
 │   └── PROGRESS.md           # Session-by-session log and active task tracker
 ├── scripts/
 │   ├── setup_deps.sh         # Installs Fedora -devel packages & fetches third_party libs
-│   └── build.sh              # Configures CMake + Ninja and builds xcMusic
+│   └── build.sh              # Configures CMake + Ninja and builds xcMusic (+ tests in Debug)
 ├── third_party/              # Downloaded header/source libs (ignored by git)
+├── themes/                   # Built-in INI .theme files (Classic Dark, Winamp, CRT, Wireframe, Win7 Aero)
+├── tests/                    # Standalone verification test runner (xcMusic_tests, CTest suites)
+│   ├── test_main.cpp         # Suite dispatcher + --diagnose-library <folder>
+│   ├── test_helpers.{hpp,cpp}# Synthetic WAV/PNG generators & TempDirGuard
+│   ├── test_db_library.cpp   # SQLite WAL, TagLib, Metadata/Search, Queue, Dirty Session, XDG Paths
+│   ├── test_audio_dsp.cpp    # AudioEngine, Gapless/Crossfade, FFT, SPSC Flush & Atomic EQ Stress
+│   ├── test_autodj.cpp       # MIR Indexer, Beam Search, BeatLooper/DubEcho/T1-T4, Async AutoDJ
+│   ├── test_replaygain.cpp   # BS.1770-4 / EBU R128, 4x True-Peak, Per-Album Pooling, Opus R128
+│   ├── test_ui_themes.cpp    # Popup Alignment, Auto-Fit, INI Themes, Fontconfig, Async UI Offload
+│   └── test_mpris.cpp        # MPRIS2 D-Bus, StatusNotifierItem/DBusMenu & Close-to-Tray
 └── src/
-    ├── main.cpp              # Application entry point
-    ├── core/                 # App lifecycle, config, theme manager, event bus
-    ├── audio/                # miniaudio device I/O, multi-format decoder, Dual-Deck engine
+    ├── main.cpp              # Slim CLI & application entry point (--portable, --db-path, launch paths)
+    ├── core/                 # App version metadata & XDG/portable database path resolution
+    ├── audio/                # miniaudio device I/O, multi-format decoder, Dual-Deck engine, ReplayGain 2.0
     ├── dsp/                  # C17 lock-free SPSC ring buffer, 10-band EQ, LR4 crossover, FFT tap
     ├── autodj/               # Offline MIR indexer (STFT/ODF/SSM/Key), Beam Search planner, T1-T4 mixer
     ├── db/                   # Unified SQLite3 WAL database, TagLib scanner, playlists, history
     ├── mpris/                # MPRIS2 D-Bus integration via libsystemd (sd-bus)
-    └── ui/                   # SDL3 Wayland window, Dear ImGui panels matching UI_prototype.html
+    └── ui/                   # SDL3 Wayland window, modular UiState (ui_state_*.cpp), UiAsyncWorker, panels
 ```
 
 ---
@@ -62,15 +72,22 @@ xcMusic/
   ```bash
   ./scripts/setup_deps.sh
   ```
-- **Build project (Debug by default, exports `compile_commands.json`)**:
+- **Build project (Debug by default with `XCMUSIC_BUILD_TESTS=ON`, exports `compile_commands.json`)**:
   ```bash
   ./scripts/build.sh
-  # Or Release build:
+  # Or Release build (XCMUSIC_BUILD_TESTS=OFF by default, zero test code in xcMusic):
   ./scripts/build.sh Release
+  ```
+- **Run modular verification test suites (Debug or `-DXCMUSIC_BUILD_TESTS=ON`)**:
+  ```bash
+  ctest --test-dir build --output-on-failure -j6
+  # Or invoke individual suites / MIR diagnostics directly:
+  ./build/xcMusic_tests --suite audio_dsp
+  ./build/xcMusic_tests --diagnose-library /path/to/music
   ```
 - **Direct CMake / Ninja commands**:
   ```bash
-  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DXCMUSIC_BUILD_TESTS=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
   ninja -C build
   ```
 
@@ -79,7 +96,7 @@ xcMusic/
 ## 5. Git Branching Strategy
 
 - **`main`**: Stable baseline, MVP checkpoints, and verified release builds only. Must always compile cleanly.
-- **`develop`**: Primary integration branch for ongoing development. Once a versioned roadmap phase reaches its desired outcome and stability on `develop` (building cleanly and passing `--verify-init`), merge it into `main` and tag the release.
+- **`develop`**: Primary integration branch for ongoing development. Once a versioned roadmap phase reaches its desired outcome and stability on `develop` (building cleanly in both `Debug` and `Release` and passing `ctest --test-dir build --output-on-failure`), merge it into `main` and tag the release.
 - **`feat/<topic>`** (optional for multi-step features): Branched off `develop` and merged back into `develop` once verified.
 
 ---

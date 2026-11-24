@@ -380,13 +380,13 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * s, 2.0f * s));
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * s, 1.0f * s));
 
-        const bool eq_on = state_.master_eq ? state_.master_eq->enabled : true;
+        const bool eq_on = state_.eq_enabled;
         if (eq_on) {
             ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
             ImGui::PushStyleColor(ImGuiCol_Text, pal.text_on_accent);
         }
         if (ImGui::SmallButton("On")) {
-            if (state_.master_eq) state_.master_eq->enabled = !state_.master_eq->enabled;
+            state_.set_eq_enabled(!state_.eq_enabled);
         }
         if (eq_on) ImGui::PopStyleColor(2);
 
@@ -398,6 +398,7 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
         }
         if (ImGui::SmallButton("Auto")) {
             state_.eq_auto = !state_.eq_auto;
+            state_.mark_session_dirty();
         }
         if (eq_auto) ImGui::PopStyleColor(2);
 
@@ -420,17 +421,20 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
         }
         ImGui::PopStyleVar(2);
 
-        // Preamp + 10 Frequency Sliders
+        // Preamp + 10 Frequency Sliders (synchronized atomically into AudioEngine at DSP block boundaries)
         ImGui::SetCursorPos(ImVec2(6.0f * s, 48.0f * s));
-        if (state_.master_eq) {
-            ImGui::PushID("EQSliders");
-            ImGui::VSliderFloat("##Pre", ImVec2(14.0f * s, 82.0f * s), &state_.master_eq->preamp_db, -12.0f, 12.0f, "");
+        ImGui::PushID("EQSliders");
+        {
+            float pre = state_.eq_preamp_db;
+            if (ImGui::VSliderFloat("##Pre", ImVec2(14.0f * s, 82.0f * s), &pre, -12.0f, 12.0f, "")) {
+                state_.set_eq_preamp_db(pre);
+            }
             if (ImGui::IsItemHovered()) {
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    state_.master_eq->preamp_db = 0.0f;
+                    state_.set_eq_preamp_db(0.0f);
                     ImGui::ClearActiveID();
                 }
-                ImGui::SetTooltip("Preamp: %+.1f dB (Double-click reset)", state_.master_eq->preamp_db);
+                ImGui::SetTooltip("Preamp: %+.1f dB (Double-click reset)", state_.eq_preamp_db);
             }
 
             static const char* kBandNames[XCM_EQ_BAND_COUNT] = {
@@ -439,22 +443,22 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
             for (size_t b = 0; b < XCM_EQ_BAND_COUNT; ++b) {
                 ImGui::SameLine(0.0f, 4.0f * s);
                 ImGui::PushID(static_cast<int>(b));
-                float g = state_.master_eq->band_gains_db[b];
+                float g = state_.eq_bands_db[b];
                 if (ImGui::VSliderFloat("##B", ImVec2(14.0f * s, 82.0f * s), &g, -12.0f, 12.0f, "")) {
-                    xcm_eq10_set_band_gain(state_.master_eq, b, g);
+                    state_.set_eq_band_gain(b, g);
                 }
                 if (ImGui::IsItemHovered()) {
                     if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                         g = 0.0f;
-                        xcm_eq10_set_band_gain(state_.master_eq, b, 0.0f);
+                        state_.set_eq_band_gain(b, 0.0f);
                         ImGui::ClearActiveID();
                     }
                     ImGui::SetTooltip("%s: %+.1f dB (Double-click reset)", kBandNames[b], g);
                 }
                 ImGui::PopID();
             }
-            ImGui::PopID();
         }
+        ImGui::PopID();
         dl->AddText(ImVec2(p0.x + 8.0f * s, p0.y + height - 18.0f * s), pal.text_secondary, "Pre  31  62 125 250 500 1k  2k  4k  8k 16k");
         ImGui::PopStyleVar(2);
 
@@ -464,11 +468,28 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
         static const char* kBackends[] = {"Out: PipeWire", "Out: PulseAudio", "Out: ALSA Direct"};
         ImGui::SetCursorPosX(7.0f * s);
         ImGui::SetNextItemWidth(width - 14.0f * s);
-        ImGui::Combo("##Backend", &state_.audio_backend_idx, kBackends, 3);
+        if (ImGui::Combo("##Backend", &state_.audio_backend_idx, kBackends, 3)) {
+            state_.apply_audio_output_settings();
+        }
+        if (ImGui::IsItemHovered()) {
+            const std::string active_be = state_.audio_engine ? state_.audio_engine->active_backend_name() : "Offline";
+            ImGui::SetTooltip("Select live audio output backend (reconfigures device without losing position).\nActive backend: %s", active_be.c_str());
+        }
 
         ImGui::SetCursorPosX(7.0f * s);
         ImGui::SetNextItemWidth(width - 14.0f * s);
-        ImGui::SliderInt("##Latency", &state_.buffer_latency_ms, 4, 40, "Buffer: %d ms");
+        if (ImGui::SliderInt("##Latency", &state_.buffer_latency_ms, 4, 40, "Buffer: %d ms")) {
+            state_.mark_session_dirty();
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            state_.apply_audio_output_settings();
+        }
+        if (ImGui::IsItemHovered()) {
+            const uint32_t period_fr = state_.audio_engine
+                                           ? state_.audio_engine->configured_period_frames()
+                                           : AudioEngine::compute_period_size_frames(48000.0f, state_.buffer_latency_ms);
+            ImGui::SetTooltip("Target audio output buffer latency (applied on release).\nPeriod size: %u frames", period_fr);
+        }
 
         static const char* kScaleModes[] = {
             "Scale: Auto (DPI)",
@@ -516,9 +537,14 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
             ImGui::SetTooltip("Sample-accurate gapless playback across standard queue tracks\n(active outside AutoDJ when Crossfade is Off).");
         }
         ImGui::SameLine(0.0f, 8.0f * s);
-        ImGui::Checkbox("ReplayGain", &state_.replaygain_enabled);
+        if (ImGui::Checkbox("ReplayGain", &state_.replaygain_enabled)) {
+            state_.sync_active_replaygain();
+            state_.mark_session_dirty();
+        }
         ImGui::SetCursorPosX(7.0f * s);
-        ImGui::Checkbox("Close [X] to Tray", &state_.close_to_tray);
+        if (ImGui::Checkbox("Close [X] to Tray", &state_.close_to_tray)) {
+            state_.mark_session_dirty();
+        }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("When enabled, pressing [X] hides the window to the system tray\nand keeps playback & MPRIS2 running (use Ctrl+Q or Tray menu to quit).");
         }

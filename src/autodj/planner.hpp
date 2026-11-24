@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -128,8 +129,28 @@ public:
     static constexpr float kViableCostThresh  = 1.5f;
     static constexpr float kBoltzmannTau      = 0.12f;
 
-    AutoDjPlanner() = default;
+    AutoDjPlanner();
     ~AutoDjPlanner() = default;
+    AutoDjPlanner(const AutoDjPlanner&) = default;
+    AutoDjPlanner& operator=(const AutoDjPlanner&) = default;
+    AutoDjPlanner(AutoDjPlanner&&) noexcept = default;
+    AutoDjPlanner& operator=(AutoDjPlanner&&) noexcept = default;
+
+    /**
+     * Returns an O(1) shallow-graph clone sharing the immutable PlannerTrackNode graph
+     * snapshot so Depth-3 Width-8 Beam Search can run safely off the UI thread.
+     */
+    AutoDjPlanner clone_for_async_planning() const { return *this; }
+
+    /**
+     * Applies a TransitionPlanResult computed asynchronously on a background thread
+     * back onto this planner instance, updating last_plan_ and (when commit_to_session)
+     * recording the selected incoming track in Tabu/cooldown state.
+     */
+    void apply_async_plan_result(const TransitionPlanResult& plan,
+                                 bool commit_to_session,
+                                 uint32_t next_prng_state);
+    uint32_t prng_state() const noexcept { return prng_state_; }
 
     /**
      * Loads or refreshes the in-memory track graph from DatabaseManager.
@@ -244,7 +265,7 @@ public:
                                               bool deterministic_argmin = false);
 
     // Accessors for UI inspection & telemetry
-    const std::vector<PlannerTrackNode>& nodes() const noexcept { return nodes_; }
+    const std::vector<PlannerTrackNode>& nodes() const noexcept { return graph_->nodes; }
     const PlannerTrackNode* find_node(uint64_t track_id) const noexcept;
     size_t tabu_size() const noexcept { return tabu_set_.size(); }
     int    transition_count() const noexcept { return transition_count_; }
@@ -259,6 +280,11 @@ public:
     static const char* mood_quadrant_label(float valence, float arousal) noexcept;
 
 private:
+    struct GraphSnapshot {
+        std::vector<PlannerTrackNode>        nodes;
+        std::unordered_map<uint64_t, size_t> id_to_index;
+    };
+
     void enforce_tabu_saturation_limit();
     float cooldown_penalty_for(const PlannerTrackNode& candidate,
                                const std::deque<uint32_t>& q_artist,
@@ -266,8 +292,7 @@ private:
 
     PlannerWeights                        weights_{};
     MusicSquareBias                       music_square_bias_{};
-    std::vector<PlannerTrackNode>         nodes_;
-    std::unordered_map<uint64_t, size_t>  id_to_index_;
+    std::shared_ptr<const GraphSnapshot>  graph_;
 
     // Session state (Section 5.2)
     std::unordered_set<uint64_t>          tabu_set_;

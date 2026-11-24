@@ -1,11 +1,20 @@
 #include "ui/theme.hpp"
 #include "ui/aero_glass.hpp"
+#include "core/app_paths.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <imgui_freetype.h>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#ifdef XCMUSIC_HAS_FONTCONFIG
+#include <fontconfig/fontconfig.h>
+#endif
 
 namespace xcm {
 
@@ -244,72 +253,275 @@ void apply_imgui_theme(ThemeId id, float ui_scale, int aero_tint_preset, float a
     apply_imgui_theme(ThemeRegistry::legacy_enum_to_key(id), id, ui_scale, aero_tint_preset, aero_glass_opacity);
 }
 
+namespace {
+
+struct DiscoveredFontEntry {
+    std::string path;
+    int         font_index = 0;
+};
+
+bool is_supported_font_file(const std::filesystem::path& p) {
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) {
+        return false;
+    }
+    std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return (ext == ".ttf" || ext == ".otf" || ext == ".ttc");
+}
+
+std::string font_dedup_key(const std::string& path, int index) {
+    std::error_code ec;
+    auto canon = std::filesystem::weakly_canonical(path, ec);
+    const std::string base = ec ? path : canon.string();
+    return base + "#" + std::to_string(std::max(0, index));
+}
+
+#ifdef XCMUSIC_HAS_FONTCONFIG
+bool fc_query_font(FcConfig* cfg,
+                   const char* family,
+                   uint32_t required_cp,
+                   bool prefer_mono,
+                   DiscoveredFontEntry& out) {
+    if (!cfg) return false;
+    FcPattern* pat = FcPatternCreate();
+    if (!pat) return false;
+
+    if (family && family[0] != '\0') {
+        FcPatternAddString(pat, FC_FAMILY, reinterpret_cast<const FcChar8*>(family));
+    }
+    if (prefer_mono) {
+        FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
+    }
+    FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_REGULAR);
+    FcPatternAddInteger(pat, FC_SLANT, FC_SLANT_ROMAN);
+    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    FcPatternAddBool(pat, FC_COLOR, FcFalse);
+
+    if (required_cp != 0) {
+        FcCharSet* cs = FcCharSetCreate();
+        if (cs) {
+            FcCharSetAddChar(cs, static_cast<FcChar32>(required_cp));
+            FcPatternAddCharSet(pat, FC_CHARSET, cs);
+            FcCharSetDestroy(cs);
+        }
+    }
+
+    FcConfigSubstitute(cfg, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+
+    FcResult res = FcResultNoMatch;
+    FcPattern* match = FcFontMatch(cfg, pat, &res);
+    bool ok = false;
+
+    if (match && res == FcResultMatch) {
+        FcBool scalable = FcFalse;
+        FcBool is_color = FcFalse;
+        FcPatternGetBool(match, FC_SCALABLE, 0, &scalable);
+        FcPatternGetBool(match, FC_COLOR, 0, &is_color);
+
+        bool cp_ok = true;
+        if (required_cp != 0) {
+            FcCharSet* match_cs = nullptr;
+            if (FcPatternGetCharSet(match, FC_CHARSET, 0, &match_cs) == FcResultMatch && match_cs) {
+                cp_ok = (FcCharSetHasChar(match_cs, static_cast<FcChar32>(required_cp)) == FcTrue);
+            } else {
+                cp_ok = false;
+            }
+        }
+
+        FcChar8* file_str = nullptr;
+        int face_idx = 0;
+        FcPatternGetInteger(match, FC_INDEX, 0, &face_idx);
+
+        if (scalable == FcTrue && is_color == FcFalse && cp_ok &&
+            FcPatternGetString(match, FC_FILE, 0, &file_str) == FcResultMatch && file_str) {
+            std::filesystem::path fpath(reinterpret_cast<const char*>(file_str));
+            if (is_supported_font_file(fpath)) {
+                out.path       = fpath.string();
+                out.font_index = std::max(0, face_idx);
+                ok = true;
+            }
+        }
+        FcPatternDestroy(match);
+    }
+
+    FcPatternDestroy(pat);
+    return ok;
+}
+#endif
+
+struct DiscoveredFontPlan {
+    bool                             has_primary = false;
+    DiscoveredFontEntry              primary{};
+    std::vector<DiscoveredFontEntry> fallbacks;
+};
+
+const DiscoveredFontPlan& get_discovered_font_plan() {
+    static const DiscoveredFontPlan kPlan = []() {
+        DiscoveredFontPlan plan{};
+        std::unordered_set<std::string> seen_keys;
+
+        auto try_set_primary = [&](const std::string& p, int idx = 0) -> bool {
+            if (plan.has_primary || !is_supported_font_file(p)) return false;
+            plan.has_primary        = true;
+            plan.primary.path       = p;
+            plan.primary.font_index = std::max(0, idx);
+            seen_keys.insert(font_dedup_key(p, plan.primary.font_index));
+            return true;
+        };
+
+        auto try_add_fallback = [&](const std::string& p, int idx = 0) {
+            if (!is_supported_font_file(p)) return;
+            const std::string key = font_dedup_key(p, idx);
+            if (!seen_keys.insert(key).second) return;
+            plan.fallbacks.push_back(DiscoveredFontEntry{p, std::max(0, idx)});
+        };
+
+        // 1. Check bundled assets/fonts/ in CWD and executable directory first
+        const std::filesystem::path exe_dir = executable_directory();
+        const std::filesystem::path bundled_primaries[] = {
+            std::filesystem::path("assets/fonts/primary.ttf"),
+            std::filesystem::path("assets/fonts/primary.otf"),
+            exe_dir / "assets/fonts/primary.ttf",
+            exe_dir / "assets/fonts/primary.otf"
+        };
+        for (const auto& bp : bundled_primaries) {
+            if (try_set_primary(bp.string(), 0)) break;
+        }
+
+        const std::filesystem::path bundled_fallbacks[] = {
+            std::filesystem::path("assets/fonts/fallback.ttf"),
+            std::filesystem::path("assets/fonts/fallback.ttc"),
+            exe_dir / "assets/fonts/fallback.ttf",
+            exe_dir / "assets/fonts/fallback.ttc"
+        };
+        for (const auto& bf : bundled_fallbacks) {
+            try_add_fallback(bf.string(), 0);
+        }
+
+#ifdef XCMUSIC_HAS_FONTCONFIG
+        // 2. Distro-agnostic system font discovery via Fontconfig
+        if (FcConfig* fc_cfg = FcInitLoadConfigAndFonts()) {
+            if (!plan.has_primary) {
+                static const char* kPreferredMonoFamilies[] = {
+                    "JetBrains Mono",
+                    "Adwaita Mono",
+                    "Source Code Pro",
+                    "Fira Code",
+                    "Liberation Mono",
+                    "Noto Sans Mono",
+                    "DejaVu Sans Mono",
+                    "Ubuntu Mono",
+                    "monospace"
+                };
+                for (const char* fam : kPreferredMonoFamilies) {
+                    DiscoveredFontEntry e{};
+                    if (fc_query_font(fc_cfg, fam, 0x0041u /* 'A' */, true, e)) {
+                        if (try_set_primary(e.path, e.font_index)) break;
+                    }
+                }
+            }
+
+            // Targeted Unicode script queries (Latin-Ext, Cyrillic, Greek, Japanese, CJK, Korean, RTL, Indic, Symbols)
+            static const uint32_t kScriptProbes[] = {
+                0x010Cu, // Latin Extended-A: Č
+                0x0111u, // Latin Extended-A: đ
+                0x041Au, // Cyrillic: К
+                0x03A9u, // Greek: Ω
+                0x30DFu, // Katakana: ミ
+                0x3042u, // Hiragana: あ
+                0x591Cu, // CJK Unified Ideograph: 夜
+                0xAC00u, // Hangul Syllable: 가
+                0x05D0u, // Hebrew: א
+                0x0627u, // Arabic: ا
+                0x0E01u, // Thai: ก
+                0x0915u, // Devanagari: क
+                0x0531u, // Armenian: Ա
+                0x10D0u, // Georgian: ა
+                0x266Bu  // Symbols: ♫
+            };
+            for (uint32_t cp : kScriptProbes) {
+                DiscoveredFontEntry e{};
+                if (fc_query_font(fc_cfg, nullptr, cp, false, e)) {
+                    try_add_fallback(e.path, e.font_index);
+                }
+            }
+
+            FcConfigDestroy(fc_cfg);
+        }
+#endif
+
+        // 3. Multi-distro static safety-net fallback paths (Fedora, Debian/Ubuntu, Arch, openSUSE)
+        if (!plan.has_primary) {
+            static const char* kStaticPrimaryPaths[] = {
+                "/usr/share/fonts/jetbrains-mono-fonts/JetBrainsMono-Regular.otf",
+                "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+                "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+                "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
+                "/usr/share/fonts/adobe-source-code-pro-fonts/SourceCodePro-Regular.otf",
+                "/usr/share/fonts/fira-code/FiraCode-Regular.ttf",
+                "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+                "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf",
+                "/usr/share/fonts/noto/NotoSansMono-Regular.ttf"
+            };
+            for (const char* p : kStaticPrimaryPaths) {
+                if (try_set_primary(p, 0)) break;
+            }
+        }
+
+        static const char* kStaticFallbackPaths[] = {
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/google-noto-emoji-fonts/NotoEmoji-Regular.ttf"
+        };
+        for (const char* p : kStaticFallbackPaths) {
+            try_add_fallback(p, 0);
+        }
+
+        return plan;
+    }();
+    return kPlan;
+}
+
+} // namespace
+
 bool configure_multilingual_fonts(float base_size_px) {
-    namespace fs = std::filesystem;
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
 
-    auto file_ok = [](const char* path) -> bool {
-        std::error_code ec;
-        return path && fs::exists(path, ec) && fs::is_regular_file(path, ec);
-    };
-
-    static const char* kPrimaryCandidates[] = {
-        "assets/fonts/primary.ttf",
-        "assets/fonts/primary.otf",
-        "/usr/share/fonts/jetbrains-mono-fonts/JetBrainsMono-Regular.otf",
-        "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
-        "/usr/share/fonts/adobe-source-code-pro-fonts/SourceCodePro-Regular.otf",
-        "/usr/share/fonts/fira-code/FiraCode-Regular.ttf",
-        "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
-        "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf"
-    };
-
+    const DiscoveredFontPlan& plan = get_discovered_font_plan();
     ImFont* base_font = nullptr;
-    std::string chosen_primary;
-    for (const char* cand : kPrimaryCandidates) {
-        if (file_ok(cand)) {
-            ImFontConfig cfg;
-            cfg.OversampleH = 2;
-            cfg.OversampleV = 1;
-            base_font = io.Fonts->AddFontFromFileTTF(cand, base_size_px, &cfg);
-            if (base_font) {
-                chosen_primary = cand;
-                break;
-            }
-        }
+
+    if (plan.has_primary) {
+        ImFontConfig cfg;
+        cfg.FontNo      = static_cast<ImU32>(plan.primary.font_index);
+        cfg.OversampleH = 2;
+        cfg.OversampleV = 1;
+        base_font = io.Fonts->AddFontFromFileTTF(plan.primary.path.c_str(), base_size_px, &cfg);
     }
 
     if (!base_font) {
         base_font = io.Fonts->AddFontDefault();
     }
 
-    static const char* kFallbackCandidates[] = {
-        "assets/fonts/fallback.ttf",
-        "assets/fonts/fallback.ttc",
-        "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-        "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf",
-        "/usr/share/fonts/google-droid-sans-fonts/DroidSansJapanese.ttf",
-        "/usr/share/fonts/google-droid-sans-fonts/DroidSansHebrew-Regular.ttf",
-        "/usr/share/fonts/google-droid-sans-fonts/DroidKufi-Regular.ttf",
-        "/usr/share/fonts/google-droid-sans-fonts/DroidSansThai.ttf",
-        "/usr/share/fonts/google-droid-sans-fonts/DroidSansDevanagari-Regular.ttf",
-        "/usr/share/fonts/google-droid-sans-fonts/DroidSansArmenian.ttf",
-        "/usr/share/fonts/google-droid-sans-fonts/DroidSansGeorgian.ttf",
-        "/usr/share/fonts/google-noto-emoji-fonts/NotoEmoji-Regular.ttf"
-    };
-
-    for (const char* fb_path : kFallbackCandidates) {
-        if (!file_ok(fb_path) || chosen_primary == fb_path) {
-            continue;
-        }
+    for (const auto& fb : plan.fallbacks) {
         ImFontConfig merge_cfg;
         merge_cfg.MergeMode   = true;
+        merge_cfg.FontNo      = static_cast<ImU32>(fb.font_index);
         merge_cfg.OversampleH = 1;
         merge_cfg.OversampleV = 1;
-        io.Fonts->AddFontFromFileTTF(fb_path, base_size_px, &merge_cfg);
+        io.Fonts->AddFontFromFileTTF(fb.path.c_str(), base_size_px, &merge_cfg);
     }
 
     return base_font != nullptr;

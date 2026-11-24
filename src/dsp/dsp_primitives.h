@@ -15,16 +15,28 @@ extern "C" {
  * Lock-Free Single-Producer Single-Consumer (SPSC) Ring Buffer for interleaved float PCM.
  */
 typedef struct {
-    float  *buffer;
-    size_t  capacity_frames; // Power of two
-    size_t  channels;
-    size_t  write_pos;
-    size_t  read_pos;
+    float   *buffer;
+    size_t   capacity_frames; // Power of two
+    size_t   channels;
+    size_t   write_pos;       // Written exclusively by single producer (or init/clear when stopped)
+    size_t   read_pos;        // Written exclusively by single consumer (or init/clear when stopped)
+    uint32_t flush_requested; // Lock-free cross-thread flush request consumed safely by single consumer
 } xcm_spsc_ring_t;
 
 bool   xcm_spsc_init(xcm_spsc_ring_t *rb, size_t capacity_frames, size_t channels);
 void   xcm_spsc_free(xcm_spsc_ring_t *rb);
+/**
+ * Resets ring buffer pointers directly. Safe ONLY when the consumer thread is stopped
+ * or when called exclusively from the single consumer thread.
+ */
 void   xcm_spsc_clear(xcm_spsc_ring_t *rb);
+/**
+ * Thread-safe SPSC flush request callable from any non-consumer thread (UI / producer).
+ * The single consumer atomically drains queued frames on its next xcm_spsc_pop() call,
+ * preserving strict single-writer ownership of read_pos.
+ */
+void   xcm_spsc_request_flush(xcm_spsc_ring_t *rb);
+bool   xcm_spsc_is_flush_pending(const xcm_spsc_ring_t *rb);
 size_t xcm_spsc_available_read(const xcm_spsc_ring_t *rb);
 size_t xcm_spsc_available_write(const xcm_spsc_ring_t *rb);
 size_t xcm_spsc_push(xcm_spsc_ring_t *rb, const float *frames, size_t frame_count);

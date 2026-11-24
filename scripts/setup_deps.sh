@@ -20,8 +20,8 @@ sudo dnf install -y \
     taglib-devel \
     libvorbis-devel \
     opusfile-devel \
-    flac-devel \
     freetype-devel \
+    fontconfig-devel \
     rubberband-devel \
     fftw-devel \
     xxhash-devel \

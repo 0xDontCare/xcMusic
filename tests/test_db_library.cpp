@@ -1,0 +1,859 @@
+#include "test_helpers.hpp"
+
+#include "audio/audio_engine.hpp"
+#include "audio/decoder.hpp"
+#include "autodj/indexer.hpp"
+#include "autodj/planner.hpp"
+#include "core/app_paths.hpp"
+#include "db/database.hpp"
+#include "db/library_scanner.hpp"
+#include "ui/ui_state.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sys/stat.h>
+#include <unordered_set>
+#include <taglib/fileref.h>
+#include <taglib/tag.h>
+
+namespace xcm::test {
+
+int run_suite_db_library() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    TempDirGuard tmp("db_library");
+    const fs::path& tmp_dir = tmp.path();
+
+    // 1. Phase 3 & 4.5: SQLite3 WAL schema, Multi-Threaded LibraryScanner, TagLib UTF-8, Playlists & .m3u8
+    xcm::DatabaseManager db;
+    if (!db.open(":memory:")) {
+        std::fprintf(stderr, "[FAIL] SQLite3 in-memory database initialization failed.\n");
+        return 1;
+    }
+
+    const std::string wav1     = (tmp_dir / "01_Test_Track_Alpha.wav").string();
+    const std::string wav2     = (tmp_dir / "02_Test_Track_Beta.wav").string();
+    const std::string wav3     = (tmp_dir / "03_Test_Track_Gamma.wav").string();
+    const std::string fake_mp3 = (tmp_dir / "99_Corrupted_Fake.mp3").string();
+    write_test_wav_file(wav1, 44100, 3000, 120.0f, true);
+    write_test_wav_file(wav2, 44100, 3200, 124.0f, false);
+    write_test_wav_file(wav3, 48000, 3000, 126.0f, true);
+
+    {
+        std::ofstream bad_ofs(fake_mp3, std::ios::binary | std::ios::trunc);
+        bad_ofs << "NOT_AN_AUDIO_FILE_MAGIC_SIGNATURE_TEST_1234567890";
+    }
+    if (xcm::TrackDecoder::probe_magic_signature(fake_mp3).format != xcm::AudioCodecFormat::Unknown ||
+        xcm::TrackDecoder::probe_magic_signature(wav1).format != xcm::AudioCodecFormat::Wav) {
+        std::fprintf(stderr, "[FAIL] Phase 4.5 magic byte signature probing failed.\n");
+        return 1;
+    }
+
+    {
+        TagLib::FileRef f1(wav1.c_str());
+        if (!f1.isNull() && f1.tag()) {
+            f1.tag()->setTitle(TagLib::String("Čudna šuma (夜の曲)", TagLib::String::UTF8));
+            f1.tag()->setArtist(TagLib::String("Кино & Đorđe", TagLib::String::UTF8));
+            f1.tag()->setAlbum(TagLib::String("Discovery Phase 3", TagLib::String::UTF8));
+            f1.tag()->setGenre(TagLib::String("Electronic", TagLib::String::UTF8));
+            f1.tag()->setYear(2026);
+            f1.tag()->setTrack(2);
+            f1.save();
+        }
+        TagLib::FileRef f2(wav2.c_str());
+        if (!f2.isNull() && f2.tag()) {
+            f2.tag()->setTitle(TagLib::String("Aerodynamic", TagLib::String::UTF8));
+            f2.tag()->setArtist(TagLib::String("Daft Punk", TagLib::String::UTF8));
+            f2.tag()->setAlbum(TagLib::String("Homework", TagLib::String::UTF8));
+            f2.tag()->setGenre(TagLib::String("House", TagLib::String::UTF8));
+            f2.tag()->setYear(2001);
+            f2.tag()->setTrack(1);
+            f2.save();
+        }
+        TagLib::FileRef f3(wav3.c_str());
+        if (!f3.isNull() && f3.tag()) {
+            f3.tag()->setTitle(TagLib::String("Veridis Quo", TagLib::String::UTF8));
+            f3.tag()->setArtist(TagLib::String("Daft Punk", TagLib::String::UTF8));
+            f3.tag()->setAlbum(TagLib::String("Homework", TagLib::String::UTF8));
+            f3.tag()->setGenre(TagLib::String("House", TagLib::String::UTF8));
+            f3.tag()->setYear(2001);
+            f3.tag()->setTrack(3);
+            f3.save();
+        }
+    }
+
+    db.add_library_folder(tmp_dir.string());
+    xcm::LibraryScanner scanner;
+    size_t scanned_count = scanner.scan_directories_sync(db, {tmp_dir.string()});
+    auto db_tracks = db.load_all_tracks();
+    if (scanned_count != 3 || db_tracks.size() != 3 || scanner.files_rejected() < 1) {
+        std::fprintf(stderr, "[FAIL] Phase 3/4.5 LibraryScanner failed (indexed=%zu, rejected=%zu).\n",
+                     db_tracks.size(), scanner.files_rejected());
+        return 1;
+    }
+
+    db.update_track_rating(db_tracks[0].track_id, 5);
+    db.record_play_history(db_tracks[0].track_id, false);
+    int64_t pl_id = db.create_playlist("Phase 3 Verification Mix");
+    db.save_playlist_tracks(pl_id, {db_tracks[0].track_id, db_tracks[1].track_id});
+    std::string m3u_file = (tmp_dir / "verify.m3u8").string();
+    bool m3u_exported = xcm::DatabaseManager::export_m3u8(m3u_file, db_tracks);
+    auto m3u_imported = xcm::DatabaseManager::import_m3u8(m3u_file);
+    if (!m3u_exported || m3u_imported.size() != db_tracks.size()) {
+        std::fprintf(stderr, "[FAIL] Phase 3 .m3u8 export/import verification failed.\n");
+        return 1;
+    }
+
+    // Run MIR once so Phase 7 Copy MIR BPM test has mir_bpm populated
+    xcm::MirIndexer mir_indexer;
+    if (mir_indexer.analyze_pending_sync(db, true) != 3) {
+        std::fprintf(stderr, "[FAIL] db_library MIR indexing prerequisite failed.\n");
+        return 1;
+    }
+    std::printf("  [OK] Phase 3 SQLite3 WAL + TagLib Scanner (%zu tracks, 1 playlist, .m3u8 I/O)\n", db_tracks.size());
+
+    // 2. Phase 3 & 4.5 UI State: Multi-Select Filters, Cumulative Sort, Shuffle History, Play/Pause & Session Persistence
+    xcm::AudioEngine audio;
+    if (!audio.init_dsp_buffers(44100.0f)) return 1;
+
+    xcm::UiState ui;
+    ui.init_defaults(&audio, &db);
+    ui.apply_eq_preset(1);
+    ui.tick(0.016);
+    if (ui.all_tracks.size() < 2 || ui.playlists.size() != 1 || ui.history_records.size() != 1) {
+        std::fprintf(stderr, "[FAIL] UiState SQLite synchronization failed.\n");
+        return 1;
+    }
+
+    ui.select_artist_item(1, false, false);
+    if (ui.filtered_track_indices.size() != 2) {
+        std::fprintf(stderr, "[FAIL] Single artist filter selection failed.\n");
+        return 1;
+    }
+    ui.select_artist_item(2, true, false);
+    if (ui.filtered_track_indices.size() != 3 || !ui.is_artist_selected(1) || !ui.is_artist_selected(2)) {
+        std::fprintf(stderr, "[FAIL] Ctrl+Click multi-artist filter selection failed.\n");
+        return 1;
+    }
+    ui.select_album_item(1, false, false);
+    ui.select_album_item(2, false, true);
+    if (ui.filtered_track_indices.size() != 3 || !ui.is_album_selected(1) || !ui.is_album_selected(2)) {
+        std::fprintf(stderr, "[FAIL] Shift+Click multi-album filter selection failed.\n");
+        return 1;
+    }
+    ui.reset_library_filter_selections();
+    ui.rebuild_library_filters();
+
+    if (ui.all_tracks.size() >= 3) {
+        ui.all_tracks[0].disc_num  = 2; ui.all_tracks[0].track_num = 1;
+        ui.all_tracks[1].disc_num  = 1; ui.all_tracks[1].track_num = 2;
+        ui.all_tracks[2].disc_num  = 1; ui.all_tracks[2].track_num = 1;
+        ui.apply_column_sort(xcm::COL_TRACK_NUM, true);
+        ui.apply_column_sort(xcm::COL_DISC_NUM, true);
+        const auto& r0 = ui.all_tracks[ui.filtered_track_indices[0]];
+        const auto& r1 = ui.all_tracks[ui.filtered_track_indices[1]];
+        const auto& r2 = ui.all_tracks[ui.filtered_track_indices[2]];
+        if (r0.disc_num != 1 || r0.track_num != 1 ||
+            r1.disc_num != 1 || r1.track_num != 2 ||
+            r2.disc_num != 2 || r2.track_num != 1) {
+            std::fprintf(stderr, "[FAIL] Phase 4.5 cumulative stable_sort (Track # then Disc #) failed.\n");
+            return 1;
+        }
+    }
+
+    // Shuffle history
+    ui.queue_track_indices = {0, 1, 2};
+    ui.active_queue_pos    = 0;
+    ui.shuffle_enabled     = true;
+    ui.reset_shuffle_history();
+    ui.transport_next();
+    int second_pos = ui.active_queue_pos;
+    ui.transport_next();
+    ui.elapsed_sec = 0.0;
+    ui.transport_prev();
+    if (ui.active_queue_pos != second_pos) {
+        std::fprintf(stderr, "[FAIL] Phase 4.5 Shuffle History Prev navigation failed.\n");
+        return 1;
+    }
+    ui.elapsed_sec = 0.0;
+    ui.transport_prev();
+    if (ui.active_queue_pos != 0) {
+        std::fprintf(stderr, "[FAIL] Phase 4.5 Shuffle History initial track restoration failed.\n");
+        return 1;
+    }
+
+    // Unified Play / Pause toggle
+    ui.transport_stop();
+    ui.transport_play_pause_toggle();
+    if (ui.playback_status != xcm::PlaybackStatus::Playing) return 1;
+    ui.transport_play_pause_toggle();
+    if (ui.playback_status != xcm::PlaybackStatus::Paused) return 1;
+    ui.transport_play_pause_toggle();
+    if (ui.playback_status != xcm::PlaybackStatus::Playing) return 1;
+
+    // Session state persistence
+    ui.volume_pct = 64.0f;
+    ui.pan_balance = -0.25f;
+    ui.repeat_mode = xcm::RepeatMode::Off;
+    ui.shuffle_enabled = true;
+    ui.close_to_tray = true;
+    ui.ui_scale_mode = 2;
+    ui.audio_backend_idx = 2;
+    ui.buffer_latency_ms = 20;
+    ui.set_column_visible(xcm::COL_BITRATE, true);
+    ui.set_column_visible(xcm::COL_COMPOSER, true);
+    ui.set_column_visible(xcm::COL_DATE_ADDED, true);
+    uint64_t expected_mask = ui.table_column_mask;
+    ui.tracks_table_layout.column_order.resize(xcm::COL_COUNT);
+    ui.tracks_table_layout.column_widths.resize(xcm::COL_COUNT, 90.0f);
+    for (int c = 0; c < xcm::COL_COUNT; ++c) {
+        ui.tracks_table_layout.column_order[c] = static_cast<int16_t>(c);
+    }
+    std::swap(ui.tracks_table_layout.column_order[xcm::COL_ARTIST],
+              ui.tracks_table_layout.column_order[xcm::COL_ALBUM]);
+    ui.tracks_table_layout.column_widths[xcm::COL_TITLE] = 275.0f;
+    ui.apply_artist_column_sort(xcm::ART_COL_TRACKS, false);
+    ui.apply_album_column_sort(xcm::ALB_COL_YEAR, false);
+    ui.select_theme_by_key("winamp_retro");
+    ui.queue_track_indices = {0, 1};
+    ui.active_queue_pos = 1;
+    ui.selected_queue_pos = 1;
+    ui.elapsed_sec = 0.75;
+    ui.save_session_to_db(true);
+
+    xcm::UiState restored_ui;
+    restored_ui.init_defaults(&audio, &db);
+    if (std::fabs(restored_ui.volume_pct - 64.0f) > 0.01f ||
+        std::fabs(restored_ui.pan_balance - (-0.25f)) > 0.01f ||
+        restored_ui.repeat_mode != xcm::RepeatMode::Off ||
+        !restored_ui.shuffle_enabled ||
+        !restored_ui.close_to_tray ||
+        restored_ui.ui_scale_mode != 2 ||
+        restored_ui.audio_backend_idx != 2 ||
+        restored_ui.buffer_latency_ms != 20 ||
+        restored_ui.table_column_mask != expected_mask ||
+        restored_ui.tracks_table_layout.column_order.size() != xcm::COL_COUNT ||
+        restored_ui.tracks_table_layout.column_order[xcm::COL_ARTIST] != xcm::COL_ALBUM ||
+        std::fabs(restored_ui.tracks_table_layout.column_widths[xcm::COL_TITLE] - 275.0f) > 0.1f ||
+        restored_ui.artist_sort_col != xcm::ART_COL_TRACKS ||
+        restored_ui.artist_sort_ascending ||
+        restored_ui.album_sort_col != xcm::ALB_COL_YEAR ||
+        restored_ui.album_sort_ascending ||
+        restored_ui.theme_id != xcm::ThemeId::WinampRetro ||
+        restored_ui.queue_track_indices.size() != 2 ||
+        restored_ui.active_queue_pos != 1 ||
+        std::fabs(restored_ui.elapsed_sec - 0.75) > 0.05) {
+        std::fprintf(stderr, "[FAIL] Session state & persistent table layout restoration failed.\n");
+        return 1;
+    }
+    std::printf("  [OK] Phase 3 & 4.5 UI State (Cumulative Sort, Shuffle History, 64-bit Column Layouts)\n");
+
+    // 3. Phase 7: Extended Metadata Engine, DB Overrides, Authoritative BPM, Tag Writer, Batch Edit, RO, Structured Search
+    {
+        xcm::DatabaseManager legacy_db;
+        if (!legacy_db.open(":memory:")) return 1;
+        sqlite3_exec(legacy_db.handle(), "DROP TABLE tracks;", nullptr, nullptr, nullptr);
+        sqlite3_exec(legacy_db.handle(),
+                     "CREATE TABLE tracks ("
+                     "track_id INTEGER PRIMARY KEY, filepath TEXT NOT NULL UNIQUE, mtime INTEGER NOT NULL,"
+                     "file_size INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '',"
+                     "artist TEXT NOT NULL DEFAULT '', artist_hash INTEGER NOT NULL DEFAULT 0,"
+                     "album TEXT NOT NULL DEFAULT '', album_hash INTEGER NOT NULL DEFAULT 0,"
+                     "genre TEXT NOT NULL DEFAULT '', year INTEGER NOT NULL DEFAULT 0,"
+                     "track_num INTEGER NOT NULL DEFAULT 0, duration_sec REAL NOT NULL DEFAULT 0.0,"
+                     "bitrate_kbps INTEGER NOT NULL DEFAULT 0, sample_rate INTEGER NOT NULL DEFAULT 0,"
+                     "channels INTEGER NOT NULL DEFAULT 2, rating INTEGER NOT NULL DEFAULT 0,"
+                     "play_count INTEGER NOT NULL DEFAULT 0, last_played_at INTEGER NOT NULL DEFAULT 0);",
+                     nullptr, nullptr, nullptr);
+        if (!legacy_db.initialize_schema()) {
+            std::fprintf(stderr, "[FAIL] Phase 7 ALTER TABLE migration from legacy tracks schema failed.\n");
+            return 1;
+        }
+
+        xcm::TrackTagUpdate ext_upd{};
+        ext_upd.field_mask     = xcm::OVR_ALBUM_ARTIST | xcm::OVR_COMPOSER | xcm::OVR_PUBLISHER |
+                                 xcm::OVR_COMMENT | xcm::OVR_DISC_NUM | xcm::OVR_TAG_BPM |
+                                 xcm::OVR_CAMELOT_KEY | xcm::OVR_TRACK_GAIN | xcm::OVR_ALBUM_GAIN;
+        ext_upd.album_artist   = "Daft Punk (Album Artist)";
+        ext_upd.composer       = "Thomas Bangalter";
+        ext_upd.publisher      = "Virgin Records";
+        ext_upd.comment        = "Phase 7 Extended Metadata Comment";
+        ext_upd.disc_num       = 2;
+        ext_upd.tag_bpm        = 128.0f;
+        ext_upd.has_key_str    = true;
+        ext_upd.key_str        = "9A";
+        ext_upd.has_track_gain = true;
+        ext_upd.track_gain_db  = -6.02f;
+        ext_upd.has_album_gain = true;
+        ext_upd.album_gain_db  = -5.50f;
+        std::string write_err;
+        if (!xcm::LibraryScanner::write_tags_to_file(wav2, ext_upd, &write_err)) {
+            std::fprintf(stderr, "[FAIL] Phase 7 write_tags_to_file on wav2 failed: %s\n", write_err.c_str());
+            return 1;
+        }
+
+        int64_t orig_date_added = 0;
+        for (const auto& r : db.load_all_tracks()) {
+            if (r.filepath == wav2) { orig_date_added = r.date_added; break; }
+        }
+        scanner.scan_directories_sync(db, {tmp_dir.string()});
+        xcm::DbTrackRecord rec_wav2{};
+        bool found_wav2 = false;
+        for (const auto& r : db.load_all_tracks()) {
+            if (r.filepath == wav2) { rec_wav2 = r; found_wav2 = true; break; }
+        }
+        if (!found_wav2 ||
+            rec_wav2.album_artist != "Daft Punk (Album Artist)" ||
+            rec_wav2.composer != "Thomas Bangalter" ||
+            rec_wav2.publisher != "Virgin Records" ||
+            rec_wav2.comment != "Phase 7 Extended Metadata Comment" ||
+            rec_wav2.disc_num != 2 ||
+            rec_wav2.codec_type != "WAV (PCM/IEEE)" ||
+            !rec_wav2.has_track_gain || std::fabs(rec_wav2.track_gain_db - (-6.02f)) > 0.05f ||
+            !rec_wav2.has_album_gain || std::fabs(rec_wav2.album_gain_db - (-5.50f)) > 0.05f ||
+            std::fabs(rec_wav2.tag_bpm - 128.0f) > 0.05f ||
+            std::fabs(rec_wav2.nominal_bpm - 128.0f) > 0.05f ||
+            rec_wav2.date_added == 0 || (orig_date_added > 0 && rec_wav2.date_added != orig_date_added) ||
+            rec_wav2.last_updated_at == 0) {
+            std::fprintf(stderr, "[FAIL] Phase 7 extended PropertyMap extraction / date_added preservation failed.\n");
+            return 1;
+        }
+
+        xcm::AutoDjPlanner p7_planner;
+        p7_planner.rebuild_graph_from_db(db);
+        const auto* pn2 = p7_planner.find_node(rec_wav2.track_id);
+        if (!pn2 || std::fabs(pn2->nominal_bpm - 128.0f) > 0.05f) {
+            std::fprintf(stderr, "[FAIL] Phase 7 authoritative tag_bpm precedence in AutoDjPlanner failed.\n");
+            return 1;
+        }
+
+        xcm::UiState p7_ui;
+        p7_ui.init_defaults(&audio, &db);
+        int wav1_idx = -1, wav2_idx = -1;
+        for (int i = 0; i < static_cast<int>(p7_ui.all_tracks.size()); ++i) {
+            if (p7_ui.all_tracks[i].filepath == wav1) wav1_idx = i;
+            if (p7_ui.all_tracks[i].filepath == wav2) wav2_idx = i;
+        }
+        if (wav1_idx < 0 || wav2_idx < 0) return 1;
+
+        p7_ui.open_metadata_editor_single(wav1_idx);
+        p7_ui.metadata_editor_copy_mir_bpm();
+        if (p7_ui.metadata_editor.bpm_str[0] == '\0' || !(p7_ui.metadata_editor.dirty_field_mask & xcm::OVR_TAG_BPM)) {
+            std::fprintf(stderr, "[FAIL] Phase 7 Copy MIR nominal_bpm to BPM Tag failed.\n");
+            return 1;
+        }
+        std::snprintf(p7_ui.metadata_editor.title, sizeof(p7_ui.metadata_editor.title), "Overridden DB Title");
+        p7_ui.metadata_editor.dirty_field_mask |= xcm::OVR_TITLE;
+        if (!p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::DatabaseOnly)) {
+            std::fprintf(stderr, "[FAIL] Phase 7 Save to Database override failed.\n");
+            return 1;
+        }
+
+        scanner.scan_directories_sync(db, {tmp_dir.string()});
+        p7_ui.reload_from_database();
+        bool override_survived = false;
+        for (const auto& t : p7_ui.all_tracks) {
+            if (t.filepath == wav1 && t.title == "Overridden DB Title" && t.tag_bpm > 0.0f && t.override_mask != 0) {
+                override_survived = true;
+                break;
+            }
+        }
+        if (!override_survived) {
+            std::fprintf(stderr, "[FAIL] Phase 7 DB metadata override was lost after folder rescan.\n");
+            return 1;
+        }
+
+        for (int i = 0; i < static_cast<int>(p7_ui.all_tracks.size()); ++i) {
+            if (p7_ui.all_tracks[i].filepath == wav1) wav1_idx = i;
+            if (p7_ui.all_tracks[i].filepath == wav2) wav2_idx = i;
+        }
+        p7_ui.open_metadata_editor_single(wav1_idx);
+        p7_ui.metadata_editor_clear_db_overrides();
+        if (p7_ui.all_tracks[wav1_idx].title == "Overridden DB Title") {
+            std::fprintf(stderr, "[FAIL] Phase 7 Clear DB overrides failed.\n");
+            return 1;
+        }
+
+        std::string orig_title_a = p7_ui.all_tracks[wav1_idx].title;
+        std::string orig_title_b = p7_ui.all_tracks[wav2_idx].title;
+        p7_ui.open_metadata_editor({wav1_idx, wav2_idx});
+        std::snprintf(p7_ui.metadata_editor.publisher, sizeof(p7_ui.metadata_editor.publisher), "Batch Label 2026");
+        p7_ui.metadata_editor.dirty_field_mask |= xcm::OVR_PUBLISHER;
+        if (!p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::Both) ||
+            p7_ui.all_tracks[wav1_idx].publisher != "Batch Label 2026" ||
+            p7_ui.all_tracks[wav2_idx].publisher != "Batch Label 2026" ||
+            p7_ui.all_tracks[wav1_idx].title != orig_title_a ||
+            p7_ui.all_tracks[wav2_idx].title != orig_title_b) {
+            std::fprintf(stderr, "[FAIL] Phase 7 batch multi-track Save Both failed.\n");
+            return 1;
+        }
+
+        p7_ui.open_metadata_editor_single(wav2_idx);
+        std::snprintf(p7_ui.metadata_editor.key_str, sizeof(p7_ui.metadata_editor.key_str), "9A");
+        p7_ui.metadata_editor.dirty_field_mask |= xcm::OVR_CAMELOT_KEY;
+        if (!p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::FileOnly) ||
+            p7_ui.all_tracks[wav2_idx].camelot_key != 8) {
+            std::fprintf(stderr, "[FAIL] Phase 7 Write to File Key (9A) sync failed.\n");
+            return 1;
+        }
+
+        std::string ro_wav = (tmp_dir / "98_ReadOnly.wav").string();
+        write_test_wav_file(ro_wav, 44100, 1500, 120.0f, true);
+        ::chmod(ro_wav.c_str(), 0444);
+        xcm::TrackTagUpdate ro_upd{};
+        ro_upd.field_mask = xcm::OVR_TITLE;
+        ro_upd.title = "Should Fail";
+        std::string ro_err;
+        bool ro_ok = xcm::LibraryScanner::write_tags_to_file(ro_wav, ro_upd, &ro_err);
+        ::chmod(ro_wav.c_str(), 0644);
+        fs::remove(ro_wav, ec);
+        if (ro_ok || ro_err.empty()) {
+            std::fprintf(stderr, "[FAIL] Phase 7 read-only file write should fail with error.\n");
+            return 1;
+        }
+
+        fs::path ext_dir = tmp_dir / "p7_ext_outside";
+        fs::create_directories(ext_dir, ec);
+        std::string ext_wav = (ext_dir / "external_untracked.wav").string();
+        write_test_wav_file(ext_wav, 44100, 1500, 120.0f, true);
+        // Move ext_wav to a sibling dir outside watched tmp_dir
+        TempDirGuard ext_tmp("db_library_ext");
+        std::string ext_outside = (ext_tmp.path() / "external_untracked.wav").string();
+        write_test_wav_file(ext_outside, 44100, 1500, 120.0f, true);
+        p7_ui.play_external_file(ext_outside);
+        int ext_idx = static_cast<int>(p7_ui.all_tracks.size()) - 1;
+        if (ext_idx < 0 || p7_ui.all_tracks[ext_idx].in_library || db.has_track_by_filepath(ext_outside)) {
+            std::fprintf(stderr, "[FAIL] Phase 7 external file outside watched folders was wrongly inserted into DB.\n");
+            return 1;
+        }
+        p7_ui.open_metadata_editor_single(ext_idx);
+        std::snprintf(p7_ui.metadata_editor.title, sizeof(p7_ui.metadata_editor.title), "External Edited Title");
+        p7_ui.metadata_editor.dirty_field_mask |= xcm::OVR_TITLE;
+        if (p7_ui.metadata_editor.all_targets_tracked ||
+            p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::DatabaseOnly) ||
+            p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::Both) ||
+            !p7_ui.metadata_editor_apply_save(xcm::MetadataSaveMode::FileOnly) ||
+            p7_ui.all_tracks[ext_idx].title != "External Edited Title" ||
+            db.has_track_by_filepath(ext_outside)) {
+            std::fprintf(stderr, "[FAIL] Phase 7 untracked/external file Save Mode enforcement failed.\n");
+            return 1;
+        }
+        audio.stop();
+
+        // Structured query search engine
+        std::snprintf(p7_ui.search_query, sizeof(p7_ui.search_query), "?artist=\"daft punk\"&album=\"homework\"");
+        p7_ui.rebuild_library_filters();
+        if (p7_ui.filtered_track_indices.size() != 2) return 1;
+
+        std::snprintf(p7_ui.search_query, sizeof(p7_ui.search_query), "?artist=\"daft punk\"&composer=\"thomas bangalter\"&bpm=\"128\"");
+        p7_ui.rebuild_library_filters();
+        if (p7_ui.filtered_track_indices.size() != 1 ||
+            p7_ui.all_tracks[p7_ui.filtered_track_indices[0]].title != "Aerodynamic") {
+            std::fprintf(stderr, "[FAIL] Phase 7 structured query ?artist&composer&bpm failed.\n");
+            return 1;
+        }
+
+        std::snprintf(p7_ui.search_query, sizeof(p7_ui.search_query), "?artist=\"Кино & Đorđe\"&year=\"2026\"");
+        p7_ui.rebuild_library_filters();
+        if (p7_ui.filtered_track_indices.size() != 1) {
+            std::fprintf(stderr, "[FAIL] Phase 7 structured query with embedded '&' inside quotes failed.\n");
+            return 1;
+        }
+
+        p7_ui.search_query[0] = '\0';
+        p7_ui.reset_library_filter_selections();
+        p7_ui.rebuild_library_filters();
+        p7_ui.apply_artist_column_sort(xcm::ART_COL_TRACKS, false);
+        p7_ui.apply_album_column_sort(xcm::ALB_COL_YEAR, false);
+        if (p7_ui.artist_filters.empty() || !p7_ui.artist_filters[0].is_all_row ||
+            p7_ui.album_filters.empty()  || !p7_ui.album_filters[0].is_all_row) {
+            return 1;
+        }
+        p7_ui.play_filtered_tracks_from_row(1);
+        if (p7_ui.queue_track_indices.size() != p7_ui.filtered_track_indices.size() ||
+            p7_ui.active_queue_pos != 1) {
+            return 1;
+        }
+    }
+    std::printf("  [OK] Phase 7 Extended Metadata Engine (28 Cols, DB Overrides, TagLib Write/Batch/RO, ?field Query)\n");
+
+    // 4. Phase 8: Active Queue Multi-Selection, Untracked Session Persist, Sort/Crop/Dedup/Path, Cached Active Playback
+    {
+        xcm::DatabaseManager leg_qdb;
+        if (!leg_qdb.open(":memory:")) return 1;
+        sqlite3_exec(leg_qdb.handle(), "DROP TABLE IF EXISTS session_queue;", nullptr, nullptr, nullptr);
+        sqlite3_exec(leg_qdb.handle(),
+                     "CREATE TABLE session_queue (position INTEGER PRIMARY KEY, track_id INTEGER NOT NULL);",
+                     nullptr, nullptr, nullptr);
+        if (!leg_qdb.initialize_schema()) return 1;
+
+        fs::path p8_lib_dir = tmp_dir / "p8_library";
+        fs::path p8_ext_dir = tmp_dir / "p8_external_dir";
+        fs::create_directories(p8_lib_dir, ec);
+        fs::create_directories(p8_ext_dir, ec);
+
+        std::string p8_t1   = (p8_lib_dir / "02_B_Track.wav").string();
+        std::string p8_t2   = (p8_lib_dir / "01_A_Track.wav").string();
+        std::string p8_t3   = (p8_lib_dir / "03_C_Track.wav").string();
+        std::string p8_ext1 = (p8_ext_dir / "z_ext_beta.wav").string();
+        std::string p8_ext2 = (p8_ext_dir / "a_ext_alpha.wav").string();
+
+        write_test_wav_file(p8_t1, 44100, 1200, 122.0f, true);
+        write_test_wav_file(p8_t2, 44100, 1200, 126.0f, false);
+        write_test_wav_file(p8_t3, 44100, 1200, 130.0f, true);
+        write_test_wav_file(p8_ext1, 44100, 1200, 118.0f, true);
+        write_test_wav_file(p8_ext2, 44100, 1200, 124.0f, false);
+
+        auto tag_file = [](const std::string& fp, const char* title, const char* artist, const char* album) {
+            xcm::TrackTagUpdate u{};
+            u.field_mask = xcm::OVR_TITLE | xcm::OVR_ARTIST | xcm::OVR_ALBUM;
+            u.title  = title;
+            u.artist = artist;
+            u.album  = album;
+            return xcm::LibraryScanner::write_tags_to_file(fp, u);
+        };
+        if (!tag_file(p8_t1, "Zulu Song", "Artist One", "Album Alpha") ||
+            !tag_file(p8_t2, "Alpha Song", "Artist One", "Album Beta") ||
+            !tag_file(p8_t3, "Middle Song", "Artist Two", "Album Alpha") ||
+            !tag_file(p8_ext1, "External Beta", "Guest DJ", "Guest Promo") ||
+            !tag_file(p8_ext2, "External Alpha", "Guest DJ", "Guest Promo")) {
+            return 1;
+        }
+
+        xcm::DatabaseManager p8_db;
+        if (!p8_db.open(":memory:")) return 1;
+        p8_db.add_library_folder(p8_lib_dir.string());
+        xcm::LibraryScanner p8_scan;
+        if (p8_scan.scan_directories_sync(p8_db, {p8_lib_dir.string()}) != 3) return 1;
+
+        xcm::UiState p8_ui;
+        p8_ui.init_defaults(nullptr, &p8_db);
+        p8_ui.queue_play_tracks({0, 1, 2});
+
+        p8_ui.select_queue_pos(0, false, false);
+        p8_ui.select_queue_pos(2, true, false);
+        auto sel_pos = p8_ui.get_selected_queue_positions();
+        if (sel_pos.size() != 2 || sel_pos[0] != 0 || sel_pos[1] != 2) return 1;
+        p8_ui.queue_invert_selection();
+        sel_pos = p8_ui.get_selected_queue_positions();
+        if (sel_pos.size() != 1 || sel_pos[0] != 1) return 1;
+        p8_ui.select_queue_pos(0, false, false);
+        p8_ui.select_queue_pos(2, false, true);
+        if (p8_ui.get_selected_queue_positions().size() != 3) return 1;
+        p8_ui.queue_select_none();
+        if (!p8_ui.get_selected_queue_positions().empty()) return 1;
+        p8_ui.queue_select_all();
+        if (p8_ui.get_selected_queue_positions().size() != 3) return 1;
+
+        size_t ext_added = p8_ui.add_directory_to_queue(p8_ext_dir.string());
+        if (ext_added != 2 || p8_ui.queue_track_indices.size() != 5) return 1;
+        int ext_tidx = p8_ui.queue_track_indices[3];
+        if (p8_ui.all_tracks[ext_tidx].in_library || p8_ui.all_tracks[ext_tidx].track_id != 0) return 1;
+        if (p8_db.load_all_tracks().size() != 3 || p8_db.has_track_by_filepath(p8_ext1)) return 1;
+        p8_ui.set_track_rating(ext_tidx, 5);
+        if (p8_ui.all_tracks[ext_tidx].rating != 0) return 1;
+
+        p8_ui.save_session_to_db(true);
+        xcm::DbSessionState raw_sess;
+        if (!p8_db.load_session_state(raw_sess) || raw_sess.queue_items.size() != 5 ||
+            raw_sess.queue_items[3].track_id != 0 || raw_sess.queue_items[3].filepath.empty()) {
+            return 1;
+        }
+        xcm::UiState p8_reloaded;
+        p8_reloaded.init_defaults(nullptr, &p8_db);
+        if (p8_reloaded.queue_track_indices.size() != 5 || p8_db.load_all_tracks().size() != 3) return 1;
+        const auto& restored_ext = p8_reloaded.all_tracks[p8_reloaded.queue_track_indices[3]];
+        if (restored_ext.in_library || restored_ext.track_id != 0 || restored_ext.artist != "Guest DJ") return 1;
+
+        // 5 Queue Sort modes
+        p8_ui.queue_jump_to(1);
+        std::string active_fp_before_sort = p8_ui.current_track()->filepath;
+        p8_ui.select_queue_pos(0, false, false);
+        p8_ui.select_queue_pos(3, true, false);
+        std::unordered_set<std::string> sel_fps_before;
+        for (int sp : p8_ui.get_selected_queue_positions()) {
+            sel_fps_before.insert(p8_ui.all_tracks[p8_ui.queue_track_indices[sp]].filepath);
+        }
+        const xcm::QueueSortMode sort_modes[] = {
+            xcm::QueueSortMode::ByTitle,
+            xcm::QueueSortMode::ByFilename,
+            xcm::QueueSortMode::ByPathAndFilename,
+            xcm::QueueSortMode::Reverse,
+            xcm::QueueSortMode::Randomize
+        };
+        for (xcm::QueueSortMode sm : sort_modes) {
+            p8_ui.queue_sort(sm);
+            if (!p8_ui.current_track() || p8_ui.current_track()->filepath != active_fp_before_sort) return 1;
+            std::unordered_set<std::string> sel_fps_after;
+            for (int sp : p8_ui.get_selected_queue_positions()) {
+                sel_fps_after.insert(p8_ui.all_tracks[p8_ui.queue_track_indices[sp]].filepath);
+            }
+            if (sel_fps_after != sel_fps_before) return 1;
+            if (sm == xcm::QueueSortMode::ByTitle) {
+                if (p8_ui.all_tracks[p8_ui.queue_track_indices.front()].title != "Alpha Song" ||
+                    p8_ui.all_tracks[p8_ui.queue_track_indices.back()].title != "Zulu Song") {
+                    return 1;
+                }
+            }
+        }
+
+        // Duplicates & Missing items
+        int active_tidx = p8_ui.queue_track_indices[p8_ui.active_queue_pos];
+        p8_ui.queue_enqueue_tracks({active_tidx, p8_ui.queue_track_indices[0]});
+        if (p8_ui.queue_remove_duplicates() != 2 || p8_ui.queue_track_indices.size() != 5 || p8_ui.has_cached_active_track) return 1;
+        p8_ui.queue_enqueue_tracks({p8_ui.queue_track_indices[0]});
+        int missing_qpos = static_cast<int>(p8_ui.queue_track_indices.size()) - 1;
+        std::string cp_err;
+        if (!p8_ui.queue_change_entry_path(missing_qpos, (tmp_dir / "does_not_exist_12345.wav").string(), &cp_err)) return 1;
+        if (p8_ui.queue_remove_missing_items() != 1 || p8_ui.queue_track_indices.size() != 5) return 1;
+
+        // Change Entry Path updates local queue only
+        int tracked_qpos = -1;
+        for (int q = 0; q < static_cast<int>(p8_ui.queue_track_indices.size()); ++q) {
+            if (p8_ui.all_tracks[p8_ui.queue_track_indices[q]].in_library && q != p8_ui.active_queue_pos) {
+                tracked_qpos = q;
+                break;
+            }
+        }
+        uint64_t orig_tid = p8_ui.all_tracks[p8_ui.queue_track_indices[tracked_qpos]].track_id;
+        std::string orig_fp = p8_ui.all_tracks[p8_ui.queue_track_indices[tracked_qpos]].filepath;
+        std::string p8_ext3 = (p8_ext_dir / "c_ext_changed.wav").string();
+        write_test_wav_file(p8_ext3, 44100, 1200, 121.0f, true);
+        tag_file(p8_ext3, "Changed Local Entry", "Local Override", "No DB Album");
+        if (!p8_ui.queue_change_entry_path(tracked_qpos, p8_ext3, &cp_err) ||
+            p8_ui.all_tracks[p8_ui.queue_track_indices[tracked_qpos]].title != "Changed Local Entry") return 1;
+        xcm::DbTrackRecord check_orig_db;
+        if (!p8_db.load_track_by_id(orig_tid, check_orig_db) || check_orig_db.filepath != orig_fp ||
+            p8_db.has_track_by_filepath(p8_ext3) || p8_db.load_all_tracks().size() != 3) return 1;
+
+        // Cached active playback across Remove Selected, Crop Selection, Clear Playlist until EOF
+        p8_ui.repeat_mode = xcm::RepeatMode::Off;
+        p8_ui.queue_jump_to(0);
+        std::string playing_title = p8_ui.current_track()->title;
+        p8_ui.select_queue_pos(0, false, false);
+        p8_ui.queue_remove_selected();
+        if (!p8_ui.has_cached_active_track || p8_ui.active_queue_pos != -1 ||
+            !p8_ui.current_track() || p8_ui.current_track()->title != playing_title) return 1;
+        p8_ui.tick(5.0);
+        if (p8_ui.playback_status != xcm::PlaybackStatus::Stopped || p8_ui.has_cached_active_track) return 1;
+
+        p8_ui.queue_jump_to(0);
+        p8_ui.select_queue_pos(1, false, false);
+        p8_ui.queue_crop_selection();
+        if (!p8_ui.has_cached_active_track || p8_ui.queue_track_indices.size() != 1) return 1;
+
+        p8_ui.queue_jump_to(0);
+        p8_ui.transport_pause_toggle();
+        p8_ui.queue_clear();
+        if (!p8_ui.has_cached_active_track || !p8_ui.queue_track_indices.empty() ||
+            p8_ui.playback_status != xcm::PlaybackStatus::Paused) return 1;
+        p8_ui.transport_play();
+        if (p8_ui.playback_status != xcm::PlaybackStatus::Playing || !p8_ui.has_cached_active_track) return 1;
+        p8_ui.tick(5.0);
+        if (p8_ui.playback_status != xcm::PlaybackStatus::Stopped || p8_ui.has_cached_active_track) return 1;
+
+        // Context menu Search Artist / Album & DB-only Remove from Library
+        p8_ui.workspace_tab = xcm::WorkspaceTab::AutoDJ;
+        p8_ui.search_library_artist("Artist One");
+        if (p8_ui.workspace_tab != xcm::WorkspaceTab::MediaLibrary ||
+            std::string(p8_ui.search_query) != "?artist=\"Artist One\"" ||
+            p8_ui.filtered_track_indices.size() != 2) return 1;
+        p8_ui.search_library_album("Album Alpha");
+        if (std::string(p8_ui.search_query) != "?album=\"Album Alpha\"" ||
+            p8_ui.filtered_track_indices.size() != 2) return 1;
+        int rem_idx = p8_ui.filtered_track_indices[0];
+        std::string rem_fp = p8_ui.all_tracks[rem_idx].filepath;
+        if (p8_ui.remove_tracks_from_library({rem_idx}) != 1 ||
+            p8_db.load_all_tracks().size() != 2 || !fs::exists(rem_fp, ec)) return 1;
+    }
+    std::printf("  [OK] Phase 8 Active Queue Expansion (Multi-Sel, Untracked Persist, Cached Playback, Sort/Crop/Path)\n");
+
+    // 5. Patch v0.5.1: Legacy 29->28 Column Layout Migration
+    {
+        xcm::DbTableLayout leg_layout;
+        leg_layout.visibility_mask = (1ULL << 0) | (1ULL << 3) | (1ULL << 4);
+        leg_layout.sort_col_id     = 4;
+        leg_layout.sort_ascending  = false;
+        leg_layout.column_order.resize(29);
+        leg_layout.column_widths.resize(29, 80.0f);
+        for (int c = 0; c < 29; ++c) leg_layout.column_order[c] = static_cast<int16_t>(c);
+        leg_layout.column_widths[3] = 245.0f;
+
+        xcm::DatabaseManager mig_db;
+        if (!mig_db.open(":memory:")) return 1;
+        xcm::DbSessionState leg_s;
+        leg_s.sort_column_idx     = 4;
+        leg_s.sort_ascending      = false;
+        leg_s.tracks_table_layout = leg_layout.serialize();
+        mig_db.save_session_state(leg_s);
+
+        xcm::UiState mig_ui;
+        mig_ui.init_defaults(nullptr, &mig_db);
+        if (xcm::COL_COUNT != 28 ||
+            mig_ui.tracks_table_layout.column_order.size() != 28 ||
+            mig_ui.tracks_table_layout.column_widths.size() != 28 ||
+            std::fabs(mig_ui.tracks_table_layout.column_widths[xcm::COL_TITLE] - 245.0f) > 0.1f ||
+            mig_ui.sort_column_idx != xcm::COL_ARTIST ||
+            !mig_ui.is_column_visible(xcm::COL_TITLE) ||
+            !mig_ui.is_column_visible(xcm::COL_ARTIST)) {
+            std::fprintf(stderr, "[FAIL] v0.5.1 legacy 29->28 column layout migration failed.\n");
+            return 1;
+        }
+    }
+
+    // 6. Phase 14: Dirty-Tracked Session Persistence (0 idle writes; session-only updates skip session_queue rewrite!)
+    {
+        xcm::DatabaseManager dirty_db;
+        if (!dirty_db.open(":memory:")) return 1;
+        dirty_db.add_library_folder(tmp_dir.string());
+        scanner.scan_directories_sync(dirty_db, {tmp_dir.string()});
+
+        xcm::UiState dirty_ui;
+        dirty_ui.init_defaults(nullptr, &dirty_db);
+        dirty_ui.queue_play_tracks({0, 1});
+        dirty_ui.transport_stop();
+        dirty_ui.save_session_to_db(true);
+
+        const uint64_t sess_after_init = dirty_db.session_row_write_count();
+        const uint64_t q_after_init    = dirty_db.session_queue_write_count();
+
+        // Simulate 16 seconds of idle ticks (3+ autosave intervals) -> MUST perform 0 SQLite writes!
+        for (int i = 0; i < 16; ++i) {
+            dirty_ui.tick(1.0);
+        }
+        if (dirty_db.session_row_write_count() != sess_after_init ||
+            dirty_db.session_queue_write_count() != q_after_init) {
+            std::fprintf(stderr, "[FAIL] Phase 14 idle autosave wrote to SQLite unexpectedly (sess=%llu->%llu, q=%llu->%llu).\n",
+                         static_cast<unsigned long long>(sess_after_init),
+                         static_cast<unsigned long long>(dirty_db.session_row_write_count()),
+                         static_cast<unsigned long long>(q_after_init),
+                         static_cast<unsigned long long>(dirty_db.session_queue_write_count()));
+            return 1;
+        }
+
+        // Mutate volume only -> next autosave must update session_state (+1) while skipping session_queue (+0)!
+        dirty_ui.volume_pct = 51.0f;
+        dirty_ui.tick(5.5);
+        if (dirty_db.session_row_write_count() != sess_after_init + 1 ||
+            dirty_db.session_queue_write_count() != q_after_init) {
+            std::fprintf(stderr, "[FAIL] Phase 14 session-only mutation unexpectedly rewrote session_queue.\n");
+            return 1;
+        }
+
+        // Mutate queue -> next autosave updates both session_state (+1) and session_queue (+1)
+        dirty_ui.queue_enqueue_tracks({2});
+        dirty_ui.tick(5.5);
+        if (dirty_db.session_row_write_count() != sess_after_init + 2 ||
+            dirty_db.session_queue_write_count() != q_after_init + 1) {
+            std::fprintf(stderr, "[FAIL] Phase 14 queue mutation did not persist session_queue cleanly.\n");
+            return 1;
+        }
+    }
+
+    // 7. Phase 14: XDG Data Home DB Path Resolution, --portable, --db-path & WAL-Safe Legacy Migration
+    {
+        fs::path xdg_root   = tmp_dir / "xdg_data_home";
+        fs::path legacy_cwd = tmp_dir / "legacy_cwd";
+        fs::path exe_dir    = tmp_dir / "portable_bin";
+        fs::create_directories(xdg_root, ec);
+        fs::create_directories(legacy_cwd, ec);
+        fs::create_directories(exe_dir, ec);
+
+        // (a) Explicit --db-path override
+        {
+            xcm::DbPathOptions opt{};
+            opt.explicit_db_path = (tmp_dir / "custom_dir" / "my.db").string();
+            auto res = xcm::resolve_database_path(opt);
+            if (res.db_path != opt.explicit_db_path || res.migrated_legacy) {
+                std::fprintf(stderr, "[FAIL] Phase 14 --db-path resolution failed.\n");
+                return 1;
+            }
+        }
+
+        // (b) Portable mode resolves alongside executable directory
+        {
+            xcm::DbPathOptions opt{};
+            opt.portable_mode = true;
+            opt.override_exe_dir = exe_dir.string();
+            auto res = xcm::resolve_database_path(opt);
+            if (res.db_path != (exe_dir / "xcmusic.db").string()) {
+                std::fprintf(stderr, "[FAIL] Phase 14 --portable DB path resolution failed (%s).\n", res.db_path.c_str());
+                return 1;
+            }
+        }
+
+        // (c) Create a real WAL-mode legacy ./xcmusic.db with tracks + playlist, then resolve under XDG_DATA_HOME
+        const std::string legacy_db_file = (legacy_cwd / "xcmusic.db").string();
+        size_t expected_legacy_tracks = 0;
+        {
+            xcm::DatabaseManager legacy_real;
+            if (!legacy_real.open(legacy_db_file)) {
+                std::fprintf(stderr, "[FAIL] Phase 14 failed to create legacy WAL test DB.\n");
+                return 1;
+            }
+            legacy_real.add_library_folder(tmp_dir.string());
+            scanner.scan_directories_sync(legacy_real, {tmp_dir.string()});
+            legacy_real.create_playlist("Migrated Legacy Mix");
+            expected_legacy_tracks = legacy_real.load_all_tracks().size();
+            if (expected_legacy_tracks < 3) {
+                std::fprintf(stderr, "[FAIL] Phase 14 legacy WAL DB failed to populate test tracks.\n");
+                return 1;
+            }
+        }
+
+        {
+            xcm::DbPathOptions opt{};
+            opt.override_xdg_data_home = xdg_root.string();
+            opt.override_cwd = legacy_cwd.string();
+            auto res = xcm::resolve_database_path(opt);
+            const std::string expected_xdg_db = (xdg_root / "xcMusic" / "xcmusic.db").string();
+            if (!res.migrated_legacy || res.db_path != expected_xdg_db ||
+                !fs::exists(expected_xdg_db, ec) || !fs::exists(legacy_db_file, ec)) {
+                std::fprintf(stderr, "[FAIL] Phase 14 XDG legacy DB migration failed (mig=%d, path=%s, note=%s).\n",
+                             res.migrated_legacy ? 1 : 0,
+                             res.db_path.c_str(), res.migration_note.c_str());
+                return 1;
+            }
+
+            // Open migrated XDG DB and verify intact tracks & playlists
+            xcm::DatabaseManager migrated_db;
+            if (!migrated_db.open(expected_xdg_db) ||
+                migrated_db.load_all_tracks().size() != expected_legacy_tracks ||
+                migrated_db.list_playlists().size() != 1 ||
+                migrated_db.list_playlists()[0].name != "Migrated Legacy Mix") {
+                std::fprintf(stderr, "[FAIL] Phase 14 migrated XDG DB contents verification failed.\n");
+                return 1;
+            }
+
+            // Second call must NOT re-migrate since XDG target already exists
+            auto res2 = xcm::resolve_database_path(opt);
+            if (res2.migrated_legacy || res2.db_path != expected_xdg_db) {
+                std::fprintf(stderr, "[FAIL] Phase 14 subsequent XDG resolve unexpectedly re-migrated.\n");
+                return 1;
+            }
+        }
+
+        // (d) Verify $HOME/.local/share/xcMusic/xcmusic.db fallback when XDG_DATA_HOME is unset
+        {
+            fs::path fake_home = tmp_dir / "fake_home";
+            fs::create_directories(fake_home, ec);
+            xcm::DbPathOptions opt{};
+            opt.override_home = fake_home.string();
+            opt.override_cwd  = fake_home.string(); // no legacy db here
+            auto res = xcm::resolve_database_path(opt);
+            const std::string expected_home_db = (fake_home / ".local" / "share" / "xcMusic" / "xcmusic.db").string();
+            if (res.db_path != expected_home_db || res.migrated_legacy) {
+                std::fprintf(stderr, "[FAIL] Phase 14 $HOME/.local/share fallback failed (got=%s).\n",
+                             res.db_path.c_str());
+                return 1;
+            }
+        }
+    }
+    std::printf("  [OK] Phase 14 Persistence & Paths (Dirty-Tracked 0-Write Idle Autosave, XDG/Portable/WAL-Safe Migration)\n");
+    return 0;
+}
+
+} // namespace xcm::test

@@ -34,6 +34,36 @@ bool ring_buffer_contains(const std::deque<uint32_t>& q, uint32_t hash_val) noex
 
 } // namespace
 
+AutoDjPlanner::AutoDjPlanner()
+    : graph_(std::make_shared<const GraphSnapshot>()) {}
+
+void AutoDjPlanner::apply_async_plan_result(const TransitionPlanResult& plan,
+                                            bool commit_to_session,
+                                            uint32_t next_prng_state) {
+    prng_state_ = next_prng_state;
+    if (!plan.valid) {
+        last_plan_ = plan;
+        return;
+    }
+    if (find_node(plan.command.outgoing_track_id) == nullptr ||
+        find_node(plan.command.incoming_track_id) == nullptr) {
+        return;
+    }
+    if (tabu_set_.count(plan.command.outgoing_track_id) == 0) {
+        tabu_set_.insert(plan.command.outgoing_track_id);
+        tabu_fifo_.push_back(plan.command.outgoing_track_id);
+        if (const PlannerTrackNode* out_n = find_node(plan.command.outgoing_track_id)) {
+            push_ring_buffer(artist_queue_, out_n->artist_hash, kArtistCooldownCap);
+            push_ring_buffer(album_queue_,  out_n->album_hash,  kAlbumCooldownCap);
+        }
+        enforce_tabu_saturation_limit();
+    }
+    if (commit_to_session) {
+        record_track_played(plan.command.incoming_track_id);
+    }
+    last_plan_ = plan;
+}
+
 void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
                                           const std::vector<uint64_t>* filter_track_ids) {
     // Strictly respect subset filter: an empty filter vector yields an empty pool and NEVER
@@ -141,26 +171,28 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
 }
 
 void AutoDjPlanner::set_track_pool(std::vector<PlannerTrackNode> nodes) {
-    nodes_.clear();
-    nodes_.reserve(nodes.size());
-    id_to_index_.clear();
-    id_to_index_.reserve(nodes.size());
+    auto next_graph = std::make_shared<GraphSnapshot>();
+    next_graph->nodes.reserve(nodes.size());
+    next_graph->id_to_index.reserve(nodes.size());
 
     // Never synthesize fallback cues: exclude nodes lacking real MIR cue points
     for (auto& n : nodes) {
         if (n.track_id == 0 || n.cues.empty()) continue;
-        if (id_to_index_.count(n.track_id) > 0) continue;
+        if (next_graph->id_to_index.count(n.track_id) > 0) continue;
         n.arousal = std::clamp(n.arousal, 0.0f, 1.0f);
         n.valence = std::clamp(n.valence, 0.0f, 1.0f);
-        id_to_index_[n.track_id] = nodes_.size();
-        nodes_.push_back(std::move(n));
+        next_graph->id_to_index[n.track_id] = next_graph->nodes.size();
+        next_graph->nodes.push_back(std::move(n));
     }
+
+    graph_ = std::move(next_graph);
+    const auto& id_map = graph_->id_to_index;
 
     // Prune any Tabu entries no longer in the active pool
     std::deque<uint64_t> filtered_fifo;
     tabu_set_.clear();
     for (uint64_t tid : tabu_fifo_) {
-        if (id_to_index_.count(tid) > 0) {
+        if (id_map.count(tid) > 0) {
             filtered_fifo.push_back(tid);
             tabu_set_.insert(tid);
         }
@@ -169,10 +201,10 @@ void AutoDjPlanner::set_track_pool(std::vector<PlannerTrackNode> nodes) {
     enforce_tabu_saturation_limit();
 
     // Invalidate stale transition plan if active pool shrank below 2 or dropped planned tracks
-    if (nodes_.size() < 2 ||
+    if (graph_->nodes.size() < 2 ||
         (last_plan_.valid &&
-         (id_to_index_.count(last_plan_.command.outgoing_track_id) == 0 ||
-          id_to_index_.count(last_plan_.command.incoming_track_id) == 0))) {
+         (id_map.count(last_plan_.command.outgoing_track_id) == 0 ||
+          id_map.count(last_plan_.command.incoming_track_id) == 0))) {
         last_plan_ = TransitionPlanResult{};
     }
 }
@@ -194,7 +226,7 @@ void AutoDjPlanner::reset_session() {
 }
 
 void AutoDjPlanner::enforce_tabu_saturation_limit() {
-    const size_t pool_size = nodes_.size();
+    const size_t pool_size = graph_->nodes.size();
     if (pool_size <= 1) {
         tabu_set_.clear();
         tabu_fifo_.clear();
@@ -542,8 +574,11 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
     res.applied_bias     = music_square_bias_;
     res.transition_index = transition_count_;
 
+    const auto& nodes = graph_->nodes;
+    const auto& id_to_index = graph_->id_to_index;
+
     // Require at least 2 fully analyzed tracks in the active pool (no single-track self-loop)
-    if (nodes_.size() < 2) {
+    if (nodes.size() < 2) {
         last_plan_ = res;
         return res;
     }
@@ -551,19 +586,19 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
     enforce_tabu_saturation_limit();
 
     size_t v0_idx = 0;
-    auto it = id_to_index_.find(current_track_id);
-    if (it != id_to_index_.end()) {
+    auto it = id_to_index.find(current_track_id);
+    if (it != id_to_index.end()) {
         v0_idx = it->second;
     } else {
-        current_track_id = nodes_[0].track_id;
+        current_track_id = nodes[0].track_id;
     }
 
     // Ensure v0 is recorded in Tabu set if we are starting a session from it
     if (tabu_set_.count(current_track_id) == 0) {
         tabu_set_.insert(current_track_id);
         tabu_fifo_.push_back(current_track_id);
-        push_ring_buffer(artist_queue_, nodes_[v0_idx].artist_hash, kArtistCooldownCap);
-        push_ring_buffer(album_queue_,  nodes_[v0_idx].album_hash,  kAlbumCooldownCap);
+        push_ring_buffer(artist_queue_, nodes[v0_idx].artist_hash, kArtistCooldownCap);
+        push_ring_buffer(album_queue_,  nodes[v0_idx].album_hash,  kAlbumCooldownCap);
         enforce_tabu_saturation_limit();
     }
 
@@ -586,16 +621,16 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
 
     std::vector<BeamState> active_beam = {std::move(root)};
 
-    const size_t unvisited_avail = (nodes_.size() > tabu_set_.size())
-                                       ? (nodes_.size() - tabu_set_.size())
+    const size_t unvisited_avail = (nodes.size() > tabu_set_.size())
+                                       ? (nodes.size() - tabu_set_.size())
                                        : 1;
     const int eff_depth = std::clamp(static_cast<int>(unvisited_avail), 1, kBeamDepth);
 
     // Progressive Waypoint Pathfinding (Phase 11): when Music Squares is enabled and the
     // currently playing track sits outside the focused target zone, step smoothly over 2..4
     // transitions toward (target_valence, target_arousal), then hover continuously inside it.
-    const float start_v = nodes_[v0_idx].valence;
-    const float start_a = nodes_[v0_idx].arousal;
+    const float start_v = nodes[v0_idx].valence;
+    const float start_a = nodes[v0_idx].arousal;
     {
         float wp0_v = music_square_bias_.target_valence;
         float wp0_a = music_square_bias_.target_arousal;
@@ -621,7 +656,7 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
 
         for (const auto& state : active_beam) {
             const size_t u_idx = state.node_indices.back();
-            const PlannerTrackNode& track_u = nodes_[u_idx];
+            const PlannerTrackNode& track_u = nodes[u_idx];
 
             struct StepCandidate {
                 size_t            v_idx = 0;
@@ -629,10 +664,10 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
                 float             step_cost = 0.0f;
             };
             std::vector<StepCandidate> local_cands;
-            local_cands.reserve(nodes_.size());
+            local_cands.reserve(nodes.size());
 
-            for (size_t v_idx = 0; v_idx < nodes_.size(); ++v_idx) {
-                const uint64_t vid = nodes_[v_idx].track_id;
+            for (size_t v_idx = 0; v_idx < nodes.size(); ++v_idx) {
+                const uint64_t vid = nodes[v_idx].track_id;
                 if (tabu_set_.count(vid) > 0) continue;
 
                 bool already_in_path = false;
@@ -644,17 +679,17 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
                 }
                 if (already_in_path) continue;
 
-                CuePairEvaluation ev = select_best_cue_pair(track_u, nodes_[v_idx], step_idx, &hop_bias);
-                float cd_pen = cooldown_penalty_for(nodes_[v_idx], state.sim_artist_q, state.sim_album_q);
+                CuePairEvaluation ev = select_best_cue_pair(track_u, nodes[v_idx], step_idx, &hop_bias);
+                float cd_pen = cooldown_penalty_for(nodes[v_idx], state.sim_artist_q, state.sim_album_q);
                 float step_j = ev.base_edge_cost + cd_pen;
                 local_cands.push_back({v_idx, ev, step_j});
             }
 
             // Fallback if all remaining tracks were filtered out by Tabu (e.g. 2-track pool)
             if (local_cands.empty()) {
-                for (size_t v_idx = 0; v_idx < nodes_.size(); ++v_idx) {
+                for (size_t v_idx = 0; v_idx < nodes.size(); ++v_idx) {
                     if (v_idx == u_idx) continue;
-                    CuePairEvaluation ev = select_best_cue_pair(track_u, nodes_[v_idx], step_idx, &hop_bias);
+                    CuePairEvaluation ev = select_best_cue_pair(track_u, nodes[v_idx], step_idx, &hop_bias);
                     local_cands.push_back({v_idx, ev, ev.base_edge_cost});
                 }
             }
@@ -672,12 +707,12 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
                 BeamState child = state;
                 child.node_indices.push_back(sc.v_idx);
                 child.accum_cost += discount * sc.step_cost;
-                push_ring_buffer(child.sim_artist_q, nodes_[sc.v_idx].artist_hash, kArtistCooldownCap);
-                push_ring_buffer(child.sim_album_q,  nodes_[sc.v_idx].album_hash,  kAlbumCooldownCap);
+                push_ring_buffer(child.sim_artist_q, nodes[sc.v_idx].artist_hash, kArtistCooldownCap);
+                push_ring_buffer(child.sim_album_q,  nodes[sc.v_idx].album_hash,  kAlbumCooldownCap);
 
                 if (d == 0) {
                     child.first_cmd.outgoing_track_id = track_u.track_id;
-                    child.first_cmd.incoming_track_id = nodes_[sc.v_idx].track_id;
+                    child.first_cmd.incoming_track_id = nodes[sc.v_idx].track_id;
                     child.first_cmd.out_cue           = sc.eval.out_cue;
                     child.first_cmd.in_cue            = sc.eval.in_cue;
                     child.first_cmd.template_id       = sc.eval.template_id;
@@ -733,11 +768,11 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
 
     for (const auto& bs : active_beam) {
         const size_t vd_idx = bs.node_indices.back();
-        const PlannerTrackNode& track_vd = nodes_[vd_idx];
+        const PlannerTrackNode& track_vd = nodes[vd_idx];
 
         int viable_deg = 0;
-        for (size_t u_idx = 0; u_idx < nodes_.size(); ++u_idx) {
-            if (tabu_set_.count(nodes_[u_idx].track_id) > 0) continue;
+        for (size_t u_idx = 0; u_idx < nodes.size(); ++u_idx) {
+            if (tabu_set_.count(nodes[u_idx].track_id) > 0) continue;
             bool in_path = false;
             for (size_t p_idx : bs.node_indices) {
                 if (p_idx == u_idx) {
@@ -747,7 +782,7 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
             }
             if (in_path) continue;
 
-            CuePairEvaluation ev = select_best_cue_pair(track_vd, nodes_[u_idx], terminal_step, &terminal_bias);
+            CuePairEvaluation ev = select_best_cue_pair(track_vd, nodes[u_idx], terminal_step, &terminal_bias);
             if (ev.base_edge_cost < viable_thresh) {
                 viable_deg++;
                 if (viable_deg >= 4) break;
@@ -755,13 +790,13 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
         }
 
         // If library/subset is very small (< 6 tracks total), scale required degree proportionally
-        const int target_deg = std::min(4, std::max(0, static_cast<int>(nodes_.size()) - static_cast<int>(bs.node_indices.size())));
+        const int target_deg = std::min(4, std::max(0, static_cast<int>(nodes.size()) - static_cast<int>(bs.node_indices.size())));
         const float deadend_pen = static_cast<float>(std::max(0, target_deg - viable_deg)) * 2.5f;
 
         BeamPathCandidate cand{};
         cand.track_ids.reserve(bs.node_indices.size());
         for (size_t idx : bs.node_indices) {
-            cand.track_ids.push_back(nodes_[idx].track_id);
+            cand.track_ids.push_back(nodes[idx].track_id);
         }
         cand.first_step_cmd    = bs.first_cmd;
         cand.first_step_d_key  = bs.first_d_key;
@@ -825,9 +860,10 @@ TransitionPlanResult AutoDjPlanner::plan_next_transition(uint64_t current_track_
 }
 
 const PlannerTrackNode* AutoDjPlanner::find_node(uint64_t track_id) const noexcept {
-    auto it = id_to_index_.find(track_id);
-    if (it == id_to_index_.end()) return nullptr;
-    return &nodes_[it->second];
+    if (!graph_) return nullptr;
+    auto it = graph_->id_to_index.find(track_id);
+    if (it == graph_->id_to_index.end()) return nullptr;
+    return &graph_->nodes[it->second];
 }
 
 const char* AutoDjPlanner::template_short_name(TransitionTemplateId id) noexcept {

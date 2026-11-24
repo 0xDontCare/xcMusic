@@ -10,6 +10,7 @@
 #include "dsp/dsp_primitives.h"
 #include "dsp/fft_analyzer.hpp"
 #include "mpris/mpris_service.h"
+#include "ui/ui_async_worker.hpp"
 
 #include <cstdint>
 #include <string>
@@ -327,6 +328,12 @@ struct AutoDjPoolStatus {
 };
 
 struct UiState {
+    UiState() = default;
+    ~UiState();
+
+    UiState(const UiState&) = delete;
+    UiState& operator=(const UiState&) = delete;
+
     // Window, scaling & modal state
     ThemeId         theme_id = ThemeId::ClassicDark;
     std::string     active_theme_key = "classic_dark"; // External/built-in .theme id (Phase 12)
@@ -363,10 +370,14 @@ struct UiState {
     double          anim_time_sec = 0.0;
     double          marquee_scroll_sec = 0.0;
 
-    // Equalizer, Audio Engine, MPRIS2 & SQLite Database binding
+    // Equalizer UI mirror (synchronized atomically into AudioEngine at DSP block boundaries)
+    bool                 eq_enabled = true;
     bool                 eq_auto = false;
     int                  eq_preset_idx = 0;
-    xcm_eq10_t*          master_eq = nullptr;
+    float                eq_preamp_db = 0.0f;
+    float                eq_bands_db[XCM_EQ_BAND_COUNT] = {0.0f};
+
+    // Audio Engine, MPRIS2, SQLite Database & Background Workers
     AudioEngine*         audio_engine = nullptr;
     DatabaseManager*     db_manager = nullptr;
     xcm_mpris_service_t* mpris_service = nullptr;
@@ -374,6 +385,7 @@ struct UiState {
     MirIndexer           mir_indexer{};
     ReplayGainScanner    replaygain_scanner{};
     AutoDjPlanner        autodj_planner{};
+    UiAsyncWorker        async_worker{};
 
     // Decoded Cover Art & MPRIS2 artUrl for Active Track
     std::vector<uint8_t> cover_art_rgba;
@@ -383,7 +395,7 @@ struct UiState {
     std::string          cover_art_uri;
 
     // Options tab state
-    int             audio_backend_idx = 0; // 0=PipeWire, 1=PulseAudio, 2=ALSA
+    int             audio_backend_idx = 0; // 0=PipeWire, 1=PulseAudio, 2=ALSA Direct
     int             buffer_latency_ms = 12;
     bool            gapless_playback = true;
     float           standard_crossfade_sec = 0.0f; // 0.0=Off .. 12.0s queue crossfade (non-AutoDJ only)
@@ -425,6 +437,13 @@ struct UiState {
     bool                                 albums_layout_apply_pending = false;
     double                               session_autosave_timer = 0.0;
 
+    // Dirty session persistence tracking (Phase 14)
+    bool                                 session_dirty_          = false;
+    bool                                 queue_dirty_            = false;
+    bool                                 session_persisted_once_ = false;
+    uint64_t                             last_saved_session_hash_ = 0;
+    uint64_t                             last_saved_queue_hash_   = 0;
+
     // Tabbed Metadata Editor modal state (Phase 7) & Queue Change Entry Path modal (Phase 8)
     MetadataEditorState                  metadata_editor{};
     ChangePathModalState                 change_path_modal{};
@@ -461,9 +480,11 @@ struct UiState {
     int                  pending_shuffle_next_pos = -1; // Pre-chosen next shuffle pos for Gapless/Crossfade continuity
     uint32_t             shuffle_prng_state = 0x9E3779B9U;
 
-    // Standard Queue Continuity pre-load tracking (Phase 11 — non-AutoDJ Gapless / Equal-Power Crossfade)
+    // Standard Queue Continuity pre-load tracking (Phase 11 & Phase 14 async offload)
     int                  preloaded_next_queue_pos = -1; // -1 = none, -2 = cached active track (Repeat One)
     std::string          preloaded_next_filepath;
+    int                  preload_inflight_qpos = -1;
+    std::string          preload_inflight_filepath;
 
     // AutoDJ state
     bool                 autodj_enabled = false;
@@ -512,9 +533,23 @@ struct UiState {
     std::vector<std::pair<std::string, bool>> browser_entries; // (name, is_dir)
     int         browser_selected_idx = 0;
 
-    void init_defaults(xcm_eq10_t* eq_ptr,
-                       AudioEngine* engine_ptr = nullptr,
+    void init_defaults(AudioEngine* engine_ptr = nullptr,
                        DatabaseManager* db_ptr = nullptr);
+    void stop_background_workers();
+
+    // Thread-safe EQ & Audio Output helpers (Phase 14)
+    void set_eq_enabled(bool enabled);
+    void set_eq_preamp_db(float preamp_db);
+    void set_eq_band_gain(size_t band_idx, float gain_db);
+    void sync_eq_to_audio_engine();
+    void apply_audio_output_settings();
+
+    // Non-blocking background I/O & compute helpers (Phase 14)
+    void request_cover_art_async(const std::string& filepath);
+    void request_editor_art_async(const std::string& filepath);
+    void request_autodj_next_plan_async(bool commit_step = false, bool deterministic_preview = false);
+    void poll_async_tasks();
+    void wait_for_async_tasks();
 
     // SQLite Library, Folder, Playlist & History Management
     void reload_from_database();
@@ -627,7 +662,13 @@ struct UiState {
     void sync_standard_next_track_preload();
     void sync_active_replaygain();
 
-    void save_session_to_db();
+    // Dirty-tracked session & queue persistence (Phase 14)
+    void mark_session_dirty() noexcept { session_dirty_ = true; }
+    void mark_queue_dirty() noexcept { queue_dirty_ = true; session_dirty_ = true; }
+    bool is_session_dirty() const noexcept { return session_dirty_; }
+    bool is_queue_dirty() const noexcept { return queue_dirty_; }
+    void snapshot_clean_session_hashes();
+    void save_session_to_db(bool force = false);
     void load_session_from_db();
 
     void apply_eq_preset(int preset_idx);
