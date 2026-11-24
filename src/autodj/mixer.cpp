@@ -275,6 +275,149 @@ void BeatLooper::read_loop_frames(float* out_stereo, size_t frames) noexcept {
 }
 
 // =============================================================================
+// MicroLoopRiser Implementation (Phase 16: T9 Micro-Loop Buildup "Riser" Roll)
+// =============================================================================
+
+namespace {
+
+inline float hermite4_cpp(float y0, float y1, float y2, float y3, float t) noexcept {
+    const float c0 = y1;
+    const float c1 = 0.5f * (y2 - y0);
+    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * t + c2) * t + c1) * t + c0;
+}
+
+inline void sample_hermite_stereo(const float* buf, size_t total_frames, double pos,
+                                  float& out_l, float& out_r) noexcept {
+    if (total_frames < 2) {
+        out_l = out_r = 0.0f;
+        return;
+    }
+    const size_t last = total_frames - 1;
+    const double clamped = std::clamp(pos, 0.0, static_cast<double>(last));
+    const size_t i1 = std::min(last, static_cast<size_t>(std::floor(clamped)));
+    const float  t  = static_cast<float>(clamped - static_cast<double>(i1));
+    const size_t i0 = (i1 > 0) ? (i1 - 1) : 0;
+    const size_t i2 = (i1 + 1 <= last) ? (i1 + 1) : last;
+    const size_t i3 = (i1 + 2 <= last) ? (i1 + 2) : last;
+
+    out_l = hermite4_cpp(buf[2 * i0],     buf[2 * i1],     buf[2 * i2],     buf[2 * i3],     t);
+    out_r = hermite4_cpp(buf[2 * i0 + 1], buf[2 * i1 + 1], buf[2 * i2 + 1], buf[2 * i3 + 1], t);
+}
+
+} // namespace
+
+void MicroLoopRiser::reset() noexcept {
+    slice_pcm_.clear();
+    total_slice_frames_ = 0;
+    beat_frames_        = 0;
+    read_phase_         = 0.0;
+    current_subdiv_     = 1;
+}
+
+bool MicroLoopRiser::capture_from_stereo_buffer(const float* stereo_pcm,
+                                                size_t total_frames,
+                                                float sample_rate,
+                                                size_t start_frame,
+                                                size_t beat_frames) {
+    if (!stereo_pcm || sample_rate <= 1000.0f || beat_frames < 256 || total_frames < 512) {
+        return false;
+    }
+
+    // 3.5 ms Hann crossfade splice window (strictly inside 2-5 ms spec)
+    splice_frames_ = static_cast<size_t>(std::clamp(std::lround(0.0035 * sample_rate), 32L, 220L));
+    if (start_frame >= total_frames) {
+        start_frame = 0;
+    }
+
+    const size_t snapped_start = find_nearest_stereo_zero_crossing(stereo_pcm, total_frames, start_frame, 64);
+    const size_t avail_after = (total_frames > snapped_start) ? (total_frames - snapped_start) : 0;
+    if (avail_after < 256) {
+        return false;
+    }
+
+    size_t eff_beat = std::min(beat_frames, avail_after);
+    if (eff_beat > splice_frames_ * 2 && avail_after < eff_beat + splice_frames_ + 4) {
+        eff_beat = std::max<size_t>(256, avail_after - std::min<size_t>(avail_after / 4, splice_frames_ + 4));
+    }
+
+    beat_frames_        = eff_beat;
+    total_slice_frames_ = beat_frames_ + splice_frames_ + 4;
+    slice_pcm_.assign(total_slice_frames_ * 2, 0.0f);
+
+    const size_t copy_n = std::min(total_slice_frames_, avail_after);
+    std::memcpy(slice_pcm_.data(), &stereo_pcm[snapped_start * 2], copy_n * 2 * sizeof(float));
+    // Pad any missing tail smoothly by wrapping from start so every subdivision has a valid splice tail
+    for (size_t i = copy_n; i < total_slice_frames_; ++i) {
+        size_t wrap = i % copy_n;
+        slice_pcm_[2 * i]     = slice_pcm_[2 * wrap];
+        slice_pcm_[2 * i + 1] = slice_pcm_[2 * wrap + 1];
+    }
+
+    read_phase_     = 0.0;
+    current_subdiv_ = 1;
+    return true;
+}
+
+void MicroLoopRiser::render_frames(float* out_stereo,
+                                   size_t frames,
+                                   uint8_t subdivision,
+                                   float pitch_semitones) noexcept {
+    if (!out_stereo || frames == 0) return;
+    if (!is_captured() || total_slice_frames_ < 4) {
+        std::memset(out_stereo, 0, frames * 2 * sizeof(float));
+        return;
+    }
+
+    uint8_t div = 1;
+    if (subdivision >= 16)      div = 16;
+    else if (subdivision >= 8)  div = 8;
+    else if (subdivision >= 4)  div = 4;
+    else if (subdivision >= 2)  div = 2;
+
+    const double cur_len = static_cast<double>(std::max<size_t>(64, beat_frames_ / div));
+    const double eff_splice = static_cast<double>(
+        std::min<size_t>(splice_frames_, static_cast<size_t>(cur_len * 0.25)));
+    const double rate = std::pow(2.0, static_cast<double>(std::clamp(pitch_semitones, -6.0f, 12.0f)) / 12.0);
+
+    if (div != current_subdiv_) {
+        current_subdiv_ = div;
+        read_phase_ = std::fmod(read_phase_, cur_len);
+        if (read_phase_ < 0.0) read_phase_ += cur_len;
+    }
+
+    for (size_t i = 0; i < frames; ++i) {
+        while (read_phase_ >= cur_len) {
+            read_phase_ -= cur_len;
+        }
+        if (read_phase_ < 0.0) {
+            read_phase_ = 0.0;
+        }
+
+        float out_l = 0.0f;
+        float out_r = 0.0f;
+        if (eff_splice >= 4.0 && read_phase_ < eff_splice) {
+            const double u = read_phase_ / eff_splice;
+            const float w_tail = static_cast<float>(0.5 * (1.0 + std::cos(M_PI * u)));
+            const float w_head = 1.0f - w_tail;
+
+            float head_l, head_r, tail_l, tail_r;
+            sample_hermite_stereo(slice_pcm_.data(), total_slice_frames_, read_phase_, head_l, head_r);
+            sample_hermite_stereo(slice_pcm_.data(), total_slice_frames_, cur_len + read_phase_, tail_l, tail_r);
+            out_l = w_tail * tail_l + w_head * head_l;
+            out_r = w_tail * tail_r + w_head * head_r;
+        } else {
+            sample_hermite_stereo(slice_pcm_.data(), total_slice_frames_, read_phase_, out_l, out_r);
+        }
+
+        out_stereo[2 * i]     = out_l;
+        out_stereo[2 * i + 1] = out_r;
+        read_phase_ += rate;
+    }
+}
+
+// =============================================================================
 // AutoDjMixer Implementation
 // =============================================================================
 
@@ -299,6 +442,28 @@ bool AutoDjMixer::init(float sample_rate) {
     if (!xcm_dub_echo_init(&deck_a_dub_echo_, sample_rate_, 131072)) {
         return false;
     }
+
+    // Phase 16 (T5-T10) Classical DSP transition primitives
+    xcm_ms_carve_init(&deck_b_ms_carve_, sample_rate_);
+    if (!xcm_freeverb_init(&deck_a_freeverb_, sample_rate_)) {
+        xcm_dub_echo_free(&deck_a_dub_echo_);
+        return false;
+    }
+    const size_t varispeed_max = static_cast<size_t>(std::ceil(sample_rate_ * 2.0f));
+    if (!xcm_varispeed_init(&deck_a_varispeed_, sample_rate_, varispeed_max)) {
+        xcm_freeverb_free(&deck_a_freeverb_);
+        xcm_dub_echo_free(&deck_a_dub_echo_);
+        return false;
+    }
+    xcm_biquad_reset(&deck_a_riser_hpf_);
+    xcm_biquad_set_highpass_q(&deck_a_riser_hpf_, sample_rate_, 60.0f, 1.4f);
+    xcm_transient_gate_init(&transient_gate_, sample_rate_);
+
+    deck_a_history_cap_ = varispeed_max;
+    deck_a_history_.assign(deck_a_history_cap_ * 2, 0.0f);
+    fx_capture_scratch_.assign(varispeed_max * 2, 0.0f);
+    deck_a_history_write_  = 0;
+    deck_a_history_filled_ = 0;
 
     const RubberBand::RubberBandStretcher::Options rb_opts =
         RubberBand::RubberBandStretcher::OptionProcessRealTime |
@@ -331,7 +496,15 @@ void AutoDjMixer::shutdown() {
     stretcher_b_.reset();
     stretcher_a_glide_.reset();
     xcm_dub_echo_free(&deck_a_dub_echo_);
+    xcm_freeverb_free(&deck_a_freeverb_);
+    xcm_varispeed_free(&deck_a_varispeed_);
     looper_.reset();
+    micro_looper_.reset();
+    deck_a_history_.clear();
+    fx_capture_scratch_.clear();
+    deck_a_history_cap_    = 0;
+    deck_a_history_write_  = 0;
+    deck_a_history_filled_ = 0;
     initialized_ = false;
 }
 
@@ -341,9 +514,21 @@ void AutoDjMixer::reset() {
     xcm_biquad_reset(&deck_b_roll_hpf_);
     xcm_biquad_set_highpass_bw2(&deck_b_roll_hpf_, sample_rate_, 20.0f);
     xcm_dub_echo_reset(&deck_a_dub_echo_);
+    xcm_ms_carve_reset(&deck_b_ms_carve_);
+    xcm_freeverb_reset(&deck_a_freeverb_);
+    xcm_varispeed_reset(&deck_a_varispeed_);
+    xcm_biquad_reset(&deck_a_riser_hpf_);
+    xcm_biquad_set_highpass_q(&deck_a_riser_hpf_, sample_rate_, 60.0f, 1.4f);
+    xcm_transient_gate_reset(&transient_gate_);
     if (stretcher_b_) stretcher_b_->reset();
     if (stretcher_a_glide_) stretcher_a_glide_->reset();
     looper_.reset();
+    micro_looper_.reset();
+
+    deck_a_history_write_   = 0;
+    deck_a_history_filled_  = 0;
+    pending_deck_a_capture_ = false;
+    prev_transition_p_      = 0.0f;
 
     has_scheduled_cmd_      = false;
     transition_active_      = false;
@@ -403,7 +588,16 @@ void AutoDjMixer::schedule_transition(const TransitionCommand& cmd,
     xcm_lr4_reset(&deck_b_xo_);
     xcm_biquad_reset(&deck_b_roll_hpf_);
     xcm_dub_echo_reset(&deck_a_dub_echo_);
+    xcm_ms_carve_reset(&deck_b_ms_carve_);
+    xcm_freeverb_reset(&deck_a_freeverb_);
+    xcm_varispeed_reset(&deck_a_varispeed_);
+    xcm_biquad_reset(&deck_a_riser_hpf_);
+    xcm_biquad_set_highpass_q(&deck_a_riser_hpf_, sample_rate_, 60.0f, 1.4f);
+    xcm_transient_gate_reset(&transient_gate_);
     looper_.reset();
+    micro_looper_.reset();
+    pending_deck_a_capture_ = false;
+    prev_transition_p_      = 0.0f;
 
     // Pre-seek Deck B to in_cue.timestamp_sec (or capture 2/4-bar zero-crossing loop for T2)
     if (deck_b_decoder.is_open()) {
@@ -436,7 +630,7 @@ void AutoDjMixer::schedule_transition(const TransitionCommand& cmd,
         uint32_t b_idx = 0;
         uint8_t  b_bar = 0;
         clock_a_.evaluate(telemetry_.deck_a_pos_sec, phi_a, dt_a, b_idx, b_bar);
-        engage_transition_phase_locked(telemetry_.deck_a_pos_sec, phi_a, deck_b_decoder);
+        engage_transition_phase_locked(telemetry_.deck_a_pos_sec, phi_a, nullptr, deck_b_decoder);
     }
 }
 
@@ -447,9 +641,17 @@ void AutoDjMixer::trigger_transition_now(TrackDecoder& deck_a_decoder,
     telemetry_.deck_a_pos_sec = cur_a;
     if (!has_scheduled_cmd_) {
         TransitionCommand cmd{};
-        cmd.template_id        = fallback_template;
-        cmd.overlap_bars       = (fallback_template == TRANS_T4_DUB_ECHO_FREEZE_OUT) ? 4 : 8;
-        cmd.semitone_shift     = (fallback_template == TRANS_T3_HARMONIC_PITCH_BRIDGE) ? 1 : 0;
+        cmd.template_id = fallback_template;
+        if (fallback_template == TRANS_T7_VINYL_BRAKE_CUT || fallback_template == TRANS_T8_BACKSPIN_CUT) {
+            cmd.overlap_bars = 2;
+        } else if (fallback_template == TRANS_T4_DUB_ECHO_FREEZE_OUT ||
+                   fallback_template == TRANS_T6_WASHOUT_REVERB_DROP ||
+                   fallback_template == TRANS_T9_MICRO_LOOP_RISER) {
+            cmd.overlap_bars = 4;
+        } else {
+            cmd.overlap_bars = 8;
+        }
+        cmd.semitone_shift        = (fallback_template == TRANS_T3_HARMONIC_PITCH_BRIDGE) ? 1 : 0;
         cmd.out_cue.timestamp_sec = cur_a;
         cmd.in_cue.timestamp_sec  = 0.0;
         cmd.in_cue.phrase_length_bars = 4;
@@ -470,7 +672,7 @@ bool AutoDjMixer::skip_to_out_cue_and_engage(TrackDecoder& deck_a_decoder,
         return false;
     }
 
-    // Pressing Next a second time while a T1-T4 transition is already active promotes Deck B right away
+    // Pressing Next a second time while a T1-T10 transition is already active promotes Deck B right away
     if (transition_active_ && !manual_override_) {
         out_promote_immediately = true;
         return true;
@@ -524,7 +726,7 @@ bool AutoDjMixer::skip_to_out_cue_and_engage(TrackDecoder& deck_a_decoder,
         schedule_transition(cmd, deck_b_decoder, true);
     } else {
         manual_override_ = false;
-        engage_transition_phase_locked(pos_a, phi_a, deck_b_decoder);
+        engage_transition_phase_locked(pos_a, phi_a, &deck_a_decoder, deck_b_decoder);
     }
     return true;
 }
@@ -542,6 +744,353 @@ void AutoDjMixer::set_manual_override(TransitionTemplateId tpl, float progress_0
     }
 }
 
+bool AutoDjMixer::template_uses_stretcher(TransitionTemplateId tpl) noexcept {
+    switch (tpl) {
+        case TRANS_T4_DUB_ECHO_FREEZE_OUT:
+        case TRANS_T6_WASHOUT_REVERB_DROP:
+        case TRANS_T7_VINYL_BRAKE_CUT:
+        case TRANS_T8_BACKSPIN_CUT:
+            return false;
+        case TRANS_T1_PHRASE_BLEND_BASS_SWAP:
+        case TRANS_T2_INTRO_BEAT_LOOP_ROLL:
+        case TRANS_T3_HARMONIC_PITCH_BRIDGE:
+        case TRANS_T5_MS_CENTER_CARVE:
+        case TRANS_T9_MICRO_LOOP_RISER:
+        case TRANS_T10_TRANSIENT_CHOP:
+        default:
+            return true;
+    }
+}
+
+TemplateDspParams AutoDjMixer::compute_template_dsp_params(TransitionTemplateId tpl,
+                                                           float p,
+                                                           uint32_t overlap_beats) {
+    TemplateDspParams d{};
+    const float cp = std::clamp(p, 0.0f, 1.0f);
+
+    // Equal-Power Crossfader Curves for Mid & High bands (AutoDJ Spec Section 6.2):
+    //   G_A(p) = cos(p * pi / 2),  G_B(p) = sin(p * pi / 2)
+    const float eq_a   = std::cos(cp * 0.5f * static_cast<float>(M_PI));
+    const float eq_b   = std::sin(cp * 0.5f * static_cast<float>(M_PI));
+    const float high_a = std::cos(std::clamp(cp / 0.85f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
+    const float high_b = std::sin(std::clamp((cp - 0.15f) / 0.85f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
+
+    switch (tpl) {
+        case TRANS_T1_PHRASE_BLEND_BASS_SWAP: {
+            // Phase 16 Refined T1 (Low-End Hand-off):
+            // Incoming low band stays strictly muted (-inf dB) right up to the exact phrase
+            // downbeat (p = 0.50), then swaps cleanly over a razor-sharp ~1/4-beat raised-cosine
+            // anti-click window while Mid/High crossfade smoothly.
+            const float dp_t1  = std::clamp(0.25f / static_cast<float>(std::max(8U, overlap_beats)), 0.004f, 0.015f);
+            const float lo_t1  = 0.5f - 0.5f * dp_t1;
+            const float hi_t1  = 0.5f + 0.5f * dp_t1;
+            float bass_a = 1.0f;
+            if (cp <= lo_t1) {
+                bass_a = 1.0f;
+            } else if (cp >= hi_t1) {
+                bass_a = 0.0f;
+            } else {
+                const float u = (cp - lo_t1) / dp_t1;
+                bass_a = 0.5f * (1.0f + std::cos(u * static_cast<float>(M_PI)));
+            }
+            d.gain_a_low  = bass_a;
+            d.gain_a_mid  = eq_a;
+            d.gain_a_high = high_a;
+            d.gain_b_low  = 1.0f - bass_a;
+            d.gain_b_mid  = eq_b;
+            d.gain_b_high = high_b;
+            break;
+        }
+
+        case TRANS_T3_HARMONIC_PITCH_BRIDGE: {
+            // 1-beat smooth linear bass swap at p = 0.5 + equal-power Mid + staggered High
+            const float dp = std::clamp(1.0f / static_cast<float>(std::max(8U, overlap_beats)), 0.03f, 0.125f);
+            const float lo_edge = 0.5f - 0.5f * dp;
+            const float hi_edge = 0.5f + 0.5f * dp;
+            float bass_a = (cp <= lo_edge) ? 1.0f : ((cp >= hi_edge) ? 0.0f : ((hi_edge - cp) / dp));
+            d.gain_a_low  = bass_a;
+            d.gain_a_mid  = eq_a;
+            d.gain_a_high = high_a;
+            d.gain_b_low  = 1.0f - bass_a;
+            d.gain_b_mid  = eq_b;
+            d.gain_b_high = high_b;
+            break;
+        }
+
+        case TRANS_T2_INTRO_BEAT_LOOP_ROLL: {
+            float sweep_norm = std::clamp(cp / 0.75f, 0.0f, 1.0f);
+            d.hpf_cutoff_hz = 800.0f * std::pow(20.0f / 800.0f, sweep_norm);
+            float t2_bass_a = (cp < 0.65f) ? 1.0f : ((cp > 0.75f) ? 0.0f : (0.75f - cp) * 10.0f);
+            d.gain_a_low  = t2_bass_a;
+            d.gain_a_mid  = eq_a;
+            d.gain_a_high = high_a;
+            d.gain_b_low  = 1.0f - t2_bass_a;
+            d.gain_b_mid  = eq_b;
+            d.gain_b_high = high_b;
+            break;
+        }
+
+        case TRANS_T4_DUB_ECHO_FREEZE_OUT: {
+            d.hpf_cutoff_hz = 60.0f * std::pow(1200.0f / 60.0f, cp);
+            d.echo_feedback = 0.68f;
+            if (cp < 0.5f) {
+                float pre_p = cp * 2.0f;
+                d.echo_dry_gain      = 1.0f - 0.35f * pre_p;
+                d.echo_wet_gain      = 0.75f * pre_p;
+                d.gain_a_low         = 1.0f - 0.5f * pre_p;
+                d.gain_a_mid         = 1.0f;
+                d.gain_a_high        = 1.0f;
+                d.gain_b_low         = 0.0f;
+                d.gain_b_mid         = 0.0f;
+                d.gain_b_high        = 0.0f;
+                d.deck_b_hold_silent = true;
+            } else {
+                float tail_p = (cp - 0.5f) * 2.0f;
+                d.echo_dry_gain      = 0.0f;
+                d.echo_wet_gain      = 0.85f * std::cos(tail_p * 0.5f * static_cast<float>(M_PI));
+                d.gain_a_low         = 0.0f;
+                d.gain_a_mid         = 1.0f;
+                d.gain_a_high        = 1.0f;
+                float drop_env       = std::min(1.0f, tail_p * 6.0f);
+                d.gain_b_low         = drop_env;
+                d.gain_b_mid         = drop_env;
+                d.gain_b_high        = drop_env;
+                d.deck_b_hold_silent = false;
+            }
+            break;
+        }
+
+        case TRANS_T5_MS_CENTER_CARVE: {
+            // T5: Introduce Track B's wide Side air/pads underneath Track A's centered vocal outro
+            // while aggressively high-passing Track B's Mid channel; once vocal phrase ends (p >= 0.60),
+            // sweep Track B's Mid open, swap bass cleanly, and fade out Track A.
+            if (cp < 0.60f) {
+                const float u = cp / 0.60f;
+                d.ms_side_gain_b = std::sin(std::clamp(cp / 0.35f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
+                d.ms_mid_hpf_hz  = 3200.0f * std::pow(1600.0f / 3200.0f, u);
+                d.ms_mid_gain_b  = 0.15f + 0.15f * u;
+                d.ms_carve_depth = 1.0f - 0.20f * u;
+                d.hpf_cutoff_hz  = d.ms_mid_hpf_hz;
+
+                d.gain_a_low     = 1.0f;
+                d.gain_a_mid     = 1.0f;
+                d.gain_a_high    = 1.0f - 0.35f * u;
+                d.gain_b_low     = 0.0f;
+                d.gain_b_mid     = 1.0f;
+                d.gain_b_high    = 1.0f;
+            } else {
+                const float v = (cp - 0.60f) / 0.40f;
+                d.ms_side_gain_b = 1.0f;
+                d.ms_mid_hpf_hz  = 1600.0f * std::pow(20.0f / 1600.0f, std::min(1.0f, v * 1.35f));
+                d.ms_mid_gain_b  = 0.30f + 0.70f * std::sin(v * 0.5f * static_cast<float>(M_PI));
+                d.ms_carve_depth = std::max(0.0f, 0.80f * (1.0f - v * 1.4f));
+                d.hpf_cutoff_hz  = d.ms_mid_hpf_hz;
+
+                const float b_swap = std::clamp((cp - 0.60f) / 0.04f, 0.0f, 1.0f);
+                d.gain_a_low     = 1.0f - b_swap;
+                d.gain_a_mid     = std::cos(v * 0.5f * static_cast<float>(M_PI));
+                d.gain_a_high    = 0.65f * std::cos(v * 0.5f * static_cast<float>(M_PI));
+                d.gain_b_low     = b_swap;
+                d.gain_b_mid     = 1.0f;
+                d.gain_b_high    = 1.0f;
+            }
+            break;
+        }
+
+        case TRANS_T6_WASHOUT_REVERB_DROP: {
+            // T6: Over p < 0.50 sweep resonant HPF 20 Hz -> 2 kHz, ramp Freeverb send (4 s decay)
+            // and widen stereo image; at p = 0.50 cut dry Deck A abruptly so tail rings over Deck B drop.
+            d.reverb_decay_sec = 4.0f;
+            if (cp < 0.50f) {
+                const float u = cp * 2.0f;
+                d.hpf_cutoff_hz       = 20.0f * std::pow(2000.0f / 20.0f, u);
+                d.reverb_dry_gain     = 1.0f - 0.35f * u;
+                d.reverb_send_gain    = 0.85f * std::sin(u * 0.5f * static_cast<float>(M_PI));
+                d.reverb_wet_gain     = 0.90f * u;
+                d.reverb_stereo_width = 1.0f + 0.85f * u;
+
+                d.gain_a_low          = 1.0f;
+                d.gain_a_mid          = 1.0f;
+                d.gain_a_high         = 1.0f;
+                d.gain_b_low          = 0.0f;
+                d.gain_b_mid          = 0.0f;
+                d.gain_b_high         = 0.0f;
+                d.deck_b_hold_silent  = true;
+            } else {
+                const float v = (cp - 0.50f) * 2.0f;
+                d.hpf_cutoff_hz       = 2000.0f;
+                d.reverb_dry_gain     = 0.0f;
+                d.reverb_send_gain    = 0.0f;
+                d.reverb_wet_gain     = 0.90f * std::cos(v * 0.5f * static_cast<float>(M_PI));
+                d.reverb_stereo_width = 1.85f;
+
+                d.gain_a_low          = 0.0f;
+                d.gain_a_mid          = 1.0f;
+                d.gain_a_high         = 1.0f;
+                const float drop_env  = std::min(1.0f, v * 12.0f);
+                d.gain_b_low          = drop_env;
+                d.gain_b_mid          = drop_env;
+                d.gain_b_high         = drop_env;
+                d.deck_b_hold_silent  = false;
+            }
+            break;
+        }
+
+        case TRANS_T7_VINYL_BRAKE_CUT: {
+            // T7: Quadratic turntable deceleration 1.0x -> 0.0x + gentle LPF sweep over p < 0.55,
+            // followed by an immediate native-tempo drop of Deck B.
+            if (cp < 0.55f) {
+                const float u = cp / 0.55f;
+                const float one_m_u = 1.0f - u;
+                d.varispeed_rate     = one_m_u * one_m_u;
+                d.varispeed_lpf_hz   = 18000.0f * std::pow(420.0f / 18000.0f, u);
+                d.varispeed_gain     = (u < 0.85f)
+                                           ? 1.0f
+                                           : std::cos(((u - 0.85f) / 0.15f) * 0.5f * static_cast<float>(M_PI));
+                d.gain_a_low         = 1.0f;
+                d.gain_a_mid         = 1.0f;
+                d.gain_a_high        = 1.0f;
+                d.gain_b_low         = 0.0f;
+                d.gain_b_mid         = 0.0f;
+                d.gain_b_high        = 0.0f;
+                d.deck_b_hold_silent = true;
+            } else {
+                const float v = (cp - 0.55f) / 0.45f;
+                d.varispeed_rate     = 0.0f;
+                d.varispeed_lpf_hz   = 420.0f;
+                d.varispeed_gain     = 0.0f;
+                d.gain_a_low         = 0.0f;
+                d.gain_a_mid         = 0.0f;
+                d.gain_a_high        = 0.0f;
+                const float drop_env = std::min(1.0f, v * 16.0f);
+                d.gain_b_low         = drop_env;
+                d.gain_b_mid         = drop_env;
+                d.gain_b_high        = drop_env;
+                d.deck_b_hold_silent = false;
+            }
+            break;
+        }
+
+        case TRANS_T8_BACKSPIN_CUT: {
+            // T8: Reverse spin acceleration -1.0x -> -4.0x + rapid fade-out over p < 0.45,
+            // dropping straight into Track B's first kick downbeat.
+            if (cp < 0.45f) {
+                const float u = cp / 0.45f;
+                d.varispeed_rate     = -(1.0f + 3.0f * u * u);
+                d.varispeed_lpf_hz   = 18000.0f;
+                d.varispeed_gain     = (u < 0.65f)
+                                           ? 1.0f
+                                           : std::cos(((u - 0.65f) / 0.35f) * 0.5f * static_cast<float>(M_PI));
+                d.gain_a_low         = 1.0f;
+                d.gain_a_mid         = 1.0f;
+                d.gain_a_high        = 1.0f;
+                d.gain_b_low         = 0.0f;
+                d.gain_b_mid         = 0.0f;
+                d.gain_b_high        = 0.0f;
+                d.deck_b_hold_silent = true;
+            } else {
+                const float v = (cp - 0.45f) / 0.55f;
+                d.varispeed_rate     = 0.0f;
+                d.varispeed_lpf_hz   = 18000.0f;
+                d.varispeed_gain     = 0.0f;
+                d.gain_a_low         = 0.0f;
+                d.gain_a_mid         = 0.0f;
+                d.gain_a_high        = 0.0f;
+                const float drop_env = std::min(1.0f, v * 16.0f);
+                d.gain_b_low         = drop_env;
+                d.gain_b_mid         = drop_env;
+                d.gain_b_high        = drop_env;
+                d.deck_b_hold_silent = false;
+            }
+            break;
+        }
+
+        case TRANS_T9_MICRO_LOOP_RISER: {
+            // T9: Exponentially halve 1-beat slice (1 -> 1/2 -> 1/4 -> 1/8 -> 1/16) with pitch-rise
+            // (+0 -> +3.5 st) and HPF sweep (60 -> 1600 Hz), muting right before Track B's drop at p = 0.75.
+            if (cp < 0.75f) {
+                const float u = cp / 0.75f;
+                if (cp < 0.25f)      d.micro_loop_subdiv = 1;
+                else if (cp < 0.45f) d.micro_loop_subdiv = 2;
+                else if (cp < 0.60f) d.micro_loop_subdiv = 4;
+                else if (cp < 0.68f) d.micro_loop_subdiv = 8;
+                else                 d.micro_loop_subdiv = 16;
+
+                d.micro_loop_pitch_st = 3.5f * u;
+                d.hpf_cutoff_hz       = 60.0f * std::pow(1600.0f / 60.0f, u);
+                d.micro_loop_gain     = (cp < 0.72f)
+                                            ? 1.0f
+                                            : std::cos(((cp - 0.72f) / 0.03f) * 0.5f * static_cast<float>(M_PI));
+                d.gain_a_low          = 1.0f - 0.50f * u;
+                d.gain_a_mid          = 1.0f;
+                d.gain_a_high         = 1.0f;
+                d.gain_b_low          = 0.0f;
+                d.gain_b_mid          = 0.0f;
+                d.gain_b_high         = 0.0f;
+                d.deck_b_hold_silent  = true;
+            } else {
+                const float v = (cp - 0.75f) / 0.25f;
+                d.micro_loop_subdiv   = 0;
+                d.micro_loop_pitch_st = 0.0f;
+                d.hpf_cutoff_hz       = 1600.0f;
+                d.micro_loop_gain     = 0.0f;
+                d.gain_a_low          = 0.0f;
+                d.gain_a_mid          = 0.0f;
+                d.gain_a_high         = 0.0f;
+                const float drop_env  = std::min(1.0f, v * 16.0f);
+                d.gain_b_low          = drop_env;
+                d.gain_b_mid          = drop_env;
+                d.gain_b_high         = drop_env;
+                d.deck_b_hold_silent  = false;
+            }
+            break;
+        }
+
+        case TRANS_T10_TRANSIENT_CHOP: {
+            // T10: Sidechain 1-4 kHz envelope follower on Deck A ducks Deck A and opens Deck B's
+            // VCA gate rhythmically before latching Deck B to 100% gain.
+            if (cp < 0.20f) {
+                const float u = cp / 0.20f;
+                d.chop_depth      = 0.50f * u;
+                d.chop_duck_depth = 0.35f * u;
+                d.chop_b_floor    = 0.0f;
+                d.gain_a_low      = 1.0f;
+                d.gain_a_mid      = 1.0f;
+                d.gain_a_high     = 1.0f;
+                d.gain_b_low      = 0.0f;
+                d.gain_b_mid      = 1.0f;
+                d.gain_b_high     = 1.0f;
+            } else if (cp < 0.78f) {
+                const float u = (cp - 0.20f) / 0.58f;
+                d.chop_depth      = 0.50f + 0.50f * std::min(1.0f, u * 2.0f);
+                d.chop_duck_depth = 0.55f + 0.25f * u;
+                d.chop_b_floor    = 0.08f + 0.52f * u * u;
+                const float bs    = std::clamp((cp - 0.53f) / 0.04f, 0.0f, 1.0f);
+                d.gain_a_low      = 1.0f - bs;
+                d.gain_a_mid      = 1.0f - 0.25f * u;
+                d.gain_a_high     = 1.0f - 0.30f * u;
+                d.gain_b_low      = bs;
+                d.gain_b_mid      = 1.0f;
+                d.gain_b_high     = 1.0f;
+            } else {
+                const float v = (cp - 0.78f) / 0.22f;
+                d.chop_depth      = 1.0f - v;
+                d.chop_duck_depth = 0.80f * (1.0f - v);
+                d.chop_b_floor    = 0.60f + 0.40f * v;
+                d.gain_a_low      = 0.0f;
+                d.gain_a_mid      = 0.75f * std::cos(v * 0.5f * static_cast<float>(M_PI));
+                d.gain_a_high     = 0.70f * std::cos(v * 0.5f * static_cast<float>(M_PI));
+                d.gain_b_low      = 1.0f;
+                d.gain_b_mid      = 1.0f;
+                d.gain_b_high     = 1.0f;
+            }
+            break;
+        }
+    }
+
+    return d;
+}
+
 void AutoDjMixer::compute_template_envelope(TransitionTemplateId tpl,
                                             float p,
                                             uint32_t overlap_beats,
@@ -555,109 +1104,17 @@ void AutoDjMixer::compute_template_envelope(TransitionTemplateId tpl,
                                             float& out_echo_dry_gain,
                                             float& out_echo_wet_gain,
                                             float& out_echo_feedback) {
-    const float cp = std::clamp(p, 0.0f, 1.0f);
-
-    // Equal-Power Crossfader Curves for Mid & High bands (AutoDJ Spec Section 6.2):
-    //   G_A(p) = cos(p * pi / 2),  G_B(p) = sin(p * pi / 2)
-    const float eq_a = std::cos(cp * 0.5f * static_cast<float>(M_PI));
-    const float eq_b = std::sin(cp * 0.5f * static_cast<float>(M_PI));
-
-    // Piecewise Bass-Swap Envelope centered at p = 0.5 over 1 beat duration (dp = 1 / N_beats)
-    const float dp = std::clamp(1.0f / static_cast<float>(std::max(8U, overlap_beats)), 0.03f, 0.125f);
-    const float lo_edge = 0.5f - 0.5f * dp;
-    const float hi_edge = 0.5f + 0.5f * dp;
-    float bass_a = 1.0f;
-    if (cp <= lo_edge) {
-        bass_a = 1.0f;
-    } else if (cp >= hi_edge) {
-        bass_a = 0.0f;
-    } else {
-        bass_a = (hi_edge - cp) / dp;
-    }
-    const float bass_b = 1.0f - bass_a;
-
-    out_hpf_cutoff_hz = 20.0f;
-    out_echo_dry_gain = 1.0f;
-    out_echo_wet_gain = 0.0f;
-    out_echo_feedback = 0.0f;
-
-    switch (tpl) {
-        case TRANS_T1_PHRASE_BLEND_BASS_SWAP:
-        case TRANS_T3_HARMONIC_PITCH_BRIDGE: {
-            // 3-Band Drum Clarity Contour:
-            // - Low (< 200 Hz kicks & sub-bass): 1-beat linear bass swap at p = 0.5
-            // - Mid (200 Hz - 3.5 kHz): exact equal-power cos(p*pi/2) / sin(p*pi/2) (AutoDJ Spec Section 6.2)
-            // - High (> 3.5 kHz hi-hats/cymbals): staggered crossover (Deck A hi-hats fade by p = 0.85,
-            //   Deck B hi-hats enter from p = 0.15) to avoid double-ticking hi-hat clutter
-            const float high_a = std::cos(std::clamp(cp / 0.85f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
-            const float high_b = std::sin(std::clamp((cp - 0.15f) / 0.85f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
-
-            out_gain_a_low  = bass_a;
-            out_gain_a_mid  = eq_a;
-            out_gain_a_high = high_a;
-            out_gain_b_low  = bass_b;
-            out_gain_b_mid  = eq_b;
-            out_gain_b_high = high_b;
-            break;
-        }
-
-        case TRANS_T2_INTRO_BEAT_LOOP_ROLL: {
-            // T2: Repeat 2/4-bar loop on Deck B with sweeping HPF (800 Hz -> 20 Hz) over p in [0, 0.75],
-            // then release loop on final bar(s) [0.75, 1.0] with full low-end swap.
-            float sweep_norm = std::clamp(cp / 0.75f, 0.0f, 1.0f);
-            out_hpf_cutoff_hz = 800.0f * std::pow(20.0f / 800.0f, sweep_norm);
-
-            // Hold Deck A bass until loop is about to release (p = 0.65 .. 0.75)
-            float t2_bass_a = (cp < 0.65f) ? 1.0f : ((cp > 0.75f) ? 0.0f : (0.75f - cp) * 10.0f);
-            const float high_a = std::cos(std::clamp(cp / 0.85f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
-            const float high_b = std::sin(std::clamp((cp - 0.15f) / 0.85f, 0.0f, 1.0f) * 0.5f * static_cast<float>(M_PI));
-
-            out_gain_a_low  = t2_bass_a;
-            out_gain_a_mid  = eq_a;
-            out_gain_a_high = high_a;
-            out_gain_b_low  = 1.0f - t2_bass_a;
-            out_gain_b_mid  = eq_b;
-            out_gain_b_high = high_b;
-            break;
-        }
-
-        case TRANS_T4_DUB_ECHO_FREEZE_OUT: {
-            // T4: Engage beat-synced feedback delay (3/4 beat) + sweeping HPF (60 Hz -> 1.2 kHz)
-            // on Deck A's final bar (p < 0.5); mute Deck A dry signal on downbeat (p >= 0.5)
-            // while letting resonant dub echo tail decay, and drop Deck B unstretched at c_in!
-            out_hpf_cutoff_hz = 60.0f * std::pow(1200.0f / 60.0f, cp);
-            out_echo_feedback = 0.68f;
-
-            if (cp < 0.5f) {
-                float pre_p = cp * 2.0f; // 0 -> 1 over first bar
-                out_echo_dry_gain = 1.0f - 0.35f * pre_p;
-                out_echo_wet_gain = 0.75f * pre_p;
-
-                out_gain_a_low  = 1.0f - 0.5f * pre_p;
-                out_gain_a_mid  = 1.0f;
-                out_gain_a_high = 1.0f;
-
-                out_gain_b_low  = 0.0f;
-                out_gain_b_mid  = 0.0f;
-                out_gain_b_high = 0.0f;
-            } else {
-                float tail_p = (cp - 0.5f) * 2.0f; // 0 -> 1 over freeze-out bar
-                out_echo_dry_gain = 0.0f; // Dry signal muted on downbeat!
-                out_echo_wet_gain = 0.85f * std::cos(tail_p * 0.5f * static_cast<float>(M_PI));
-
-                out_gain_a_low  = 0.0f;
-                out_gain_a_mid  = 1.0f;
-                out_gain_a_high = 1.0f;
-
-                // Drop Deck B unstretched on the downbeat with quick 50 ms attack ramp
-                float drop_env  = std::min(1.0f, tail_p * 6.0f);
-                out_gain_b_low  = drop_env;
-                out_gain_b_mid  = drop_env;
-                out_gain_b_high = drop_env;
-            }
-            break;
-        }
-    }
+    const TemplateDspParams d = compute_template_dsp_params(tpl, p, overlap_beats);
+    out_gain_a_low    = d.gain_a_low;
+    out_gain_a_mid    = d.gain_a_mid;
+    out_gain_a_high   = d.gain_a_high;
+    out_gain_b_low    = d.gain_b_low;
+    out_gain_b_mid    = d.gain_b_mid;
+    out_gain_b_high   = d.gain_b_high;
+    out_hpf_cutoff_hz = d.hpf_cutoff_hz;
+    out_echo_dry_gain = d.echo_dry_gain;
+    out_echo_wet_gain = d.echo_wet_gain;
+    out_echo_feedback = d.echo_feedback;
 }
 
 void AutoDjMixer::prime_stretcher(RubberBand::RubberBandStretcher* stretcher,
@@ -731,12 +1188,109 @@ void AutoDjMixer::prime_stretcher(RubberBand::RubberBandStretcher* stretcher,
     }
 }
 
+void AutoDjMixer::append_deck_a_history(const float* stereo_pcm, size_t frames) noexcept {
+    if (!stereo_pcm || frames == 0 || deck_a_history_cap_ == 0 || deck_a_history_.empty()) {
+        return;
+    }
+    if (frames >= deck_a_history_cap_) {
+        const size_t offset = frames - deck_a_history_cap_;
+        std::memcpy(deck_a_history_.data(), &stereo_pcm[offset * 2], deck_a_history_cap_ * 2 * sizeof(float));
+        deck_a_history_write_  = 0;
+        deck_a_history_filled_ = deck_a_history_cap_;
+        return;
+    }
+    const size_t first = std::min(frames, deck_a_history_cap_ - deck_a_history_write_);
+    std::memcpy(&deck_a_history_[deck_a_history_write_ * 2], stereo_pcm, first * 2 * sizeof(float));
+    const size_t second = frames - first;
+    if (second > 0) {
+        std::memcpy(deck_a_history_.data(), &stereo_pcm[first * 2], second * 2 * sizeof(float));
+    }
+    deck_a_history_write_  = (deck_a_history_write_ + frames) % deck_a_history_cap_;
+    deck_a_history_filled_ = std::min(deck_a_history_cap_, deck_a_history_filled_ + frames);
+}
+
+void AutoDjMixer::capture_deck_a_fx_buffer(TransitionTemplateId tpl, TrackDecoder* deck_a) {
+    pending_deck_a_capture_ = false;
+    const size_t scratch_cap = fx_capture_scratch_.size() / 2;
+    if (scratch_cap < 512) return;
+
+    auto copy_recent_history = [&](size_t max_frames) -> size_t {
+        if (deck_a_history_cap_ == 0 || deck_a_history_filled_ == 0) return 0;
+        const size_t copy_n = std::min({max_frames, deck_a_history_filled_, scratch_cap});
+        const size_t start = (deck_a_history_write_ + deck_a_history_cap_ - copy_n) % deck_a_history_cap_;
+        const size_t first = std::min(copy_n, deck_a_history_cap_ - start);
+        std::memcpy(fx_capture_scratch_.data(), &deck_a_history_[start * 2], first * 2 * sizeof(float));
+        const size_t second = copy_n - first;
+        if (second > 0) {
+            std::memcpy(&fx_capture_scratch_[first * 2], deck_a_history_.data(), second * 2 * sizeof(float));
+        }
+        return copy_n;
+    };
+
+    const size_t target_1500ms = std::min(scratch_cap, static_cast<size_t>(std::ceil(sample_rate_ * 1.5f)));
+
+    if (tpl == TRANS_T7_VINYL_BRAKE_CUT) {
+        size_t got = 0;
+        if (deck_a && deck_a->is_open()) {
+            got = deck_a->read_stereo_frames(fx_capture_scratch_.data(), target_1500ms);
+        }
+        if (got < static_cast<size_t>(sample_rate_ * 0.30f)) {
+            size_t h_got = copy_recent_history(target_1500ms);
+            if (h_got > got) got = h_got;
+        }
+        if (got >= 4) {
+            xcm_varispeed_load(&deck_a_varispeed_, fx_capture_scratch_.data(), got, 0.0);
+        }
+    } else if (tpl == TRANS_T8_BACKSPIN_CUT) {
+        size_t got = 0;
+        const size_t min_hist = static_cast<size_t>(sample_rate_ * 0.45f);
+        if (deck_a_history_filled_ >= min_hist) {
+            got = copy_recent_history(target_1500ms);
+        } else if (deck_a && deck_a->is_open()) {
+            got = deck_a->read_stereo_frames(fx_capture_scratch_.data(), target_1500ms);
+        }
+        if (got < 4 && deck_a_history_filled_ >= 4) {
+            got = copy_recent_history(target_1500ms);
+        }
+        if (got >= 4) {
+            xcm_varispeed_load(&deck_a_varispeed_,
+                               fx_capture_scratch_.data(),
+                               got,
+                               static_cast<double>(got - 1));
+        }
+    } else if (tpl == TRANS_T9_MICRO_LOOP_RISER) {
+        const double bpm_a = std::clamp(static_cast<double>(clock_a_.nominal_bpm), 60.0, 200.0);
+        const size_t beat_frames = std::clamp<size_t>(
+            static_cast<size_t>(std::llround(static_cast<double>(sample_rate_) * (60.0 / bpm_a))),
+            512,
+            scratch_cap - 512);
+        const size_t need_frames = std::min(scratch_cap, beat_frames + 512);
+        size_t got = 0;
+        if (deck_a && deck_a->is_open()) {
+            got = deck_a->read_stereo_frames(fx_capture_scratch_.data(), need_frames);
+        }
+        if (got < beat_frames / 2 + 256) {
+            size_t h_got = copy_recent_history(need_frames);
+            if (h_got > got) got = h_got;
+        }
+        if (got >= 512) {
+            micro_looper_.capture_from_stereo_buffer(fx_capture_scratch_.data(),
+                                                     got,
+                                                     sample_rate_,
+                                                     0,
+                                                     beat_frames);
+        }
+    }
+}
+
 void AutoDjMixer::engage_transition_phase_locked(double pos_a_sec,
                                                  double phi_a,
+                                                 TrackDecoder* deck_a,
                                                  TrackDecoder& deck_b) {
     transition_active_             = true;
     transition_start_sec_          = pos_a_sec;
     transition_elapsed_sec_        = 0.0;
+    prev_transition_p_             = 0.0f;
     loop_released_                 = false;
     telemetry_.transition_active   = true;
     telemetry_.transition_progress = 0.0f;
@@ -744,6 +1298,27 @@ void AutoDjMixer::engage_transition_phase_locked(double pos_a_sec,
     const TransitionTemplateId tpl = has_scheduled_cmd_
                                          ? scheduled_cmd_.template_id
                                          : telemetry_.active_template;
+
+    // Reset per-transition DSP state
+    xcm_ms_carve_reset(&deck_b_ms_carve_);
+    xcm_freeverb_reset(&deck_a_freeverb_);
+    xcm_varispeed_reset(&deck_a_varispeed_);
+    xcm_biquad_reset(&deck_a_riser_hpf_);
+    xcm_biquad_set_highpass_q(&deck_a_riser_hpf_, sample_rate_, 60.0f, 1.4f);
+    xcm_transient_gate_reset(&transient_gate_);
+    micro_looper_.reset();
+
+    if (tpl == TRANS_T7_VINYL_BRAKE_CUT ||
+        tpl == TRANS_T8_BACKSPIN_CUT ||
+        tpl == TRANS_T9_MICRO_LOOP_RISER) {
+        if (deck_a != nullptr) {
+            capture_deck_a_fx_buffer(tpl, deck_a);
+        } else {
+            pending_deck_a_capture_ = true;
+        }
+    } else {
+        pending_deck_a_capture_ = false;
+    }
 
     // Compute Deck A's current fractional bar phase offset in [0.0, 4.0) beats
     double delta_phi_a = 0.0;
@@ -772,7 +1347,8 @@ void AutoDjMixer::engage_transition_phase_locked(double pos_a_sec,
 
     const double base_in_sec = has_scheduled_cmd_ ? scheduled_cmd_.in_cue.timestamp_sec : 0.0;
 
-    if (tpl == TRANS_T4_DUB_ECHO_FREEZE_OUT) {
+    // Unstretched native-tempo drop templates (T4, T6, T7, T8) hold Deck B poised at exact in_cue
+    if (!template_uses_stretcher(tpl)) {
         smoothed_speed_ratio_ = 1.0f;
         heard_pos_b_sec_      = base_in_sec;
         if (deck_b.is_open()) {
@@ -794,9 +1370,18 @@ void AutoDjMixer::engage_transition_phase_locked(double pos_a_sec,
         prime_stretcher(stretcher_b_.get(), deck_b, &looper_,
                         rb_time_ratio, 1.0,
                         last_rb_b_time_ratio_, last_rb_b_pitch_scale_);
+    } else if (tpl == TRANS_T9_MICRO_LOOP_RISER) {
+        // Prime Deck B cleanly at exact in_cue downbeat; it stays held until the drop at p = 0.75
+        if (deck_b.is_open()) {
+            deck_b.seek_to_second(base_in_sec);
+        }
+        heard_pos_b_sec_ = base_in_sec;
+        prime_stretcher(stretcher_b_.get(), deck_b, nullptr,
+                        rb_time_ratio, 1.0,
+                        last_rb_b_time_ratio_, last_rb_b_pitch_scale_);
     } else {
         // Align Deck B's playback entry timestamp to Deck A's exact fractional bar phase
-        // using Deck B's own beat grid timestamps when available
+        // using Deck B's own beat grid timestamps when available (T1, T3, T5, T10)
         double target_b_sec = base_in_sec + delta_phi_a * beat_sec_b;
         if (!clock_b_.beat_timestamps.empty() && delta_phi_a > 0.0) {
             double phi_in = 0.0, dt_in = beat_sec_b;
@@ -1047,7 +1632,7 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
         // (or immediately promote Deck B if already near completion)!
         if ((transition_active_ || autodj_enabled) && deck_b.is_open()) {
             if (!transition_active_) {
-                engage_transition_phase_locked(pos_a_before, phi_a, deck_b);
+                engage_transition_phase_locked(pos_a_before, phi_a, &deck_a, deck_b);
                 transition_elapsed_sec_        = transition_dur_sec_;
                 telemetry_.transition_progress = 1.0f;
             }
@@ -1056,6 +1641,8 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
         } else {
             return 0;
         }
+    } else if (!transition_active_ || pending_deck_a_capture_) {
+        append_deck_a_history(buf_a, got_a);
     }
 
     const double pos_a_after = std::max(0.0, deck_a.current_time_sec() - buffered_a_sec);
@@ -1069,26 +1656,33 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
                                              ? trigger_sec
                                              : fallback_trigger;
         if (pos_a_after >= effective_trigger && deck_b.is_open()) {
-            engage_transition_phase_locked(pos_a_after, phi_a, deck_b);
+            engage_transition_phase_locked(pos_a_after, phi_a, &deck_a, deck_b);
         }
     }
 
     // 4. If transition is not active, output Deck A directly
     if (!transition_active_ || (!autodj_enabled && !manual_override_) || !deck_b.is_open()) {
-        telemetry_.transition_active  = false;
-        telemetry_.gain_a_low         = 1.0f;
-        telemetry_.gain_a_mid         = 1.0f;
-        telemetry_.gain_a_high        = 1.0f;
-        telemetry_.gain_b_low         = 0.0f;
-        telemetry_.gain_b_mid         = 0.0f;
-        telemetry_.gain_b_high        = 0.0f;
-        telemetry_.dub_echo_feedback  = 0.0f;
-        telemetry_.looper_engaged     = false;
+        telemetry_.transition_active    = false;
+        telemetry_.gain_a_low           = 1.0f;
+        telemetry_.gain_a_mid           = 1.0f;
+        telemetry_.gain_a_high          = 1.0f;
+        telemetry_.gain_b_low           = 0.0f;
+        telemetry_.gain_b_mid           = 0.0f;
+        telemetry_.gain_b_high          = 0.0f;
+        telemetry_.dub_echo_feedback    = 0.0f;
+        telemetry_.looper_engaged       = false;
+        telemetry_.ms_carve_depth       = 0.0f;
+        telemetry_.reverb_wash_wet      = 0.0f;
+        telemetry_.reverb_stereo_width  = 1.0f;
+        telemetry_.varispeed_rate       = 1.0f;
+        telemetry_.micro_loop_subdiv    = 0;
+        telemetry_.transient_gate_level = 0.0f;
         std::memcpy(out_stereo, buf_a, got_a * 2 * sizeof(float));
         return got_a;
     }
 
     // 5. Evaluate sample-accurate transition progress p in [0.0, 1.0]
+    const float prev_p = prev_transition_p_;
     float p = telemetry_.transition_progress;
     const double block_dur_sec = static_cast<double>(got_a) / static_cast<double>(sample_rate_);
     if (!manual_override_) {
@@ -1096,15 +1690,21 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
         p = static_cast<float>(std::clamp(transition_elapsed_sec_ / std::max(0.4, transition_dur_sec_), 0.0, 1.0));
         telemetry_.transition_progress = p;
     }
+    prev_transition_p_ = p;
 
     const TransitionTemplateId tpl = manual_override_
                                          ? telemetry_.active_template
                                          : (has_scheduled_cmd_ ? scheduled_cmd_.template_id : telemetry_.active_template);
 
-    // 6. Continuous Beat-Phase PLL Servo & Smoothed Time-Stretch Ratio
-    //    Anchor base speed ratio to stable nominal global BPMs and apply a proportional
-    //    beat-phase lock loop (PLL) on wrapped beat phase error e_phi = wrap(phi_A - phi_B)
-    //    so Deck A and Deck B drum transients stay tightly locked throughout the transition.
+    if (pending_deck_a_capture_) {
+        capture_deck_a_fx_buffer(tpl, &deck_a);
+    }
+
+    // 6. Compute deterministic template DSP parameters for T1-T10
+    const TemplateDspParams dsp_start = compute_template_dsp_params(tpl, prev_p, overlap_beats_);
+    const TemplateDspParams dsp       = compute_template_dsp_params(tpl, p,      overlap_beats_);
+
+    // 7. Continuous Beat-Phase PLL Servo & Smoothed Time-Stretch Ratio
     const double bpm_a = std::clamp(static_cast<double>(clock_a_.nominal_bpm), 60.0, 200.0);
     const double bpm_b = std::clamp(static_cast<double>(clock_b_.nominal_bpm), 60.0, 200.0);
     const float base_speed_ratio = static_cast<float>(std::clamp(bpm_a / bpm_b, 0.92, 1.08));
@@ -1123,33 +1723,33 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
 
     smoothed_speed_ratio_ = 0.90f * smoothed_speed_ratio_ + 0.10f * target_speed_ratio;
 
-    float speed_ratio     = smoothed_speed_ratio_;
-    double rb_time_ratio  = std::clamp(1.0 / static_cast<double>(speed_ratio), 0.92, 1.08);
-    float pitch_cents     = 0.0f;
-    double rb_pitch_scale = 1.0;
+    const bool uses_stretcher = template_uses_stretcher(tpl);
+    float speed_ratio         = uses_stretcher ? smoothed_speed_ratio_ : 1.0f;
+    double rb_time_ratio      = uses_stretcher
+                                    ? std::clamp(1.0 / static_cast<double>(speed_ratio), 0.92, 1.08)
+                                    : 1.0;
+    float pitch_cents         = 0.0f;
+    double rb_pitch_scale     = 1.0;
 
     if (tpl == TRANS_T3_HARMONIC_PITCH_BRIDGE) {
         int8_t st = has_scheduled_cmd_ ? scheduled_cmd_.semitone_shift : 1;
         if (st == 0) st = 1;
         pitch_cents    = static_cast<float>(st) * 100.0f;
         rb_pitch_scale = std::pow(2.0, static_cast<double>(st) / 12.0);
-    } else if (tpl == TRANS_T4_DUB_ECHO_FREEZE_OUT) {
-        // T4 drops Deck B unstretched at c_in
-        speed_ratio    = 1.0f;
-        rb_time_ratio  = 1.0;
-        pitch_cents    = 0.0f;
+    } else if (tpl == TRANS_T9_MICRO_LOOP_RISER && dsp.micro_loop_subdiv > 0) {
+        // Report Deck A's live micro-loop riser pitch in telemetry (Deck B drops at 0 cents)
+        pitch_cents    = dsp.micro_loop_pitch_st * 100.0f;
         rb_pitch_scale = 1.0;
     }
 
-    // 7. Read Deck B frames (via BeatLooper for T2 when p < 0.75, and through RubberBandStretcher)
+    // 8. Read Deck B frames (via BeatLooper for T2, held silent prior to drop for T4/T6/T7/T8/T9,
+    //    unstretched for T4/T6/T7/T8, or phase-locked through RubberBandStretcher for T1/T2/T3/T5/T9/T10)
     BeatLooper* active_looper = nullptr;
     if (tpl == TRANS_T2_INTRO_BEAT_LOOP_ROLL && looper_.is_captured()) {
         if (p < 0.75f && !loop_released_) {
             active_looper = &looper_;
         } else if (!loop_released_) {
             loop_released_ = true;
-            // Seek deck_b to the exact fractional loop cursor timestamp so releasing the
-            // loop at p = 0.75 preserves 100% beat phase continuity into the track!
             const double release_sec = looper_.start_sec() +
                                        static_cast<double>(looper_.read_cursor()) / static_cast<double>(sample_rate_);
             if (deck_b.is_open()) {
@@ -1159,18 +1759,15 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
         }
     }
 
-    if (tpl == TRANS_T4_DUB_ECHO_FREEZE_OUT) {
-        if (p < 0.5f) {
-            // Hold Deck B poised at c_in until the freeze-out downbeat at p = 0.5
-            std::memset(buf_b, 0, got_a * 2 * sizeof(float));
-        } else {
-            // Unstretched direct drop on the downbeat
-            read_stretched_frames(nullptr, deck_b, nullptr,
-                                  1.0, 1.0,
-                                  last_rb_b_time_ratio_, last_rb_b_pitch_scale_,
-                                  buf_b, got_a);
-            heard_pos_b_sec_ += block_dur_sec;
-        }
+    if (dsp.deck_b_hold_silent) {
+        std::memset(buf_b, 0, got_a * 2 * sizeof(float));
+    } else if (!uses_stretcher) {
+        // Unstretched native-tempo drop (T4, T6, T7, T8)
+        read_stretched_frames(nullptr, deck_b, nullptr,
+                              1.0, 1.0,
+                              last_rb_b_time_ratio_, last_rb_b_pitch_scale_,
+                              buf_b, got_a);
+        heard_pos_b_sec_ += block_dur_sec;
     } else {
         read_stretched_frames(stretcher_b_.get(), deck_b, active_looper,
                               rb_time_ratio, rb_pitch_scale,
@@ -1185,32 +1782,56 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
         }
     }
 
-    // 8. Compute template envelope gains, HPF cutoff, and Dub Echo parameters
-    float ga_low = 1.0f, ga_mid = 1.0f, ga_high = 1.0f;
-    float gb_low = 0.0f, gb_mid = 0.0f, gb_high = 0.0f;
-    float hpf_hz = 20.0f, echo_dry = 1.0f, echo_wet = 0.0f, echo_fb = 0.0f;
+    // 9. Apply template-specific Classical DSP processors (T2, T4, T5, T6, T7, T8, T9, T10)
+    float gate_level_live = 0.0f;
 
-    compute_template_envelope(tpl, p, overlap_beats_,
-                              ga_low, ga_mid, ga_high,
-                              gb_low, gb_mid, gb_high,
-                              hpf_hz, echo_dry, echo_wet, echo_fb);
-
-    // 9. Apply template-specific DSP processors
-    if (tpl == TRANS_T2_INTRO_BEAT_LOOP_ROLL && hpf_hz > 22.0f) {
-        xcm_biquad_set_highpass_bw2(&deck_b_roll_hpf_, sample_rate_, hpf_hz);
+    if (tpl == TRANS_T2_INTRO_BEAT_LOOP_ROLL && dsp.hpf_cutoff_hz > 22.0f) {
+        xcm_biquad_set_highpass_bw2(&deck_b_roll_hpf_, sample_rate_, dsp.hpf_cutoff_hz);
         xcm_biquad_process_stereo(&deck_b_roll_hpf_, buf_b, got_a);
-    }
-
-    if (tpl == TRANS_T4_DUB_ECHO_FREEZE_OUT) {
-        // 3/4 beat delay time synced to Deck A's BPM
+    } else if (tpl == TRANS_T4_DUB_ECHO_FREEZE_OUT) {
         float delay_3_4_beat_sec = static_cast<float>(0.75 * (60.0 / bpm_a));
         xcm_dub_echo_process_stereo(&deck_a_dub_echo_, buf_a, got_a,
-                                    delay_3_4_beat_sec, echo_fb, hpf_hz, echo_dry, echo_wet);
+                                    delay_3_4_beat_sec, dsp.echo_feedback,
+                                    dsp.hpf_cutoff_hz, dsp.echo_dry_gain, dsp.echo_wet_gain);
+    } else if (tpl == TRANS_T5_MS_CENTER_CARVE) {
+        xcm_ms_carve_process_stereo(&deck_b_ms_carve_, buf_b, got_a,
+                                    dsp.ms_mid_hpf_hz, dsp.ms_mid_gain_b, dsp.ms_side_gain_b);
+    } else if (tpl == TRANS_T6_WASHOUT_REVERB_DROP) {
+        xcm_freeverb_process_stereo(&deck_a_freeverb_, buf_a, got_a,
+                                    dsp.hpf_cutoff_hz, dsp.reverb_decay_sec, 0.28f,
+                                    dsp.reverb_stereo_width, dsp.reverb_dry_gain,
+                                    dsp.reverb_send_gain, dsp.reverb_wet_gain);
+    } else if (tpl == TRANS_T7_VINYL_BRAKE_CUT || tpl == TRANS_T8_BACKSPIN_CUT) {
+        if (dsp.varispeed_gain > 1e-4f || dsp_start.varispeed_gain > 1e-4f) {
+            xcm_varispeed_render_stereo(&deck_a_varispeed_, buf_a, got_a,
+                                        dsp_start.varispeed_rate, dsp.varispeed_rate,
+                                        dsp.varispeed_lpf_hz,
+                                        dsp_start.varispeed_gain, dsp.varispeed_gain);
+        } else {
+            std::memset(buf_a, 0, got_a * 2 * sizeof(float));
+        }
+    } else if (tpl == TRANS_T9_MICRO_LOOP_RISER) {
+        if (dsp.micro_loop_subdiv > 0 && micro_looper_.is_captured()) {
+            micro_looper_.render_frames(buf_a, got_a, dsp.micro_loop_subdiv, dsp.micro_loop_pitch_st);
+            xcm_biquad_set_highpass_q(&deck_a_riser_hpf_, sample_rate_, dsp.hpf_cutoff_hz, 1.4f);
+            xcm_biquad_process_stereo(&deck_a_riser_hpf_, buf_a, got_a);
+            if (dsp.micro_loop_gain < 0.999f) {
+                for (size_t i = 0; i < got_a * 2; ++i) {
+                    buf_a[i] *= dsp.micro_loop_gain;
+                }
+            }
+        } else {
+            std::memset(buf_a, 0, got_a * 2 * sizeof(float));
+        }
+    } else if (tpl == TRANS_T10_TRANSIENT_CHOP) {
+        gate_level_live = xcm_transient_gate_process_stereo(
+            &transient_gate_, buf_a, buf_b, got_a,
+            dsp.chop_depth, dsp.chop_duck_depth, dsp.chop_b_floor);
     }
 
     // 10. Apply per-deck 3-Band Linkwitz-Riley (LR4, 24 dB/oct @ 200 Hz & 3500 Hz) crossovers
-    xcm_lr4_process_stereo(&deck_a_xo_, buf_a, got_a, ga_low, ga_mid, ga_high);
-    xcm_lr4_process_stereo(&deck_b_xo_, buf_b, got_a, gb_low, gb_mid, gb_high);
+    xcm_lr4_process_stereo(&deck_a_xo_, buf_a, got_a, dsp.gain_a_low, dsp.gain_a_mid, dsp.gain_a_high);
+    xcm_lr4_process_stereo(&deck_b_xo_, buf_b, got_a, dsp.gain_b_low, dsp.gain_b_mid, dsp.gain_b_high);
 
     for (size_t i = 0; i < got_a * 2; ++i) {
         out_stereo[i] = buf_a[i] + buf_b[i];
@@ -1223,16 +1844,22 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
     telemetry_.deck_b_bpm           = static_cast<float>(bpm_b);
     telemetry_.time_stretch_ratio   = speed_ratio;
     telemetry_.pitch_shift_cents    = pitch_cents;
-    telemetry_.active_hpf_cutoff_hz = hpf_hz;
-    telemetry_.dub_echo_feedback    = echo_fb;
+    telemetry_.active_hpf_cutoff_hz = dsp.hpf_cutoff_hz;
+    telemetry_.dub_echo_feedback    = dsp.echo_feedback;
     telemetry_.looper_engaged       = (active_looper != nullptr);
     telemetry_.loop_iteration       = looper_.iteration_count();
-    telemetry_.gain_a_low           = ga_low;
-    telemetry_.gain_a_mid           = ga_mid;
-    telemetry_.gain_a_high          = ga_high;
-    telemetry_.gain_b_low           = gb_low;
-    telemetry_.gain_b_mid           = gb_mid;
-    telemetry_.gain_b_high          = gb_high;
+    telemetry_.ms_carve_depth       = dsp.ms_carve_depth;
+    telemetry_.reverb_wash_wet      = dsp.reverb_wet_gain;
+    telemetry_.reverb_stereo_width  = dsp.reverb_stereo_width;
+    telemetry_.varispeed_rate       = dsp.varispeed_rate;
+    telemetry_.micro_loop_subdiv    = dsp.micro_loop_subdiv;
+    telemetry_.transient_gate_level = gate_level_live;
+    telemetry_.gain_a_low           = dsp.gain_a_low;
+    telemetry_.gain_a_mid           = dsp.gain_a_mid;
+    telemetry_.gain_a_high          = dsp.gain_a_high;
+    telemetry_.gain_b_low           = dsp.gain_b_low;
+    telemetry_.gain_b_mid           = dsp.gain_b_mid;
+    telemetry_.gain_b_high          = dsp.gain_b_high;
 
     if (!manual_override_ && p >= 1.0f) {
         out_promote_deck_b = true;
@@ -1247,18 +1874,29 @@ void AutoDjMixer::on_deck_b_promoted_to_a() {
     deck_a_xo_ = deck_b_xo_;
     xcm_lr4_reset(&deck_b_xo_);
     xcm_dub_echo_reset(&deck_a_dub_echo_);
+    xcm_ms_carve_reset(&deck_b_ms_carve_);
+    xcm_freeverb_reset(&deck_a_freeverb_);
+    xcm_varispeed_reset(&deck_a_varispeed_);
+    xcm_biquad_reset(&deck_a_riser_hpf_);
+    xcm_transient_gate_reset(&transient_gate_);
     looper_.reset();
+    micro_looper_.reset();
+    deck_a_history_write_   = 0;
+    deck_a_history_filled_  = 0;
+    pending_deck_a_capture_ = false;
+    prev_transition_p_      = 0.0f;
 
     const TransitionTemplateId finished_tpl = telemetry_.active_template;
-    const float last_cents = telemetry_.pitch_shift_cents;
+    const float last_cents = (finished_tpl == TRANS_T3_HARMONIC_PITCH_BRIDGE)
+                                 ? telemetry_.pitch_shift_cents
+                                 : 0.0f;
     const float last_ratio = telemetry_.time_stretch_ratio;
 
-    // For T1, T2, and T3, Deck B was processed through stretcher_b_, which still holds
-    // pre-fed frames in its internal phase-vocoder pipeline. Always swap stretcher_b_ into
-    // stretcher_a_glide_ so we either:
-    //  (a) glide pitch/tempo smoothly back to 0 cents / 1.0x over 4 bars and then drain, OR
-    //  (b) flush and drain stretcher_a_glide_ immediately when ratio is already ~1.0x.
-    if (finished_tpl != TRANS_T4_DUB_ECHO_FREEZE_OUT && stretcher_b_) {
+    // For beat-matched templates (T1, T2, T3, T5, T9, T10), Deck B was processed through
+    // stretcher_b_, which still holds pre-fed frames in its internal phase-vocoder pipeline.
+    // Always swap stretcher_b_ into stretcher_a_glide_ so we either glide smoothly back to
+    // 0 cents / 1.0x over 4 bars and drain, or flush and drain immediately.
+    if (template_uses_stretcher(finished_tpl) && stretcher_b_) {
         std::swap(stretcher_a_glide_, stretcher_b_);
         last_rb_a_time_ratio_  = last_rb_b_time_ratio_;
         last_rb_a_pitch_scale_ = last_rb_b_pitch_scale_;
@@ -1310,6 +1948,12 @@ void AutoDjMixer::on_deck_b_promoted_to_a() {
     telemetry_.gain_b_high          = 0.0f;
     telemetry_.dub_echo_feedback    = 0.0f;
     telemetry_.looper_engaged       = false;
+    telemetry_.ms_carve_depth       = 0.0f;
+    telemetry_.reverb_wash_wet      = 0.0f;
+    telemetry_.reverb_stereo_width  = 1.0f;
+    telemetry_.varispeed_rate       = 1.0f;
+    telemetry_.micro_loop_subdiv    = 0;
+    telemetry_.transient_gate_level = 0.0f;
 }
 
 } // namespace xcm

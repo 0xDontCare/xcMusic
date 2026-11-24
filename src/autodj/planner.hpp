@@ -156,8 +156,9 @@ public:
      * Loads or refreshes the in-memory track graph from DatabaseManager.
      * - When filter_track_ids is non-null, strictly restricts the active pool to those IDs
      *   (an empty vector yields an empty pool and NEVER falls back to the entire library).
-     * - Strictly excludes tracks lacking completed, up-to-date MIR analysis
-     *   (status == 1 && mir_version >= kCurrentMirVersion && !cues.empty()).
+     * - Strictly excludes tracks lacking completed playable MIR analysis
+     *   (status == 1 && mir_version >= kMinPlayableMirVersion && !cues.empty()).
+     *   Legacy v4 tracks remain playable with T1-T4 + T6-T8; v5 tracks unlock T5/T9/T10.
      */
     void rebuild_graph_from_db(DatabaseManager& db,
                                const std::vector<uint64_t>* filter_track_ids = nullptr);
@@ -173,6 +174,15 @@ public:
      */
     void set_music_square_bias(const MusicSquareBias& bias) noexcept;
     const MusicSquareBias& music_square_bias() const noexcept { return music_square_bias_; }
+
+    /**
+     * Enables/disables high-energy FX transitions (T7 Vinyl Brake, T8 Backspin,
+     * T9 Micro-Loop Riser, T10 Transient Chop). Even when enabled, FX transitions are
+     * automatically gated off for calm/ambient low-arousal tracks.
+     */
+    void set_allow_fx_transitions(bool allow) noexcept { allow_fx_transitions_ = allow; }
+    bool allow_fx_transitions() const noexcept { return allow_fx_transitions_; }
+    static bool is_fx_template(TransitionTemplateId id) noexcept;
 
     /**
      * Resets the session Tabu set, artist/album cooldown queues, and transition counter.
@@ -292,6 +302,7 @@ private:
 
     PlannerWeights                        weights_{};
     MusicSquareBias                       music_square_bias_{};
+    bool                                  allow_fx_transitions_ = true;
     std::shared_ptr<const GraphSnapshot>  graph_;
 
     // Session state (Section 5.2)

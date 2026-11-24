@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(xcMusic
-    VERSION 0.8.1
+    VERSION 0.9.0
     DESCRIPTION "High-density Linux/Wayland music player with Classical DSP AutoDJ Engine"
     LANGUAGES C CXX
 )

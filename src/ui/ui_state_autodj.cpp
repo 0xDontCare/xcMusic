@@ -60,6 +60,11 @@ void UiState::rebuild_autodj_planner_pool() {
         autodj_pool_status.pool_tracked_ids.push_back(t.track_id);
         if (t.mir_status == 1 && t.mir_version >= kCurrentMirVersion) {
             autodj_pool_status.analyzed_fresh_count++;
+        } else if (t.mir_status == 1 && t.mir_version >= kMinPlayableMirVersion) {
+            // Phase 16: Legacy v4 tracks stay playable (T1-T4 + T6-T8) while remaining eligible
+            // for non-forced [Analyze MIR] upgrade to v5 (unlocking T5/T9/T10).
+            autodj_pool_status.analyzed_compat_count++;
+            autodj_pool_status.stale_or_pending_ids.push_back(t.track_id);
         } else if (t.mir_status == 2 && t.mir_version >= kCurrentMirVersion) {
             autodj_pool_status.failed_count++;
         } else {
@@ -216,6 +221,16 @@ void UiState::set_autodj_source(int source_idx) {
     autodj_source_idx = clamped;
     mark_session_dirty();
     rebuild_autodj_planner_pool();
+    if (autodj_pool_status.ready && !autodj_transition_active && !autodj_telemetry.transition_active) {
+        request_autodj_next_plan_async(false, !autodj_enabled);
+    }
+}
+
+void UiState::set_autodj_allow_fx_transitions(bool allow) {
+    if (autodj_allow_fx_transitions == allow) return;
+    autodj_allow_fx_transitions = allow;
+    autodj_planner.set_allow_fx_transitions(allow);
+    mark_session_dirty();
     if (autodj_pool_status.ready && !autodj_transition_active && !autodj_telemetry.transition_active) {
         request_autodj_next_plan_async(false, !autodj_enabled);
     }

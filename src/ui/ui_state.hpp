@@ -330,6 +330,10 @@ struct UiTrack {
     uint32_t    num_beats       = 0;
     uint32_t    override_mask   = 0;
 
+    bool is_mir_playable() const noexcept {
+        return in_library && track_id != 0 && mir_status == 1 && mir_version >= kMinPlayableMirVersion;
+    }
+
     bool is_mir_fresh() const noexcept {
         return in_library && track_id != 0 && mir_status == 1 && mir_version >= kCurrentMirVersion;
     }
@@ -350,8 +354,9 @@ struct AutoDjPoolStatus {
     size_t                total_items          = 0; // All entries in selected Mix Pool source
     size_t                tracked_count        = 0; // Unique tracked library tracks in source
     size_t                untracked_count      = 0; // Untracked/external items excluded from AutoDJ
-    size_t                analyzed_fresh_count = 0; // Tracked items with status==1 & mir_version>=kCurrentMirVersion
-    size_t                pending_or_stale_cnt = 0; // Tracked items missing or outdated MIR analysis
+    size_t                analyzed_fresh_count = 0; // Tracked items with status==1 & mir_version>=kCurrentMirVersion (v5)
+    size_t                analyzed_compat_count = 0;// Playable legacy v4 items upgradeable to v5 via [Analyze MIR]
+    size_t                pending_or_stale_cnt = 0; // Tracked items missing playable MIR analysis (< v4)
     size_t                failed_count         = 0; // Tracked items with status==2 at current mir_version
     size_t                ready_graph_nodes    = 0; // Valid planner graph nodes with real MIR cues
     bool                  ready                = false;
@@ -529,6 +534,7 @@ struct UiState {
     // AutoDJ state
     bool                 autodj_enabled = false;
     int                  autodj_source_idx = 0; // 0=Current Queue, 1=Entire Library, 2=Active Filter View
+    bool                 autodj_allow_fx_transitions = true; // Phase 16: persisted FX strategy toggle (T7-T10)
     TransitionTemplateId autodj_active_template = TRANS_T1_PHRASE_BLEND_BASS_SWAP;
     float                autodj_transition_progress = 0.0f; // 0.0 .. 1.0
     bool                 autodj_transition_active = false;
@@ -605,6 +611,7 @@ struct UiState {
     bool set_autodj_enabled(bool enable);
     bool toggle_autodj_enabled();
     void set_autodj_source(int source_idx);
+    void set_autodj_allow_fx_transitions(bool allow);
     void set_music_square_bias(bool enabled,
                                float valence,
                                float arousal,

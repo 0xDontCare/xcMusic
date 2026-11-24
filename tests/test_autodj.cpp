@@ -605,6 +605,538 @@ int run_suite_autodj() {
             std::fabs(p11_restored.standard_crossfade_sec - 4.5f) > 1e-3f) return 1;
     }
     std::printf("  [OK] Phase 11 & 14 AutoDJ (Progressive Waypoints, Debounced Drag, Out-Cue Skip, Async Beam Search + Deck B Preload)\n");
+
+    // 6. Phase 16: MIR v5 (side_mid_ratio, onset_density), Legacy v4 Compatibility,
+    //    New Classical DSP Primitives, Refined T1 & T5-T10 Mixing, Decision Matrix & FX Gating
+    {
+        constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+        constexpr size_t kMirFrames = 44100 * 8; // 8 seconds @ 44.1 kHz
+
+        // 6a. MIR v5 stereo width (side_mid_ratio) & percussive transient density (onset_density)
+        std::vector<float> pcm_mono_pad(kMirFrames * 2, 0.0f);
+        std::vector<float> pcm_wide_stereo(kMirFrames * 2, 0.0f);
+        std::vector<float> pcm_busy_perc(kMirFrames * 2, 0.0f);
+
+        uint32_t rng = 0x13579BDFu;
+        auto next_noise = [&]() -> float {
+            rng = rng * 1664525u + 1013904223u;
+            return (static_cast<float>(rng & 0xFFFFu) / 32767.5f) - 1.0f;
+        };
+
+        const double beat_sec_128 = 60.0 / 128.0;
+        for (size_t i = 0; i < kMirFrames; ++i) {
+            const double t = static_cast<double>(i) / 44100.0;
+
+            // Smooth sustained mono pad (L == R, zero transients)
+            float pad = static_cast<float>(0.35 * std::sin(kTwoPi * 220.0 * t) +
+                                           0.22 * std::sin(kTwoPi * 330.0 * t) +
+                                           0.15 * std::sin(kTwoPi * 440.0 * t));
+            pcm_mono_pad[2 * i]     = pad;
+            pcm_mono_pad[2 * i + 1] = pad;
+
+            // Wide stereo harmonic intro (decorrelated / out-of-phase L/R -> high RMS(S)/RMS(M))
+            float wl = static_cast<float>(0.45 * std::sin(kTwoPi * 330.0 * t) +
+                                          0.25 * std::sin(kTwoPi * 660.0 * t));
+            float wr = static_cast<float>(-0.42 * std::sin(kTwoPi * 330.0 * t) +
+                                          0.28 * std::cos(kTwoPi * 880.0 * t));
+            pcm_wide_stereo[2 * i]     = wl;
+            pcm_wide_stereo[2 * i + 1] = wr;
+
+            // Busy percussive 8th-note kick + 2.2 kHz snare bursts at 128 BPM
+            const double eighth_phase = std::fmod(t, beat_sec_128 * 0.5);
+            float hit = 0.0f;
+            if (eighth_phase < 0.045) {
+                float env = static_cast<float>(std::exp(-eighth_phase * 75.0));
+                float kick = static_cast<float>(std::sin(kTwoPi * (140.0 - 950.0 * eighth_phase) * eighth_phase));
+                float snare = static_cast<float>(std::sin(kTwoPi * 2200.0 * t)) * 0.55f + next_noise() * 0.45f;
+                hit = env * (0.55f * kick + 0.50f * snare);
+            }
+            float base = static_cast<float>(0.10 * std::sin(kTwoPi * 110.0 * t));
+            pcm_busy_perc[2 * i]     = std::clamp(base + hit, -0.95f, 0.95f);
+            pcm_busy_perc[2 * i + 1] = std::clamp(base + hit * 0.92f, -0.95f, 0.95f);
+        }
+
+        xcm::MirTrackAnalysis ana_pad, ana_wide, ana_busy;
+        if (!xcm::MirIndexer::analyze_stereo_pcm_44k1(9001, pcm_mono_pad.data(), kMirFrames, ana_pad, 120.0f) ||
+            !xcm::MirIndexer::analyze_stereo_pcm_44k1(9002, pcm_wide_stereo.data(), kMirFrames, ana_wide, 120.0f) ||
+            !xcm::MirIndexer::analyze_stereo_pcm_44k1(9003, pcm_busy_perc.data(), kMirFrames, ana_busy, 128.0f)) {
+            std::fprintf(stderr, "[FAIL] Phase 16 MIR v5 synthetic analysis failed.\n");
+            return 1;
+        }
+        if (ana_pad.mir_version != 5 || ana_wide.mir_version != 5 || ana_busy.mir_version != 5 ||
+            ana_pad.cues.empty() || ana_wide.cues.empty() || ana_busy.cues.empty()) {
+            std::fprintf(stderr, "[FAIL] Phase 16 MIR v5 version or cues missing.\n");
+            return 1;
+        }
+
+        auto avg_cue_smr = [](const xcm::MirTrackAnalysis& a) {
+            float s = 0.0f;
+            for (const auto& c : a.cues) s += c.side_mid_ratio;
+            return s / static_cast<float>(std::max<size_t>(1, a.cues.size()));
+        };
+        auto avg_cue_onset = [](const xcm::MirTrackAnalysis& a) {
+            float s = 0.0f;
+            for (const auto& c : a.cues) s += c.onset_density;
+            return s / static_cast<float>(std::max<size_t>(1, a.cues.size()));
+        };
+
+        const float pad_smr   = avg_cue_smr(ana_pad);
+        const float wide_smr  = avg_cue_smr(ana_wide);
+        const float pad_onset = avg_cue_onset(ana_pad);
+        const float busy_onset = avg_cue_onset(ana_busy);
+
+        if (pad_smr > 0.02f || wide_smr < 0.70f || pad_onset > 0.15f ||
+            busy_onset < 0.45f || busy_onset < pad_onset + 0.35f) {
+            std::fprintf(stderr,
+                         "[FAIL] Phase 16 MIR v5 feature separation failed (pad_smr=%.3f wide_smr=%.3f pad_onset=%.3f busy_onset=%.3f).\n",
+                         pad_smr, wide_smr, pad_onset, busy_onset);
+            return 1;
+        }
+
+        // Verify SQLite round-trip of MIR v5 side_mid_ratio and onset_density
+        {
+            xcm::DatabaseManager v5_db;
+            if (!v5_db.open(":memory:")) return 1;
+            xcm::DbTrackRecord r_wide{};
+            r_wide.track_id = 9002;
+            r_wide.filepath = "/tmp/p16_wide.wav";
+            r_wide.title    = "Wide Stereo";
+            r_wide.duration_sec = 8.0;
+            if (!v5_db.upsert_track(r_wide) || !v5_db.save_mir_analysis(ana_wide)) return 1;
+
+            xcm::MirTrackAnalysis loaded_wide{};
+            if (!v5_db.load_mir_analysis(9002, loaded_wide) ||
+                loaded_wide.mir_version != 5 ||
+                loaded_wide.cues.size() != ana_wide.cues.size() ||
+                std::fabs(loaded_wide.cues[0].side_mid_ratio - ana_wide.cues[0].side_mid_ratio) > 1e-4f ||
+                std::fabs(loaded_wide.cues[0].onset_density  - ana_wide.cues[0].onset_density)  > 1e-4f) {
+                std::fprintf(stderr, "[FAIL] Phase 16 SQLite round-trip of MIR v5 cues failed.\n");
+                return 1;
+            }
+        }
+
+        // 6b. Legacy MIR v4 non-forcing compatibility + [Analyze MIR] upgrade to v5
+        {
+            fs::path v4_dir = tmp_dir / "p16_v4_compat";
+            fs::create_directories(v4_dir, ec);
+            std::string v4_w1 = (v4_dir / "v4_track1.wav").string();
+            std::string v4_w2 = (v4_dir / "v4_track2.wav").string();
+            write_test_wav_file(v4_w1, 44100, 6000, 124.0f, true);
+            write_test_wav_file(v4_w2, 44100, 6000, 124.0f, false);
+
+            xcm::DatabaseManager v4_db;
+            if (!v4_db.open(":memory:")) return 1;
+            v4_db.add_library_folder(v4_dir.string());
+            xcm::LibraryScanner v4_scan;
+            if (v4_scan.scan_directories_sync(v4_db, {v4_dir.string()}) != 2) return 1;
+            xcm::MirIndexer v4_mir;
+            if (v4_mir.analyze_pending_sync(v4_db, true) != 2) return 1;
+
+            // Simulate an existing v0.8.1 database whose tracks are at MIR v4 (side_mid_ratio=0, onset_density=0)
+            sqlite3_exec(v4_db.handle(), "UPDATE autodj_analysis SET mir_version = 4;", nullptr, nullptr, nullptr);
+            sqlite3_exec(v4_db.handle(), "UPDATE autodj_cues SET side_mid_ratio = 0.0, onset_density = 0.0;", nullptr, nullptr, nullptr);
+            if (!v4_db.initialize_schema()) return 1;
+
+            xcm::UiState v4_ui;
+            v4_ui.init_defaults(nullptr, &v4_db);
+            v4_ui.set_autodj_source(1); // Entire Library
+            v4_ui.wait_for_async_tasks();
+
+            // v4 tracks MUST stay playable in AutoDJ without forcing re-analysis, while staying queued for upgrade
+            if (!v4_ui.autodj_pool_status.ready ||
+                v4_ui.autodj_pool_status.analyzed_compat_count != 2 ||
+                v4_ui.autodj_pool_status.pending_or_stale_cnt != 0 ||
+                v4_ui.autodj_pool_status.stale_or_pending_ids.size() != 2 ||
+                !v4_ui.set_autodj_enabled(true) ||
+                !v4_ui.autodj_enabled) {
+                std::fprintf(stderr, "[FAIL] Phase 16 legacy MIR v4 pool compatibility failed.\n");
+                return 1;
+            }
+
+            // Explicit [Analyze MIR] upgrades selected Mix Pool from v4 -> v5
+            size_t upgraded = v4_mir.analyze_tracks_sync(v4_db, v4_ui.autodj_pool_status.stale_or_pending_ids, false);
+            v4_ui.reload_from_database();
+            v4_ui.wait_for_async_tasks();
+            if (upgraded != 2 ||
+                v4_ui.autodj_pool_status.analyzed_fresh_count != 2 ||
+                v4_ui.autodj_pool_status.analyzed_compat_count != 0 ||
+                !v4_ui.autodj_pool_status.stale_or_pending_ids.empty()) {
+                std::fprintf(stderr, "[FAIL] Phase 16 MIR v4 -> v5 pool upgrade failed.\n");
+                return 1;
+            }
+        }
+
+        // 6c. Direct Unit Verification of Refined T1 & All 5 New Classical DSP Primitives
+        {
+            // Refined T1 sharp downbeat low-end hand-off
+            auto t1_pre  = xcm::AutoDjMixer::compute_template_dsp_params(TRANS_T1_PHRASE_BLEND_BASS_SWAP, 0.45f, 32);
+            auto t1_mid  = xcm::AutoDjMixer::compute_template_dsp_params(TRANS_T1_PHRASE_BLEND_BASS_SWAP, 0.50f, 32);
+            auto t1_post = xcm::AutoDjMixer::compute_template_dsp_params(TRANS_T1_PHRASE_BLEND_BASS_SWAP, 0.55f, 32);
+            if (t1_pre.gain_b_low > 1e-5f || t1_pre.gain_a_low < 0.999f ||
+                std::fabs(t1_mid.gain_a_low - 0.5f) > 0.02f || std::fabs(t1_mid.gain_b_low - 0.5f) > 0.02f ||
+                t1_post.gain_a_low > 1e-5f || t1_post.gain_b_low < 0.999f) {
+                std::fprintf(stderr, "[FAIL] Phase 16 refined T1 sharp bass-swap envelope failed.\n");
+                return 1;
+            }
+
+            // xcm_ms_carve_t: transparent passthrough + aggressive Mid HPF preserving Side
+            xcm_ms_carve_t ms{};
+            xcm_ms_carve_init(&ms, 44100.0f);
+            constexpr size_t kMsN = 4096;
+            std::vector<float> ms_mono(kMsN * 2), ms_side(kMsN * 2), ms_thru(kMsN * 2);
+            for (size_t i = 0; i < kMsN; ++i) {
+                float s = static_cast<float>(0.6 * std::sin(kTwoPi * 440.0 * static_cast<double>(i) / 44100.0));
+                ms_mono[2 * i] = s;  ms_mono[2 * i + 1] = s;
+                ms_side[2 * i] = s;  ms_side[2 * i + 1] = -s;
+                ms_thru[2 * i] = s;  ms_thru[2 * i + 1] = 0.4f * s;
+            }
+            std::vector<float> ms_thru_ref = ms_thru;
+            xcm_ms_carve_process_stereo(&ms, ms_thru.data(), kMsN, 20.0f, 1.0f, 1.0f);
+            for (size_t i = 0; i < kMsN * 2; ++i) {
+                if (std::fabs(ms_thru[i] - ms_thru_ref[i]) > 1e-5f) {
+                    std::fprintf(stderr, "[FAIL] Phase 16 xcm_ms_carve_t 20Hz passthrough not transparent.\n");
+                    return 1;
+                }
+            }
+            xcm_ms_carve_reset(&ms);
+            xcm_ms_carve_process_stereo(&ms, ms_mono.data(), kMsN, 2800.0f, 0.25f, 1.0f);
+            xcm_ms_carve_reset(&ms);
+            xcm_ms_carve_process_stereo(&ms, ms_side.data(), kMsN, 2800.0f, 0.25f, 1.0f);
+            double mono_e = 0.0, side_e = 0.0;
+            for (size_t i = kMsN / 2; i < kMsN; ++i) {
+                mono_e += ms_mono[2 * i] * ms_mono[2 * i];
+                side_e += ms_side[2 * i] * ms_side[2 * i];
+            }
+            if (mono_e > side_e * 0.01 || side_e < 100.0) {
+                std::fprintf(stderr, "[FAIL] Phase 16 xcm_ms_carve_t center carve vs side preservation failed (mono_e=%.4f side_e=%.4f).\n",
+                             mono_e, side_e);
+                return 1;
+            }
+
+            // xcm_freeverb_t: 4s reverb wash tail persists after dry cut & produces stereo decorrelation
+            xcm_freeverb_t rv{};
+            if (!xcm_freeverb_init(&rv, 44100.0f)) return 1;
+            std::vector<float> rv_in(22050 * 2, 0.0f);
+            for (size_t i = 0; i < 22050; ++i) {
+                float s = static_cast<float>(0.5 * std::sin(kTwoPi * 880.0 * static_cast<double>(i) / 44100.0) +
+                                             0.3 * std::sin(kTwoPi * 1760.0 * static_cast<double>(i) / 44100.0));
+                rv_in[2 * i] = s; rv_in[2 * i + 1] = s;
+            }
+            xcm_freeverb_process_stereo(&rv, rv_in.data(), 22050, 600.0f, 4.0f, 0.25f, 1.75f, 0.7f, 0.85f, 0.85f);
+            std::vector<float> rv_tail(22050 * 2, 0.0f);
+            xcm_freeverb_process_stereo(&rv, rv_tail.data(), 22050, 2000.0f, 4.0f, 0.25f, 1.85f, 0.0f, 0.0f, 0.90f);
+            double tail_sq = 0.0, diff_sq = 0.0;
+            float rv_max = 0.0f;
+            for (size_t i = 0; i < 22050; ++i) {
+                float l = rv_tail[2 * i], r = rv_tail[2 * i + 1];
+                if (!std::isfinite(l) || !std::isfinite(r)) { xcm_freeverb_free(&rv); return 1; }
+                tail_sq += 0.5 * (l * l + r * r);
+                diff_sq += (l - r) * (l - r);
+                rv_max = std::max(rv_max, std::max(std::fabs(l), std::fabs(r)));
+            }
+            xcm_freeverb_free(&rv);
+            if (std::sqrt(tail_sq / 22050.0) < 0.02 || std::sqrt(diff_sq / 22050.0) < 0.01 || rv_max > 1.25f) {
+                std::fprintf(stderr, "[FAIL] Phase 16 xcm_freeverb_t tail/decorrelation verification failed.\n");
+                return 1;
+            }
+
+            // xcm_varispeed_t: T7 forward brake deceleration (1 -> 0) & T8 reverse backspin (-1 -> -4)
+            xcm_varispeed_t vs{};
+            if (!xcm_varispeed_init(&vs, 44100.0f, 88200)) return 1;
+            std::vector<float> vs_src(66150 * 2, 0.0f);
+            for (size_t i = 0; i < 66150; ++i) {
+                float s = static_cast<float>(0.6 * std::sin(kTwoPi * 440.0 * static_cast<double>(i) / 44100.0));
+                vs_src[2 * i] = s; vs_src[2 * i + 1] = 0.9f * s;
+            }
+            if (!xcm_varispeed_load(&vs, vs_src.data(), 66150, 0.0)) { xcm_varispeed_free(&vs); return 1; }
+            std::vector<float> vs_out(22050 * 2, 0.0f);
+            xcm_varispeed_render_stereo(&vs, vs_out.data(), 22050, 1.0f, 0.0f, 600.0f, 1.0f, 0.5f);
+            double brake_pos = vs.read_pos;
+            double brake_e = 0.0;
+            for (float v : vs_out) {
+                if (!std::isfinite(v)) { xcm_varispeed_free(&vs); return 1; }
+                brake_e += v * v;
+            }
+            if (brake_pos < 9000.0 || brake_pos > 13000.0 || brake_e < 10.0) {
+                xcm_varispeed_free(&vs);
+                std::fprintf(stderr, "[FAIL] Phase 16 xcm_varispeed_t Vinyl Brake verification failed (pos=%.1f).\n", brake_pos);
+                return 1;
+            }
+            // Backspin reverse acceleration (-1.0 -> -4.0)
+            if (!xcm_varispeed_load(&vs, vs_src.data(), 66150, 66149.0)) { xcm_varispeed_free(&vs); return 1; }
+            xcm_varispeed_render_stereo(&vs, vs_out.data(), 13230, -1.0f, -4.0f, 18000.0f, 1.0f, 0.2f);
+            double spin_pos = vs.read_pos;
+            xcm_varispeed_free(&vs);
+            if (spin_pos > 40000.0 || spin_pos < 25000.0) {
+                std::fprintf(stderr, "[FAIL] Phase 16 xcm_varispeed_t Backspin verification failed (pos=%.1f).\n", spin_pos);
+                return 1;
+            }
+
+            // MicroLoopRiser: 1-beat capture, 2-5 ms Hann splice, halving 1 -> 1/16 + pitch rise
+            xcm::MicroLoopRiser riser;
+            if (!riser.capture_from_stereo_buffer(vs_src.data(), 66150, 44100.0f, 1000, 21338) ||
+                riser.splice_frames() < 88 || riser.splice_frames() > 220) {
+                std::fprintf(stderr, "[FAIL] Phase 16 MicroLoopRiser capture failed.\n");
+                return 1;
+            }
+            const uint8_t divs[5] = {1, 2, 4, 8, 16};
+            std::vector<float> riser_blk(4096 * 2, 0.0f);
+            for (int d = 0; d < 5; ++d) {
+                riser.render_frames(riser_blk.data(), 4096, divs[d], static_cast<float>(d) * 0.85f);
+                if (riser.current_subdivision() != divs[d]) return 1;
+                double blk_e = 0.0;
+                for (float v : riser_blk) {
+                    if (!std::isfinite(v)) return 1;
+                    blk_e += v * v;
+                }
+                if (blk_e < 1.0) return 1;
+            }
+
+            // xcm_transient_gate_t: quiet Deck A keeps gate closed; 2.2 kHz snare burst opens Deck B & ducks Deck A
+            xcm_transient_gate_t tg{};
+            xcm_transient_gate_init(&tg, 44100.0f);
+            std::vector<float> tg_a(2048 * 2, 0.0f), tg_b(2048 * 2, 0.5f);
+            float quiet_gate = xcm_transient_gate_process_stereo(&tg, tg_a.data(), tg_b.data(), 2048, 1.0f, 0.75f, 0.05f);
+            double quiet_b_rms = 0.0;
+            for (size_t i = 0; i < 2048; ++i) quiet_b_rms += tg_b[2 * i] * tg_b[2 * i];
+            quiet_b_rms = std::sqrt(quiet_b_rms / 2048.0);
+
+            for (size_t i = 0; i < 2048; ++i) {
+                float s = static_cast<float>(0.85 * std::sin(kTwoPi * 2200.0 * static_cast<double>(i) / 44100.0));
+                tg_a[2 * i] = s; tg_a[2 * i + 1] = s;
+                tg_b[2 * i] = 0.5f; tg_b[2 * i + 1] = 0.5f;
+            }
+            float hit_gate = xcm_transient_gate_process_stereo(&tg, tg_a.data(), tg_b.data(), 2048, 1.0f, 0.75f, 0.05f);
+            double hit_b_rms = 0.0, hit_a_rms = 0.0;
+            for (size_t i = 256; i < 2048; ++i) {
+                hit_b_rms += tg_b[2 * i] * tg_b[2 * i];
+                hit_a_rms += tg_a[2 * i] * tg_a[2 * i];
+            }
+            hit_b_rms = std::sqrt(hit_b_rms / 1792.0);
+            hit_a_rms = std::sqrt(hit_a_rms / 1792.0);
+            if (quiet_gate > 0.05f || quiet_b_rms > 0.05f ||
+                hit_gate < 0.55f || hit_b_rms < 0.25f || hit_a_rms > 0.45f) {
+                std::fprintf(stderr,
+                             "[FAIL] Phase 16 xcm_transient_gate_t failed (q_gate=%.3f h_gate=%.3f q_b=%.3f h_b=%.3f h_a=%.3f).\n",
+                             quiet_gate, hit_gate, quiet_b_rms, hit_b_rms, hit_a_rms);
+                return 1;
+            }
+        }
+
+        // 6d. End-to-End Live AudioEngine / AutoDjMixer Execution & Promotion for All T5-T10 Templates
+        {
+            const TransitionTemplateId new_tpls[6] = {
+                TRANS_T5_MS_CENTER_CARVE,
+                TRANS_T6_WASHOUT_REVERB_DROP,
+                TRANS_T7_VINYL_BRAKE_CUT,
+                TRANS_T8_BACKSPIN_CUT,
+                TRANS_T9_MICRO_LOOP_RISER,
+                TRANS_T10_TRANSIENT_CHOP
+            };
+            for (TransitionTemplateId tpl : new_tpls) {
+                xcm::AudioEngine eng;
+                if (!eng.init_dsp_buffers(44100.0f)) return 1;
+                eng.load_track(wav2, 200.0f, 8, 8.5, true);
+                eng.load_deck_b(wav1, 196.0f, 8, 8.0);
+                eng.set_autodj_enabled(true);
+                // Render a few pre-transition blocks to populate Deck A rolling history (used by T8 Backspin)
+                for (int pre = 0; pre < 16; ++pre) {
+                    eng.render_dsp_block(512);
+                }
+
+                TransitionCommand cmd{};
+                cmd.template_id           = tpl;
+                cmd.overlap_bars          = 1; // 4 beats @ 200 BPM = 1.2s -> ~104 blocks
+                cmd.out_cue.timestamp_sec = 0.2;
+                cmd.in_cue.timestamp_sec  = 0.0;
+                eng.schedule_autodj_transition(cmd, true);
+
+                bool promoted = false;
+                float max_ms_carve    = 0.0f;
+                float max_reverb_wet  = 0.0f;
+                float max_reverb_w    = 1.0f;
+                bool  saw_brake_decel = false;
+                float min_varispeed   = 1.0f;
+                uint8_t max_subdiv    = 0;
+                float max_riser_cents = 0.0f;
+                bool  saw_active      = false;
+
+                for (int step = 0; step < 180; ++step) {
+                    eng.render_dsp_block(512);
+                    const auto tel = eng.autodj_telemetry();
+                    if (tel.transition_active) {
+                        saw_active      = true;
+                        max_ms_carve    = std::max(max_ms_carve, tel.ms_carve_depth);
+                        max_reverb_wet  = std::max(max_reverb_wet, tel.reverb_wash_wet);
+                        max_reverb_w    = std::max(max_reverb_w, tel.reverb_stereo_width);
+                        if (tel.varispeed_rate > 0.01f && tel.varispeed_rate < 0.95f) saw_brake_decel = true;
+                        min_varispeed   = std::min(min_varispeed, tel.varispeed_rate);
+                        max_subdiv      = std::max(max_subdiv, tel.micro_loop_subdiv);
+                        max_riser_cents = std::max(max_riser_cents, tel.pitch_shift_cents);
+                    }
+                    if (eng.consume_autodj_transition_completed()) {
+                        promoted = true;
+                        break;
+                    }
+                }
+                if (!promoted || !saw_active) {
+                    std::fprintf(stderr, "[FAIL] Phase 16 live AutoDjMixer promotion failed for %s.\n",
+                                 xcm::AutoDjPlanner::template_short_name(tpl));
+                    return 1;
+                }
+                const bool post_glide = eng.autodj_telemetry().post_glide_active;
+                if (tpl == TRANS_T5_MS_CENTER_CARVE && max_ms_carve < 0.5f) return 1;
+                if (tpl == TRANS_T6_WASHOUT_REVERB_DROP && (max_reverb_wet < 0.4f || max_reverb_w < 1.3f || post_glide)) return 1;
+                if (tpl == TRANS_T7_VINYL_BRAKE_CUT && (!saw_brake_decel || post_glide)) return 1;
+                if (tpl == TRANS_T8_BACKSPIN_CUT && (min_varispeed > -1.5f || post_glide)) return 1;
+                if (tpl == TRANS_T9_MICRO_LOOP_RISER && (max_subdiv < 8 || max_riser_cents < 150.0f)) return 1;
+            }
+        }
+
+        // 6e. Full T1-T10 Planner Decision Matrix, v4 Exclusion of T5/T9/T10, Arousal Gating & FX Toggle Persistence
+        {
+            auto make_node = [](uint64_t id, float bpm, uint8_t key, float arousal, float energy, int mir_ver) {
+                xcm::PlannerTrackNode n;
+                n.track_id = id;
+                n.nominal_bpm = bpm;
+                n.global_camelot_key = key;
+                n.arousal = arousal;
+                n.global_energy = energy;
+                n.mir_status = 1;
+                n.mir_version = mir_ver;
+                return n;
+            };
+            auto make_cue = [](SectionType type, uint8_t bars, uint8_t key, float voc,
+                               float rms_l, float rms_m, float smr, float onset) {
+                CuePoint c{};
+                c.type = type;
+                c.phrase_length_bars = bars;
+                c.camelot_key = key;
+                c.vocal_activity = voc;
+                c.rms_low = rms_l;
+                c.rms_mid = rms_m;
+                c.rms_high = 0.2f;
+                c.side_mid_ratio = smr;
+                c.onset_density = onset;
+                return c;
+            };
+
+            xcm::AutoDjPlanner p;
+            p.set_allow_fx_transitions(true);
+
+            auto na = make_node(1, 124.0f, 7, 0.80f, 0.80f, 5);
+            auto nb = make_node(2, 125.0f, 7, 0.80f, 0.80f, 5);
+
+            // T1: compatible BPM/key, 8-bar phrases
+            auto ev1 = p.evaluate_cue_pair(na, make_cue(SEC_OUTRO, 8, 7, 0.15f, 0.35f, 0.35f, 0.20f, 0.40f),
+                                           nb, make_cue(SEC_INTRO, 8, 7, 0.15f, 0.35f, 0.35f, 0.20f, 0.40f), 0);
+            if (ev1.template_id != TRANS_T1_PHRASE_BLEND_BASS_SWAP) return 1;
+
+            // T2: short non-percussive intro (< 8 bars)
+            auto ev2 = p.evaluate_cue_pair(na, make_cue(SEC_OUTRO, 8, 7, 0.10f, 0.35f, 0.35f, 0.20f, 0.25f),
+                                           nb, make_cue(SEC_INTRO, 4, 7, 0.10f, 0.20f, 0.25f, 0.20f, 0.30f), 0);
+            if (ev2.template_id != TRANS_T2_INTRO_BEAT_LOOP_ROLL) return 1;
+
+            // T3: +-1 semitone Camelot shift (8A=7 -> 3A=2)
+            auto nb_t3 = make_node(3, 125.0f, 2, 0.80f, 0.80f, 5);
+            auto ev3 = p.evaluate_cue_pair(na, make_cue(SEC_OUTRO, 8, 7, 0.15f, 0.35f, 0.35f, 0.20f, 0.40f),
+                                           nb_t3, make_cue(SEC_INTRO, 8, 2, 0.15f, 0.35f, 0.35f, 0.20f, 0.40f), 0);
+            if (ev3.template_id != TRANS_T3_HARMONIC_PITCH_BRIDGE || ev3.semitone_shift == 0) return 1;
+
+            // T4: harmonic clash (8A=7 -> 2A=1)
+            auto nb_t4 = make_node(4, 125.0f, 1, 0.80f, 0.80f, 5);
+            auto ev4 = p.evaluate_cue_pair(na, make_cue(SEC_OUTRO, 8, 7, 0.15f, 0.35f, 0.35f, 0.20f, 0.40f),
+                                           nb_t4, make_cue(SEC_INTRO, 8, 1, 0.15f, 0.35f, 0.35f, 0.20f, 0.40f), 0);
+            if (ev4.template_id != TRANS_T4_DUB_ECHO_FREEZE_OUT) return 1;
+
+            // T5: vocal Track A outro -> wide stereo Track B intro (high side_mid_ratio)
+            auto co_t5 = make_cue(SEC_OUTRO, 8, 7, 0.72f, 0.30f, 0.35f, 0.15f, 0.35f);
+            auto ci_t5 = make_cue(SEC_INTRO, 8, 7, 0.15f, 0.25f, 0.30f, 0.78f, 0.35f);
+            auto ev5 = p.evaluate_cue_pair(na, co_t5, nb, ci_t5, 0);
+            if (ev5.template_id != TRANS_T5_MS_CENTER_CARVE) return 1;
+
+            // T6: moderate-large BPM delta (8% -> > 6% & <= 10%)
+            auto nb_t6 = make_node(6, 134.0f, 7, 0.80f, 0.80f, 5);
+            auto ev6 = p.evaluate_cue_pair(na, make_cue(SEC_OUTRO, 8, 7, 0.20f, 0.35f, 0.35f, 0.20f, 0.40f),
+                                           nb_t6, make_cue(SEC_INTRO, 8, 7, 0.20f, 0.35f, 0.35f, 0.20f, 0.40f), 0);
+            if (ev6.template_id != TRANS_T6_WASHOUT_REVERB_DROP) return 1;
+
+            // T7: dramatic tempo shift (> 10%) into stripped-back intro
+            auto nb_t7 = make_node(7, 142.0f, 7, 0.75f, 0.75f, 5);
+            auto co_t7 = make_cue(SEC_OUTRO, 8, 7, 0.15f, 0.35f, 0.35f, 0.20f, 0.40f);
+            auto ci_t7 = make_cue(SEC_INTRO, 8, 7, 0.10f, 0.12f, 0.14f, 0.20f, 0.20f);
+            auto ev7 = p.evaluate_cue_pair(na, co_t7, nb_t7, ci_t7, 0);
+            if (ev7.template_id != TRANS_T7_VINYL_BRAKE_CUT) return 1;
+
+            // T8: dramatic tempo shift (> 10%) out of high-energy peak into heavy kick downbeat
+            auto co_t8 = make_cue(SEC_DROP, 8, 7, 0.20f, 0.45f, 0.40f, 0.20f, 0.65f);
+            auto ci_t8 = make_cue(SEC_INTRO, 4, 7, 0.10f, 0.48f, 0.40f, 0.20f, 0.65f);
+            auto ev8 = p.evaluate_cue_pair(na, co_t8, nb_t7, ci_t8, 0);
+            if (ev8.template_id != TRANS_T8_BACKSPIN_CUT) return 1;
+
+            // T9: percussive Track A outro (high onset_density) -> short strong Track B drop
+            auto co_t9 = make_cue(SEC_OUTRO, 8, 7, 0.10f, 0.35f, 0.35f, 0.20f, 0.78f);
+            auto ci_t9 = make_cue(SEC_INTRO, 4, 7, 0.10f, 0.46f, 0.40f, 0.20f, 0.50f);
+            auto ev9 = p.evaluate_cue_pair(na, co_t9, nb, ci_t9, 0);
+            if (ev9.template_id != TRANS_T9_MICRO_LOOP_RISER) return 1;
+
+            // T10: tight BPM match (0-3%) with minimal Track A -> busy percussive Track B
+            auto co_t10 = make_cue(SEC_OUTRO, 8, 7, 0.10f, 0.25f, 0.25f, 0.20f, 0.18f);
+            auto ci_t10 = make_cue(SEC_INTRO, 8, 7, 0.10f, 0.35f, 0.35f, 0.20f, 0.78f);
+            auto ev10 = p.evaluate_cue_pair(na, co_t10, nb, ci_t10, 0);
+            if (ev10.template_id != TRANS_T10_TRANSIENT_CHOP) return 1;
+
+            // Legacy v4 nodes MUST NEVER select T5, T9, or T10
+            auto na_v4 = make_node(11, 124.0f, 7, 0.80f, 0.80f, 4);
+            auto nb_v4 = make_node(12, 125.0f, 7, 0.80f, 0.80f, 4);
+            if (p.evaluate_cue_pair(na_v4, co_t5,  nb_v4, ci_t5,  0).template_id == TRANS_T5_MS_CENTER_CARVE ||
+                p.evaluate_cue_pair(na_v4, co_t9,  nb_v4, ci_t9,  0).template_id == TRANS_T9_MICRO_LOOP_RISER ||
+                p.evaluate_cue_pair(na_v4, co_t10, nb_v4, ci_t10, 0).template_id == TRANS_T10_TRANSIENT_CHOP) {
+                std::fprintf(stderr, "[FAIL] Phase 16 legacy v4 tracks erroneously selected T5/T9/T10.\n");
+                return 1;
+            }
+
+            // Automatic Calm / Ambient Arousal Gating: blocks T7-T10 even when allow_fx_transitions == true
+            auto calm_a = make_node(21, 124.0f, 7, 0.22f, 0.25f, 5);
+            auto calm_b = make_node(22, 125.0f, 7, 0.25f, 0.25f, 5);
+            auto calm_fast = make_node(23, 142.0f, 7, 0.25f, 0.25f, 5);
+            if (xcm::AutoDjPlanner::is_fx_template(p.evaluate_cue_pair(calm_a, co_t7,  calm_fast, ci_t7,  0).template_id) ||
+                xcm::AutoDjPlanner::is_fx_template(p.evaluate_cue_pair(calm_a, co_t8,  calm_fast, ci_t8,  0).template_id) ||
+                xcm::AutoDjPlanner::is_fx_template(p.evaluate_cue_pair(calm_a, co_t9,  calm_b,    ci_t9,  0).template_id) ||
+                xcm::AutoDjPlanner::is_fx_template(p.evaluate_cue_pair(calm_a, co_t10, calm_b,    ci_t10, 0).template_id)) {
+                std::fprintf(stderr, "[FAIL] Phase 16 calm/ambient arousal gating failed to suppress T7-T10.\n");
+                return 1;
+            }
+
+            // Explicit "Allow FX Transitions" = false toggle: blocks T7-T10 even on energetic tracks
+            p.set_allow_fx_transitions(false);
+            if (xcm::AutoDjPlanner::is_fx_template(p.evaluate_cue_pair(na, co_t7,  nb_t7, ci_t7,  0).template_id) ||
+                xcm::AutoDjPlanner::is_fx_template(p.evaluate_cue_pair(na, co_t8,  nb_t7, ci_t8,  0).template_id) ||
+                xcm::AutoDjPlanner::is_fx_template(p.evaluate_cue_pair(na, co_t9,  nb,    ci_t9,  0).template_id) ||
+                xcm::AutoDjPlanner::is_fx_template(p.evaluate_cue_pair(na, co_t10, nb,    ci_t10, 0).template_id)) {
+                std::fprintf(stderr, "[FAIL] Phase 16 allow_fx_transitions=false failed to suppress T7-T10.\n");
+                return 1;
+            }
+
+            // Verify persisted autodj_allow_fx_transitions toggle across SQLite session reload
+            xcm::DatabaseManager fx_db;
+            if (!fx_db.open(":memory:")) return 1;
+            xcm::UiState fx_ui;
+            fx_ui.init_defaults(nullptr, &fx_db);
+            if (!fx_ui.autodj_allow_fx_transitions) return 1;
+            fx_ui.set_autodj_allow_fx_transitions(false);
+            fx_ui.save_session_to_db(true);
+
+            xcm::UiState fx_restored;
+            fx_restored.init_defaults(nullptr, &fx_db);
+            if (fx_restored.autodj_allow_fx_transitions ||
+                fx_restored.autodj_planner.allow_fx_transitions()) {
+                std::fprintf(stderr, "[FAIL] Phase 16 autodj_allow_fx_transitions persistence failed.\n");
+                return 1;
+            }
+        }
+    }
+    std::printf("  [OK] Phase 16 AutoDJ (MIR v5, v4 Compat, M/S Carve, Freeverb, Brake/Backspin, Riser, Chop, T1-T10 Matrix & FX Gating)\n");
     return 0;
 }
 

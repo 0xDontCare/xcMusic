@@ -18,13 +18,20 @@ typedef enum {
 } SectionType;
 
 /**
- * Deterministic transition templates (per _temp/AutoDJ_Spec.md Section 6.1).
+ * Deterministic transition templates (T1-T4 per _temp/AutoDJ_Spec.md Section 6.1,
+ * expanded with T5-T10 in Phase 16).
  */
 typedef enum {
     TRANS_T1_PHRASE_BLEND_BASS_SWAP = 0,
     TRANS_T2_INTRO_BEAT_LOOP_ROLL   = 1,
     TRANS_T3_HARMONIC_PITCH_BRIDGE  = 2,
-    TRANS_T4_DUB_ECHO_FREEZE_OUT    = 3
+    TRANS_T4_DUB_ECHO_FREEZE_OUT    = 3,
+    TRANS_T5_MS_CENTER_CARVE        = 4,
+    TRANS_T6_WASHOUT_REVERB_DROP    = 5,
+    TRANS_T7_VINYL_BRAKE_CUT        = 6,
+    TRANS_T8_BACKSPIN_CUT           = 7,
+    TRANS_T9_MICRO_LOOP_RISER       = 8,
+    TRANS_T10_TRANSIENT_CHOP        = 9
 } TransitionTemplateId;
 
 /**
@@ -41,6 +48,8 @@ typedef struct {
     float       rms_high;            // 4000 - 20000 Hz average energy
     float       vocal_activity;      // [0.0, 1.0] probability of active lead vocals
     float       mfcc_mean[13];       // 13-dim timbral vector for cosine similarity
+    float       side_mid_ratio;      // Phase 16 (MIR v5): RMS(S) / RMS(M) stereo width ratio
+    float       onset_density;       // Phase 16 (MIR v5): Normalized [0.0, 1.0] percussive transient density
 } CuePoint;
 
 /**

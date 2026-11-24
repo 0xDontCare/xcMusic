@@ -173,8 +173,13 @@ void xcm_biquad_set_peaking_eq(xcm_biquad_t *bq, float sample_rate, float freq_h
 }
 
 void xcm_biquad_set_lowpass_bw2(xcm_biquad_t *bq, float sample_rate, float freq_hz) {
+    if (!bq || sample_rate <= 1000.0f) return;
+    float clamped_fc = freq_hz;
+    if (clamped_fc < 15.0f) clamped_fc = 15.0f;
+    if (clamped_fc > sample_rate * 0.45f) clamped_fc = sample_rate * 0.45f;
+
     const float q = 0.70710678f; // 1 / sqrt(2) for Butterworth 2nd order
-    float w0 = 2.0f * (float)M_PI * freq_hz / sample_rate;
+    float w0 = 2.0f * (float)M_PI * clamped_fc / sample_rate;
     float alpha = sinf(w0) / (2.0f * q);
     float cos_w0 = cosf(w0);
 
@@ -210,6 +215,32 @@ void xcm_biquad_set_highpass_q(xcm_biquad_t *bq, float sample_rate, float freq_h
     float b0 = (1.0f + cos_w0) * 0.5f;
     float b1 = -(1.0f + cos_w0);
     float b2 = (1.0f + cos_w0) * 0.5f;
+    float a0 = 1.0f + alpha;
+    float a1 = -2.0f * cos_w0;
+    float a2 = 1.0f - alpha;
+
+    bq->b0 = b0 / a0;
+    bq->b1 = b1 / a0;
+    bq->b2 = b2 / a0;
+    bq->a1 = a1 / a0;
+    bq->a2 = a2 / a0;
+}
+
+void xcm_biquad_set_bandpass(xcm_biquad_t *bq, float sample_rate, float freq_hz, float q) {
+    if (!bq || sample_rate <= 1000.0f) return;
+    float clamped_fc = freq_hz;
+    if (clamped_fc < 20.0f) clamped_fc = 20.0f;
+    if (clamped_fc > sample_rate * 0.45f) clamped_fc = sample_rate * 0.45f;
+    float clamped_q = (q < 0.25f) ? 0.25f : ((q > 12.0f) ? 12.0f : q);
+
+    float w0 = 2.0f * (float)M_PI * clamped_fc / sample_rate;
+    float alpha = sinf(w0) / (2.0f * clamped_q);
+    float cos_w0 = cosf(w0);
+
+    // Constant 0 dB peak gain band-pass filter
+    float b0 = alpha;
+    float b1 = 0.0f;
+    float b2 = -alpha;
     float a0 = 1.0f + alpha;
     float a1 = -2.0f * cos_w0;
     float a2 = 1.0f - alpha;
@@ -476,4 +507,488 @@ void xcm_dub_echo_process_stereo(xcm_dub_echo_t *echo,
         interleaved_lr[2 * i]     = in_l * dry_gain + del_l * wet_gain;
         interleaved_lr[2 * i + 1] = in_r * dry_gain + del_r * wet_gain;
     }
+}
+
+// =============================================================================
+// Phase 16: Mid-Side (M/S) Center-Channel Carving (T5)
+// =============================================================================
+
+static inline float biquad_step_mono(xcm_biquad_t *bq, float x) {
+    float y = bq->b0 * x + bq->z1_l;
+    bq->z1_l = bq->b1 * x - bq->a1 * y + bq->z2_l;
+    bq->z2_l = bq->b2 * x - bq->a2 * y;
+    return y;
+}
+
+static inline float xcm_clampf(float v, float lo, float hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+void xcm_ms_carve_init(xcm_ms_carve_t *ms, float sample_rate) {
+    if (!ms) return;
+    ms->sample_rate = (sample_rate > 1000.0f) ? sample_rate : 44100.0f;
+    ms->current_mid_hpf_hz = 20.0f;
+    xcm_biquad_reset(&ms->mid_hpf_1);
+    xcm_biquad_reset(&ms->mid_hpf_2);
+    xcm_biquad_set_highpass_bw2(&ms->mid_hpf_1, ms->sample_rate, 20.0f);
+    xcm_biquad_set_highpass_bw2(&ms->mid_hpf_2, ms->sample_rate, 20.0f);
+}
+
+void xcm_ms_carve_reset(xcm_ms_carve_t *ms) {
+    if (!ms) return;
+    ms->current_mid_hpf_hz = 20.0f;
+    xcm_biquad_reset(&ms->mid_hpf_1);
+    xcm_biquad_reset(&ms->mid_hpf_2);
+    xcm_biquad_set_highpass_bw2(&ms->mid_hpf_1, ms->sample_rate, 20.0f);
+    xcm_biquad_set_highpass_bw2(&ms->mid_hpf_2, ms->sample_rate, 20.0f);
+}
+
+void xcm_ms_carve_process_stereo(xcm_ms_carve_t *ms,
+                                 float *interleaved_lr,
+                                 size_t frames,
+                                 float mid_hpf_hz,
+                                 float mid_gain,
+                                 float side_gain) {
+    if (!ms || !interleaved_lr || frames == 0) return;
+
+    float fc = xcm_clampf(mid_hpf_hz, 20.0f, ms->sample_rate * 0.40f);
+    if (fabsf(fc - ms->current_mid_hpf_hz) > 1.0f) {
+        ms->current_mid_hpf_hz = fc;
+        xcm_biquad_set_highpass_bw2(&ms->mid_hpf_1, ms->sample_rate, fc);
+        xcm_biquad_set_highpass_bw2(&ms->mid_hpf_2, ms->sample_rate, fc);
+    }
+
+    // Smoothly blend HPF out below 40 Hz so 20 Hz yields transparent unity passthrough
+    // while keeping filter states warm to avoid switching clicks.
+    const float hpf_wet = xcm_clampf((fc - 20.0f) / 20.0f, 0.0f, 1.0f);
+    const float mg = xcm_clampf(mid_gain, 0.0f, 2.0f);
+    const float sg = xcm_clampf(side_gain, 0.0f, 2.5f);
+
+    for (size_t i = 0; i < frames; ++i) {
+        float l = interleaved_lr[2 * i];
+        float r = interleaved_lr[2 * i + 1];
+
+        float m = 0.5f * (l + r);
+        float s = 0.5f * (l - r);
+
+        float m_hp = biquad_step_mono(&ms->mid_hpf_1, m);
+        m_hp = biquad_step_mono(&ms->mid_hpf_2, m_hp);
+
+        float m_out = (m * (1.0f - hpf_wet) + m_hp * hpf_wet) * mg;
+        float s_out = s * sg;
+
+        interleaved_lr[2 * i]     = m_out + s_out;
+        interleaved_lr[2 * i + 1] = m_out - s_out;
+    }
+}
+
+// =============================================================================
+// Phase 16: Schroeder / Freeverb Stereo Reverb + Resonant HPF + Widener (T6)
+// =============================================================================
+
+static const size_t kFreeverbCombTunings[XCM_FREEVERB_NUM_COMBS] = {
+    1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617
+};
+
+static const size_t kFreeverbAllpassTunings[XCM_FREEVERB_NUM_ALLPASS] = {
+    556, 441, 341, 225
+};
+
+static const size_t kFreeverbStereoSpread = 23;
+
+bool xcm_freeverb_init(xcm_freeverb_t *rv, float sample_rate) {
+    if (!rv || sample_rate <= 1000.0f) {
+        return false;
+    }
+    memset(rv, 0, sizeof(*rv));
+    rv->sample_rate = sample_rate;
+    const float sr_scale = sample_rate / 44100.0f;
+
+    size_t total_samples = 0;
+    for (int c = 0; c < XCM_FREEVERB_NUM_COMBS; ++c) {
+        size_t len_l = (size_t)(kFreeverbCombTunings[c] * sr_scale + 0.5f);
+        size_t len_r = (size_t)((kFreeverbCombTunings[c] + kFreeverbStereoSpread) * sr_scale + 0.5f);
+        if (len_l < 16) len_l = 16;
+        if (len_r < 16) len_r = 16;
+        rv->comb_len_l[c] = len_l;
+        rv->comb_len_r[c] = len_r;
+        total_samples += len_l + len_r;
+    }
+    for (int a = 0; a < XCM_FREEVERB_NUM_ALLPASS; ++a) {
+        size_t len_l = (size_t)(kFreeverbAllpassTunings[a] * sr_scale + 0.5f);
+        size_t len_r = (size_t)((kFreeverbAllpassTunings[a] + kFreeverbStereoSpread) * sr_scale + 0.5f);
+        if (len_l < 16) len_l = 16;
+        if (len_r < 16) len_r = 16;
+        rv->ap_len_l[a] = len_l;
+        rv->ap_len_r[a] = len_r;
+        total_samples += len_l + len_r;
+    }
+
+    rv->pool = (float *)calloc(total_samples, sizeof(float));
+    if (!rv->pool) {
+        return false;
+    }
+    rv->pool_size = total_samples;
+
+    float *cursor = rv->pool;
+    for (int c = 0; c < XCM_FREEVERB_NUM_COMBS; ++c) {
+        rv->comb_buf_l[c] = cursor; cursor += rv->comb_len_l[c];
+        rv->comb_buf_r[c] = cursor; cursor += rv->comb_len_r[c];
+    }
+    for (int a = 0; a < XCM_FREEVERB_NUM_ALLPASS; ++a) {
+        rv->ap_buf_l[a] = cursor; cursor += rv->ap_len_l[a];
+        rv->ap_buf_r[a] = cursor; cursor += rv->ap_len_r[a];
+    }
+
+    rv->current_hpf_hz = 20.0f;
+    xcm_biquad_reset(&rv->wash_hpf);
+    xcm_biquad_set_highpass_q(&rv->wash_hpf, sample_rate, 20.0f, 1.35f);
+    return true;
+}
+
+void xcm_freeverb_free(xcm_freeverb_t *rv) {
+    if (!rv) return;
+    if (rv->pool) {
+        free(rv->pool);
+        rv->pool = NULL;
+    }
+    rv->pool_size = 0;
+}
+
+void xcm_freeverb_reset(xcm_freeverb_t *rv) {
+    if (!rv) return;
+    if (rv->pool && rv->pool_size > 0) {
+        memset(rv->pool, 0, rv->pool_size * sizeof(float));
+    }
+    for (int c = 0; c < XCM_FREEVERB_NUM_COMBS; ++c) {
+        rv->comb_idx_l[c]  = 0;
+        rv->comb_idx_r[c]  = 0;
+        rv->comb_filt_l[c] = 0.0f;
+        rv->comb_filt_r[c] = 0.0f;
+    }
+    for (int a = 0; a < XCM_FREEVERB_NUM_ALLPASS; ++a) {
+        rv->ap_idx_l[a] = 0;
+        rv->ap_idx_r[a] = 0;
+    }
+    rv->current_hpf_hz = 20.0f;
+    xcm_biquad_reset(&rv->wash_hpf);
+    xcm_biquad_set_highpass_q(&rv->wash_hpf, rv->sample_rate, 20.0f, 1.35f);
+}
+
+void xcm_freeverb_process_stereo(xcm_freeverb_t *rv,
+                                 float *interleaved_lr,
+                                 size_t frames,
+                                 float hpf_cutoff_hz,
+                                 float decay_sec,
+                                 float damp,
+                                 float stereo_width,
+                                 float dry_gain,
+                                 float send_gain,
+                                 float wet_gain) {
+    if (!rv || !rv->pool || !interleaved_lr || frames == 0) return;
+
+    float fc = xcm_clampf(hpf_cutoff_hz, 20.0f, rv->sample_rate * 0.40f);
+    if (fabsf(fc - rv->current_hpf_hz) > 1.0f) {
+        rv->current_hpf_hz = fc;
+        xcm_biquad_set_highpass_q(&rv->wash_hpf, rv->sample_rate, fc, 1.35f);
+    }
+
+    const float hpf_wet = xcm_clampf((fc - 20.0f) / 15.0f, 0.0f, 1.0f);
+    const float t60     = xcm_clampf(decay_sec, 0.4f, 8.0f);
+    const float damp1   = xcm_clampf(damp, 0.05f, 0.85f);
+    const float damp2   = 1.0f - damp1;
+    const float width   = xcm_clampf(stereo_width, 0.0f, 2.2f);
+    const float w_norm  = 1.0f / sqrtf(0.5f * (1.0f + width * width));
+
+    // Exact per-comb feedback coefficients for target RT60 decay across any sample rate
+    float fb_l[XCM_FREEVERB_NUM_COMBS];
+    float fb_r[XCM_FREEVERB_NUM_COMBS];
+    for (int c = 0; c < XCM_FREEVERB_NUM_COMBS; ++c) {
+        float dl = (float)rv->comb_len_l[c] / rv->sample_rate;
+        float dr = (float)rv->comb_len_r[c] / rv->sample_rate;
+        fb_l[c] = xcm_clampf(powf(10.0f, -3.0f * dl / t60), 0.30f, 0.968f);
+        fb_r[c] = xcm_clampf(powf(10.0f, -3.0f * dr / t60), 0.30f, 0.968f);
+    }
+
+    const float input_scale = 0.11f;
+    const float ap_fb       = 0.5f;
+
+    for (size_t i = 0; i < frames; ++i) {
+        float raw_l = interleaved_lr[2 * i];
+        float raw_r = interleaved_lr[2 * i + 1];
+
+        // Sweeping resonant HPF on wash signal
+        float hp_l, hp_r;
+        biquad_step_lr(&rv->wash_hpf, raw_l, raw_r, &hp_l, &hp_r);
+        float filt_l = raw_l * (1.0f - hpf_wet) + hp_l * hpf_wet;
+        float filt_r = raw_r * (1.0f - hpf_wet) + hp_r * hpf_wet;
+
+        // Stereo-preserving cross-fed reverb send
+        float in_l = (0.75f * filt_l + 0.25f * filt_r) * send_gain * input_scale;
+        float in_r = (0.75f * filt_r + 0.25f * filt_l) * send_gain * input_scale;
+
+        float acc_l = 0.0f;
+        float acc_r = 0.0f;
+        for (int c = 0; c < XCM_FREEVERB_NUM_COMBS; ++c) {
+            size_t il = rv->comb_idx_l[c];
+            float out_l = rv->comb_buf_l[c][il];
+            rv->comb_filt_l[c] = out_l * damp2 + rv->comb_filt_l[c] * damp1;
+            if (fabsf(rv->comb_filt_l[c]) < 1e-18f) rv->comb_filt_l[c] = 0.0f;
+            rv->comb_buf_l[c][il] = in_l + rv->comb_filt_l[c] * fb_l[c];
+            rv->comb_idx_l[c] = (il + 1 < rv->comb_len_l[c]) ? (il + 1) : 0;
+            acc_l += out_l;
+
+            size_t ir = rv->comb_idx_r[c];
+            float out_r = rv->comb_buf_r[c][ir];
+            rv->comb_filt_r[c] = out_r * damp2 + rv->comb_filt_r[c] * damp1;
+            if (fabsf(rv->comb_filt_r[c]) < 1e-18f) rv->comb_filt_r[c] = 0.0f;
+            rv->comb_buf_r[c][ir] = in_r + rv->comb_filt_r[c] * fb_r[c];
+            rv->comb_idx_r[c] = (ir + 1 < rv->comb_len_r[c]) ? (ir + 1) : 0;
+            acc_r += out_r;
+        }
+
+        for (int a = 0; a < XCM_FREEVERB_NUM_ALLPASS; ++a) {
+            size_t il = rv->ap_idx_l[a];
+            float buf_l = rv->ap_buf_l[a][il];
+            float y_l = -acc_l + buf_l;
+            float w_l = acc_l + buf_l * ap_fb;
+            if (fabsf(w_l) < 1e-18f) w_l = 0.0f;
+            rv->ap_buf_l[a][il] = w_l;
+            rv->ap_idx_l[a] = (il + 1 < rv->ap_len_l[a]) ? (il + 1) : 0;
+            acc_l = y_l;
+
+            size_t ir = rv->ap_idx_r[a];
+            float buf_r = rv->ap_buf_r[a][ir];
+            float y_r = -acc_r + buf_r;
+            float w_r = acc_r + buf_r * ap_fb;
+            if (fabsf(w_r) < 1e-18f) w_r = 0.0f;
+            rv->ap_buf_r[a][ir] = w_r;
+            rv->ap_idx_r[a] = (ir + 1 < rv->ap_len_r[a]) ? (ir + 1) : 0;
+            acc_r = y_r;
+        }
+
+        // Soft limit wet wash and apply M/S stereo widening
+        float wet_l = tanhf(acc_l);
+        float wet_r = tanhf(acc_r);
+        float wm = 0.5f * (wet_l + wet_r);
+        float ws = 0.5f * (wet_l - wet_r) * width;
+        wet_l = (wm + ws) * w_norm;
+        wet_r = (wm - ws) * w_norm;
+
+        interleaved_lr[2 * i]     = filt_l * dry_gain + wet_l * wet_gain;
+        interleaved_lr[2 * i + 1] = filt_r * dry_gain + wet_r * wet_gain;
+    }
+}
+
+// =============================================================================
+// Phase 16: 4-Point Cubic Hermite Variable-Rate Buffer Reader (T7 & T8)
+// =============================================================================
+
+static inline float xcm_hermite4(float y0, float y1, float y2, float y3, float t) {
+    float c0 = y1;
+    float c1 = 0.5f * (y2 - y0);
+    float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * t + c2) * t + c1) * t + c0;
+}
+
+bool xcm_varispeed_init(xcm_varispeed_t *vs, float sample_rate, size_t max_frames) {
+    if (!vs || sample_rate <= 1000.0f || max_frames < 256) {
+        return false;
+    }
+    memset(vs, 0, sizeof(*vs));
+    vs->buf = (float *)calloc(max_frames * 2, sizeof(float));
+    if (!vs->buf) {
+        return false;
+    }
+    vs->capacity_frames = max_frames;
+    vs->captured_frames = 0;
+    vs->read_pos        = 0.0;
+    vs->sample_rate     = sample_rate;
+    vs->current_lpf_hz  = 18000.0f;
+    xcm_biquad_reset(&vs->lpf);
+    xcm_biquad_set_lowpass_bw2(&vs->lpf, sample_rate, 18000.0f);
+    return true;
+}
+
+void xcm_varispeed_free(xcm_varispeed_t *vs) {
+    if (!vs) return;
+    if (vs->buf) {
+        free(vs->buf);
+        vs->buf = NULL;
+    }
+    vs->capacity_frames = 0;
+    vs->captured_frames = 0;
+}
+
+void xcm_varispeed_reset(xcm_varispeed_t *vs) {
+    if (!vs) return;
+    vs->captured_frames = 0;
+    vs->read_pos        = 0.0;
+    vs->current_lpf_hz  = 18000.0f;
+    xcm_biquad_reset(&vs->lpf);
+    xcm_biquad_set_lowpass_bw2(&vs->lpf, vs->sample_rate, 18000.0f);
+}
+
+bool xcm_varispeed_load(xcm_varispeed_t *vs,
+                        const float *stereo_pcm,
+                        size_t frames,
+                        double start_pos) {
+    if (!vs || !vs->buf || !stereo_pcm || frames < 4) {
+        return false;
+    }
+    size_t copy_n = (frames < vs->capacity_frames) ? frames : vs->capacity_frames;
+    memcpy(vs->buf, stereo_pcm, copy_n * 2 * sizeof(float));
+    vs->captured_frames = copy_n;
+    double max_pos = (double)(copy_n - 1);
+    if (start_pos < 0.0) start_pos = 0.0;
+    if (start_pos > max_pos) start_pos = max_pos;
+    vs->read_pos = start_pos;
+    vs->current_lpf_hz = 18000.0f;
+    xcm_biquad_reset(&vs->lpf);
+    xcm_biquad_set_lowpass_bw2(&vs->lpf, vs->sample_rate, 18000.0f);
+    return true;
+}
+
+void xcm_varispeed_render_stereo(xcm_varispeed_t *vs,
+                                 float *out_interleaved_lr,
+                                 size_t frames,
+                                 float rate_start,
+                                 float rate_end,
+                                 float lpf_cutoff_hz,
+                                 float gain_start,
+                                 float gain_end) {
+    if (!out_interleaved_lr || frames == 0) return;
+    if (!vs || !vs->buf || vs->captured_frames < 4) {
+        memset(out_interleaved_lr, 0, frames * 2 * sizeof(float));
+        return;
+    }
+
+    float fc = xcm_clampf(lpf_cutoff_hz, 80.0f, vs->sample_rate * 0.44f);
+    if (fabsf(fc - vs->current_lpf_hz) > 5.0f) {
+        vs->current_lpf_hz = fc;
+        xcm_biquad_set_lowpass_bw2(&vs->lpf, vs->sample_rate, fc);
+    }
+    const bool apply_lpf = (fc < 17000.0f);
+    const size_t last_idx = vs->captured_frames - 1;
+    const float inv_n = (frames > 1) ? (1.0f / (float)(frames - 1)) : 0.0f;
+
+    for (size_t i = 0; i < frames; ++i) {
+        float frac_blk = (float)i * inv_n;
+        float rate     = rate_start + (rate_end - rate_start) * frac_blk;
+        float gain     = gain_start + (gain_end - gain_start) * frac_blk;
+
+        float l = 0.0f;
+        float r = 0.0f;
+        if (vs->read_pos >= 0.0 && vs->read_pos <= (double)last_idx) {
+            double idx_f = floor(vs->read_pos);
+            size_t i1 = (idx_f < 0.0) ? 0 : (size_t)idx_f;
+            if (i1 > last_idx) i1 = last_idx;
+            float t = (float)(vs->read_pos - (double)i1);
+
+            size_t i0 = (i1 > 0) ? (i1 - 1) : 0;
+            size_t i2 = (i1 + 1 <= last_idx) ? (i1 + 1) : last_idx;
+            size_t i3 = (i1 + 2 <= last_idx) ? (i1 + 2) : last_idx;
+
+            l = xcm_hermite4(vs->buf[2 * i0],     vs->buf[2 * i1],     vs->buf[2 * i2],     vs->buf[2 * i3],     t);
+            r = xcm_hermite4(vs->buf[2 * i0 + 1], vs->buf[2 * i1 + 1], vs->buf[2 * i2 + 1], vs->buf[2 * i3 + 1], t);
+        }
+
+        vs->read_pos += (double)rate;
+
+        float lp_l, lp_r;
+        biquad_step_lr(&vs->lpf, l, r, &lp_l, &lp_r);
+        if (apply_lpf) {
+            l = lp_l;
+            r = lp_r;
+        }
+
+        out_interleaved_lr[2 * i]     = l * gain;
+        out_interleaved_lr[2 * i + 1] = r * gain;
+    }
+}
+
+// =============================================================================
+// Phase 16: Sidechain Transient Envelope Follower & VCA Gate (T10)
+// =============================================================================
+
+static inline float xcm_onepole_coeff(float time_sec, float sample_rate) {
+    if (time_sec <= 1e-5f || sample_rate <= 1000.0f) return 1.0f;
+    return 1.0f - expf(-1.0f / (time_sec * sample_rate));
+}
+
+void xcm_transient_gate_init(xcm_transient_gate_t *tg, float sample_rate) {
+    if (!tg) return;
+    tg->sample_rate = (sample_rate > 1000.0f) ? sample_rate : 44100.0f;
+    xcm_biquad_reset(&tg->sc_bpf);
+    // Snare / clap percussive band (~1.0 - 4.0 kHz)
+    xcm_biquad_set_bandpass(&tg->sc_bpf, tg->sample_rate, 2200.0f, 0.85f);
+    tg->atk_fast = xcm_onepole_coeff(0.0015f, tg->sample_rate);
+    tg->rel_fast = xcm_onepole_coeff(0.055f,  tg->sample_rate);
+    tg->atk_slow = xcm_onepole_coeff(0.110f,  tg->sample_rate);
+    tg->rel_slow = xcm_onepole_coeff(0.220f,  tg->sample_rate);
+    tg->atk_gate = xcm_onepole_coeff(0.003f,  tg->sample_rate);
+    tg->rel_gate = xcm_onepole_coeff(0.065f,  tg->sample_rate);
+    tg->env_fast = 0.0f;
+    tg->env_slow = 0.0f;
+    tg->gate_env = 0.0f;
+}
+
+void xcm_transient_gate_reset(xcm_transient_gate_t *tg) {
+    if (!tg) return;
+    xcm_biquad_reset(&tg->sc_bpf);
+    tg->env_fast = 0.0f;
+    tg->env_slow = 0.0f;
+    tg->gate_env = 0.0f;
+}
+
+float xcm_transient_gate_process_stereo(xcm_transient_gate_t *tg,
+                                        float *deck_a_lr,
+                                        float *deck_b_lr,
+                                        size_t frames,
+                                        float chop_depth,
+                                        float duck_depth,
+                                        float base_b_floor) {
+    if (!tg || !deck_a_lr || !deck_b_lr || frames == 0) return 0.0f;
+
+    const float cd    = xcm_clampf(chop_depth,   0.0f, 1.0f);
+    const float dd    = xcm_clampf(duck_depth,   0.0f, 0.92f);
+    const float floor = xcm_clampf(base_b_floor, 0.0f, 1.0f);
+
+    float peak_gate = 0.0f;
+    for (size_t i = 0; i < frames; ++i) {
+        float al = deck_a_lr[2 * i];
+        float ar = deck_a_lr[2 * i + 1];
+        float mono_a = 0.5f * (al + ar);
+
+        float bp = biquad_step_mono(&tg->sc_bpf, mono_a);
+        float rect = fabsf(bp);
+
+        float cf = (rect > tg->env_fast) ? tg->atk_fast : tg->rel_fast;
+        tg->env_fast += cf * (rect - tg->env_fast);
+
+        float cs = (rect > tg->env_slow) ? tg->atk_slow : tg->rel_slow;
+        tg->env_slow += cs * (rect - tg->env_slow);
+
+        // Isolate sharp percussive transient spikes over local background floor
+        float excess = tg->env_fast - 0.65f * tg->env_slow;
+        float denom  = tg->env_slow * 1.40f + 0.035f;
+        float raw_gate = (excess > 0.0f) ? xcm_clampf(excess / denom, 0.0f, 1.0f) : 0.0f;
+
+        float cg = (raw_gate > tg->gate_env) ? tg->atk_gate : tg->rel_gate;
+        tg->gate_env += cg * (raw_gate - tg->gate_env);
+        if (tg->gate_env < 1e-6f) tg->gate_env = 0.0f;
+
+        float g = tg->gate_env;
+        if (g > peak_gate) peak_gate = g;
+
+        float gain_a = 1.0f - dd * cd * g;
+        float gain_b = floor + (1.0f - floor) * (cd * g);
+
+        deck_a_lr[2 * i]     = al * gain_a;
+        deck_a_lr[2 * i + 1] = ar * gain_a;
+        deck_b_lr[2 * i]     *= gain_b;
+        deck_b_lr[2 * i + 1] *= gain_b;
+    }
+    return peak_gate;
 }
