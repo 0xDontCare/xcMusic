@@ -5,13 +5,40 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 15 (`v0.8.1`: Relational Numeric Search & High-Resolution Album Art Viewer) Released** — Merged to `main` and tagged `v0.8.1`. Next active milestone is **Phase 16 (`v0.9.0`: Expanded Classical DSP AutoDJ Transition Engine `T5`–`T10`)** on `develop`.
-- **Active Branch**: `develop` (synced with `v0.8.1` on `main`).
+- **Current Phase**: **Phase 16 (`v0.9.0`: Expanded Classical DSP AutoDJ Transition Engine `T5`–`T10`) Released** — Merged to `main` and tagged `v0.9.0`. Next active milestone is **Phase 17 (`v1.0.0`: Linux Portable Client Packaging & Production Release)** on `develop`.
+- **Active Branch**: `develop` (synced with `v0.9.0` on `main`).
 - **Build Status**: Compiles cleanly with zero warnings in both `Debug` (`XCMUSIC_BUILD_TESTS=ON`) and `Release` (`XCMUSIC_BUILD_TESTS=OFF`, zero test symbols, no `libFLAC`) modes via `./scripts/build.sh`; `ctest --test-dir build --output-on-failure -j6` passes all 6 modular verification suites (`db_library`, `audio_dsp`, `autodj`, `replaygain`, `ui_themes`, `mpris`).
 
 ---
 
 ## Session Log
+
+### Session 23 — 2026-11-24: Phase 16 (`v0.9.0`) — Expanded Classical DSP AutoDJ Transition Engine (`T5`–`T10`)
+- **Completed**:
+  1. **MIR `v5` Stereo-Width & Percussive-Density Features with `v4` Compatibility (`src/autodj/autodj_types.h`, `src/autodj/indexer.cpp`, `src/db/database.{hpp,cpp}`, `src/ui/ui_state*`)**:
+     - Added `kMinPlayableMirVersion = 4` alongside bumped `kCurrentMirVersion = 5`, preserving Phase 9's non-forcing upgrade policy: existing `v4` tracks remain playable in AutoDJ (`T1`–`T4` + `T6`–`T8`) without blocking while staying eligible for on-demand `[Analyze MIR]` upgrade to `v5` (`T5`, `T9`, `T10`).
+     - Added per-cue `side_mid_ratio` ($\text{RMS}(S)/\text{RMS}(M)$ over each cue's phrase window) and `onset_density` (normalized `[0, 1]` percussive transient density using adaptive relative prominence + absolute flux floor + 70 ms refractory peak picking so sustained multi-tone pads score near zero while drum breaks score high) to `CuePoint` and `autodj_cues` (with automatic `ALTER TABLE` migrations).
+  2. **New Classical DSP Transition Primitives (`src/dsp/dsp_primitives.{h,c}`, `src/autodj/mixer.{hpp,cpp}`)**:
+     - Implemented `xcm_biquad_set_bandpass` (0 dB peak constant-skirt BPF) and frequency-clamped `xcm_biquad_set_lowpass_bw2`.
+     - Implemented **`xcm_ms_carve_t`**: Stereo $L/R \leftrightarrow M/S$ matrix with 4th-order (24 dB/oct) sweeping Mid HPF (transparent passthrough at 20 Hz) and independent Mid/Side gain envelopes.
+     - Implemented **`xcm_freeverb_t`**: 8 parallel LPF-damped combs + 4 series allpass filters per channel with exact sample-rate-calibrated RT60 decay (`3–5 s`), sweeping resonant HPF (`20 Hz -> 2 kHz`), and normalized M/S stereo width ramp.
+     - Implemented **`xcm_varispeed_t`**: 4-point cubic Hermite (Catmull-Rom) variable-rate stereo buffer reader with per-sample rate/gain interpolation and sweeping LPF, paired with a rolling `2.0 s` Deck A history buffer inside `AutoDjMixer`.
+     - Implemented **`MicroLoopRiser`**: Zero-crossing-snapped 1-beat slice with `3.5 ms` C1-continuous Hann crossfade wrap across dynamic subdivisions (`1 -> 1/2 -> 1/4 -> 1/8 -> 1/16` beat) and Hermite pitch-rise (`+0..+3.5` semitones).
+     - Implemented **`xcm_transient_gate_t`**: `1–4 kHz` sidechain BPF + dual-timescale envelope follower isolating sharp percussive hits on Deck A to momentarily duck Deck A and open Deck B's VCA gate.
+  3. **Refined `T1` & `T5`–`T10` Mixing Templates (`src/autodj/autodj_types.h`, `src/autodj/mixer.{hpp,cpp}`)**:
+     - Refined **`T1` (`Phrase Blend + Bass Swap`)** with a razor-sharp phrase-downbeat raised-cosine low-end hand-off keeping Deck B's low band muted right up to the exact downbeat swap.
+     - Implemented **`T5` (`M/S Center-Channel Carve`)**, **`T6` (`Wash-Out Reverb Drop`)**, **`T7` (`Vinyl Brake Cut`)**, **`T8` (`Backspin Cut`)**, **`T9` (`Micro-Loop Riser Roll`)**, and **`T10` (`Transient-Gated Chop`)** via `AutoDjMixer::compute_template_dsp_params` and `template_uses_stretcher` (`T4`/`T6`/`T7`/`T8` drop unstretched at native tempo; `T1`/`T2`/`T3`/`T5`/`T9`/`T10` phase-lock via RubberBand with clean post-promotion glide/drain).
+  4. **Expanded Decision Matrix, Arousal/FX Gating & `[AutoDJ]` UI (`src/autodj/planner.{hpp,cpp}`, `src/ui/panels/autodj_panel.cpp`, `src/ui/ui_state_session.cpp`, `src/db/database.*`)**:
+     - Upgraded `AutoDjPlanner::evaluate_cue_pair` across `T1`–`T10` using BPM delta, Camelot key distance, vocal activity, `side_mid_ratio`, `onset_density`, section roles, and track arousal, while gating `T5`/`T9`/`T10` to MIR `v5` tracks and gating `T7`–`T10` FX transitions both automatically by track arousal/energy and via the persisted `"Allow FX Transitions"` toggle (`player_session.autodj_allow_fx_transitions`).
+     - Added the `[FX: ON]` / `[FX: OFF]` toggle, `v4 -> v5` upgrade indicator, musical template labels, and live Classical DSP activity badges/meters (M/S Carve, Reverb Wash + Width, Brake/Backspin speed, Micro-Loop `1/1..1/16` + pitch rise, Transient Gate) in `[AutoDJ]`.
+  5. **Verification & `v0.9.0` Release (`tests/test_autodj.cpp`, `tests/test_ui_themes.cpp`, `src/core/version.hpp`, `CMakeLists.txt`, `docs/*`)**:
+     - Added Phase 16 unit and live integration tests verifying MIR `v5` extraction + SQLite round-trip, `v4` backward compatibility + non-forced upgrade to `v5`, all 5 new Classical DSP primitives, refined `T1`, end-to-end live `AudioEngine`/`AutoDjMixer` promotion for all `T5`–`T10` templates, the complete `T1`–`T10` planner decision matrix, automatic calm-track arousal gating, `"Allow FX Transitions"` toggle + persistence, and headless ImGui rendering of all `T5`–`T10` UI indicators.
+     - Bumped version to `v0.9.0`, verified zero-warning `Debug` (6/6 CTest suites passing) and `Release` (`XCMUSIC_BUILD_TESTS=OFF`) builds, merged `develop` $\rightarrow$ `main`, tagged `v0.9.0`, and switched back to `develop`.
+- **Immediate Next Steps for Next Session**:
+  1. Begin **Phase 17 (`v1.0.0`: Linux Portable Client Packaging & Production Release)** on `develop`:
+     - Configure Release install & `$ORIGIN/lib` RPATH rules in `CMakeLists.txt`.
+     - Implement `scripts/package_linux.sh` assembling `dist/xcMusic-<version>-linux-x86_64.tar.gz` (stripped Release binary, `ldd`-collected non-core runtime `.so` libraries excluding ABI-bound base/GPU/Wayland/systemd libs, `themes/*.theme`, `assets/`, `LICENSE.md`, `xcMusic.desktop`, `run_xcmusic.sh`, and `install_desktop.sh`) with automated post-package verification.
+     - Audit `About xcMusic` acknowledgements (remove unused `libFLAC`), verify Debug/Release builds, `ctest`, and portable tarball execution outside the repo tree, bump to `v1.0.0`, merge `develop` $\rightarrow$ `main`, and tag `v1.0.0`.
 
 ### Session 22 — 2026-11-24: Phase 15 (`v0.8.1`) — Relational Numeric Search & High-Resolution Album Art Viewer
 - **Completed**:

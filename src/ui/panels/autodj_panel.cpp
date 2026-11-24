@@ -68,7 +68,7 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
         ImGui::PushStyleColor(ImGuiCol_Text,   pal.text_on_accent);
     }
     if (ImGui::Button(mir_busy ? "[Analyzing...]" : "[Analyze MIR]",
-                      ImVec2(std::round(108.0f * s), std::round(24.0f * s)))) {
+                      ImVec2(std::round(104.0f * s), std::round(24.0f * s)))) {
         const bool force_reanalyze = ImGui::GetIO().KeyShift;
         state_.trigger_mir_indexing_for_pool(force_reanalyze);
     }
@@ -84,10 +84,32 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
         } else if (pool.pending_or_stale_cnt > 0) {
             ImGui::SetTooltip("Analyze %zu pending/outdated track(s) in this Mix Pool (Shift+Click to re-analyze all).",
                               pool.pending_or_stale_cnt);
+        } else if (pool.analyzed_compat_count > 0) {
+            ImGui::SetTooltip("Upgrade %zu MIR v4 track(s) in this Mix Pool to v5 for M/S Carve (T5), Micro-Loop Riser (T9), and Rhythmic Chop (T10).\n(Shift+Click to re-analyze all.)",
+                              pool.analyzed_compat_count);
         } else {
-            ImGui::SetTooltip("All %zu tracked track(s) in this Mix Pool are up-to-date (Shift+Click to re-analyze).",
+            ImGui::SetTooltip("All %zu tracked track(s) in this Mix Pool have up-to-date MIR v5 analysis (Shift+Click to re-analyze).",
                               pool.tracked_count);
         }
+    }
+
+    // Persisted "Allow FX Transitions" toggle (Phase 16: gates T7-T10; auto-gated off for calm sets)
+    ImGui::SameLine();
+    const bool fx_on = state_.autodj_allow_fx_transitions;
+    if (fx_on) {
+        ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+        ImGui::PushStyleColor(ImGuiCol_Text,   pal.text_on_accent);
+    }
+    if (ImGui::Button(fx_on ? "[FX: ON]" : "[FX: OFF]",
+                      ImVec2(std::round(74.0f * s), std::round(24.0f * s)))) {
+        state_.set_autodj_allow_fx_transitions(!fx_on);
+    }
+    if (fx_on) {
+        ImGui::PopStyleColor(2);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Allow FX Transitions (Vinyl Brake, Backspin, Micro-Loop Riser, Rhythmic Chop).\nCurrently %s. Automatically suppressed for calm/ambient tracks.",
+                          fx_on ? "ENABLED" : "DISABLED");
     }
 
     // Pool Readiness & MIR Progress Indicator
@@ -101,14 +123,24 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
                       done_c, tot_c, frac * 100.0f);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary), "%s", prog_lbl);
     } else if (pool.ready) {
-        char ready_lbl[128];
-        if (pool.untracked_count > 0) {
+        char ready_lbl[160];
+        if (pool.analyzed_compat_count > 0 && pool.untracked_count > 0) {
+            std::snprintf(ready_lbl, sizeof(ready_lbl), "Pool Ready: %zu (%zu v4, %zu ext)",
+                          pool.ready_graph_nodes, pool.analyzed_compat_count, pool.untracked_count);
+        } else if (pool.analyzed_compat_count > 0) {
+            std::snprintf(ready_lbl, sizeof(ready_lbl), "Pool Ready: %zu tracks (%zu v4 -> v5)",
+                          pool.ready_graph_nodes, pool.analyzed_compat_count);
+        } else if (pool.untracked_count > 0) {
             std::snprintf(ready_lbl, sizeof(ready_lbl), "Pool Ready: %zu tracks (%zu untracked excluded)",
                           pool.ready_graph_nodes, pool.untracked_count);
         } else {
             std::snprintf(ready_lbl, sizeof(ready_lbl), "Pool Ready: %zu tracks", pool.ready_graph_nodes);
         }
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary), "%s", ready_lbl);
+        if (pool.analyzed_compat_count > 0 && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%zu track(s) use MIR v4 (compatible with T1-T4 & T6-T8).\nClick [Analyze MIR] to upgrade to MIR v5 for T5, T9, and T10.",
+                              pool.analyzed_compat_count);
+        }
     } else {
         char warn_lbl[128];
         if (pool.tracked_count < 2) {
@@ -149,7 +181,7 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
     if (state_.autodj_deck_b_track >= 0 &&
         state_.autodj_deck_b_track < static_cast<int>(state_.all_tracks.size())) {
         const UiTrack& cand_b = state_.all_tracks[state_.autodj_deck_b_track];
-        if (last_plan.valid || cand_b.is_mir_fresh()) {
+        if (last_plan.valid || cand_b.is_mir_playable()) {
             ptr_b = &cand_b;
         }
     }
@@ -272,7 +304,7 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
             dl->AddRect(led_min, led_max, pal.border_subtle, 2.0f * s);
         }
 
-        // Read-only live transition progress pill between title and Beat LEDs when mixing
+        // Read-only live transition progress pill (Deck A) & live Classical DSP activity badge (Deck B)
         if (tel.transition_active && is_outgoing) {
             char mix_lbl[96];
             std::snprintf(mix_lbl, sizeof(mix_lbl), "MIX: %s %.0f%%",
@@ -282,6 +314,67 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
             float pill_x = std::max(left_x + std::round(145.0f * s), leds_x0 - sz.x - std::round(14.0f * s));
             if (pill_x + sz.x < leds_x0 - 4.0f * s) {
                 dl->AddText(ImVec2(pill_x, d_min.y + std::round(6.0f * s)), pal.accent_secondary, mix_lbl);
+            }
+        } else if (tel.transition_active && !is_outgoing) {
+            char dsp_lbl[96] = {0};
+            ImU32 dsp_col = pal.accent_primary;
+            switch (tel.active_template) {
+                case TRANS_T2_INTRO_BEAT_LOOP_ROLL:
+                    std::snprintf(dsp_lbl, sizeof(dsp_lbl), "LOOP #%u | HPF %.0f Hz",
+                                  tel.loop_iteration + 1U, tel.active_hpf_cutoff_hz);
+                    break;
+                case TRANS_T4_DUB_ECHO_FREEZE_OUT:
+                    std::snprintf(dsp_lbl, sizeof(dsp_lbl), "DUB %.0f%% | HPF %.0f Hz",
+                                  tel.dub_echo_feedback * 100.0f, tel.active_hpf_cutoff_hz);
+                    break;
+                case TRANS_T5_MS_CENTER_CARVE:
+                    std::snprintf(dsp_lbl, sizeof(dsp_lbl), "M/S CARVE %.0f%% | HPF %.0f Hz",
+                                  tel.ms_carve_depth * 100.0f, tel.active_hpf_cutoff_hz);
+                    dsp_col = pal.accent_secondary;
+                    break;
+                case TRANS_T6_WASHOUT_REVERB_DROP:
+                    std::snprintf(dsp_lbl, sizeof(dsp_lbl), "WASH %.0f%% | W %.2fx",
+                                  tel.reverb_wash_wet * 100.0f, tel.reverb_stereo_width);
+                    dsp_col = pal.accent_secondary;
+                    break;
+                case TRANS_T7_VINYL_BRAKE_CUT:
+                    std::snprintf(dsp_lbl, sizeof(dsp_lbl), "BRAKE %.2fx", tel.varispeed_rate);
+                    dsp_col = pal.vis_peak;
+                    break;
+                case TRANS_T8_BACKSPIN_CUT:
+                    std::snprintf(dsp_lbl, sizeof(dsp_lbl), "BACKSPIN %.2fx", tel.varispeed_rate);
+                    dsp_col = pal.vis_peak;
+                    break;
+                case TRANS_T9_MICRO_LOOP_RISER:
+                    if (tel.micro_loop_subdiv > 0) {
+                        std::snprintf(dsp_lbl, sizeof(dsp_lbl), "RISER 1/%u | +%.0f ct",
+                                      static_cast<unsigned>(tel.micro_loop_subdiv),
+                                      std::max(0.0f, tel.pitch_shift_cents));
+                    } else {
+                        std::snprintf(dsp_lbl, sizeof(dsp_lbl), "RISER DROP");
+                    }
+                    dsp_col = pal.vis_peak;
+                    break;
+                case TRANS_T10_TRANSIENT_CHOP:
+                    std::snprintf(dsp_lbl, sizeof(dsp_lbl), "CHOP GATE %.0f%%",
+                                  std::clamp(tel.transient_gate_level, 0.0f, 1.0f) * 100.0f);
+                    dsp_col = pal.vis_peak;
+                    break;
+                case TRANS_T3_HARMONIC_PITCH_BRIDGE:
+                    std::snprintf(dsp_lbl, sizeof(dsp_lbl), "PITCH %+.0f ct", tel.pitch_shift_cents);
+                    break;
+                case TRANS_T1_PHRASE_BLEND_BASS_SWAP:
+                default:
+                    std::snprintf(dsp_lbl, sizeof(dsp_lbl), "BASS SWAP %s",
+                                  (tel.gain_b_low >= 0.5f) ? "DECK B" : "DECK A");
+                    break;
+            }
+            if (dsp_lbl[0] != '\0') {
+                ImVec2 sz = ImGui::CalcTextSize(dsp_lbl);
+                float pill_x = std::max(left_x + std::round(145.0f * s), leds_x0 - sz.x - std::round(14.0f * s));
+                if (pill_x + sz.x < leds_x0 - 4.0f * s) {
+                    dl->AddText(ImVec2(pill_x, d_min.y + std::round(6.0f * s)), dsp_col, dsp_lbl);
+                }
             }
         }
 
@@ -351,28 +444,46 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
                     pal.border_subtle, 1.0f);
 
         const float ref_bpm_a = (ptr_a && ptr_a->bpm > 1.0f) ? ptr_a->bpm : 120.0f;
-        const float stretch_ratio = is_outgoing
-                                        ? (tel.post_glide_active ? tel.time_stretch_ratio : 1.000f)
-                                        : (tel.transition_active
-                                               ? tel.time_stretch_ratio
-                                               : (trk ? std::clamp(trk->bpm / ref_bpm_a, 0.92f, 1.08f) : 1.000f));
-        const float pitch_ct = is_outgoing
-                                   ? (tel.post_glide_active ? tel.pitch_shift_cents : 0.0f)
-                                   : (tel.transition_active
-                                          ? tel.pitch_shift_cents
-                                          : (last_plan.valid ? static_cast<float>(last_plan.command.semitone_shift) * 100.0f : 0.0f));
+        const bool deck_a_varispeed = is_outgoing && tel.transition_active &&
+                                      (tel.active_template == TRANS_T7_VINYL_BRAKE_CUT ||
+                                       tel.active_template == TRANS_T8_BACKSPIN_CUT);
+        const bool deck_a_riser     = is_outgoing && tel.transition_active &&
+                                      tel.active_template == TRANS_T9_MICRO_LOOP_RISER &&
+                                      tel.micro_loop_subdiv > 0;
+
+        const float stretch_ratio = deck_a_varispeed
+                                        ? tel.varispeed_rate
+                                        : (is_outgoing
+                                               ? (tel.post_glide_active ? tel.time_stretch_ratio : 1.000f)
+                                               : (tel.transition_active
+                                                      ? tel.time_stretch_ratio
+                                                      : (trk ? std::clamp(trk->bpm / ref_bpm_a, 0.92f, 1.08f) : 1.000f)));
+        const float pitch_ct = deck_a_riser
+                                   ? tel.pitch_shift_cents
+                                   : (is_outgoing
+                                          ? (tel.post_glide_active ? tel.pitch_shift_cents : 0.0f)
+                                          : (tel.transition_active
+                                                 ? ((tel.active_template == TRANS_T9_MICRO_LOOP_RISER) ? 0.0f : tel.pitch_shift_cents)
+                                                 : (last_plan.valid ? static_cast<float>(last_plan.command.semitone_shift) * 100.0f : 0.0f)));
 
         const float g_low  = is_outgoing ? (tel.transition_active ? tel.gain_a_low  : 1.0f) : (tel.transition_active ? tel.gain_b_low  : 0.0f);
         const float g_mid  = is_outgoing ? (tel.transition_active ? tel.gain_a_mid  : 1.0f) : (tel.transition_active ? tel.gain_b_mid  : 0.0f);
         const float g_high = is_outgoing ? (tel.transition_active ? tel.gain_a_high : 1.0f) : (tel.transition_active ? tel.gain_b_high : 0.0f);
 
         char tempo_val[24];
-        std::snprintf(tempo_val, sizeof(tempo_val), "%.3fx", stretch_ratio);
-        const float tempo_norm = std::clamp((stretch_ratio - 1.0f) / 0.08f, -1.0f, 1.0f);
+        if (deck_a_varispeed) {
+            std::snprintf(tempo_val, sizeof(tempo_val), "%.2fx", stretch_ratio);
+        } else {
+            std::snprintf(tempo_val, sizeof(tempo_val), "%.3fx", stretch_ratio);
+        }
+        const float tempo_norm = deck_a_varispeed
+                                     ? std::clamp(stretch_ratio / 4.0f, -1.0f, 1.0f)
+                                     : std::clamp((stretch_ratio - 1.0f) / 0.08f, -1.0f, 1.0f);
 
         char pitch_val[24];
         std::snprintf(pitch_val, sizeof(pitch_val), "%+.0f ct", pitch_ct);
-        const float pitch_norm = std::clamp(pitch_ct / 100.0f, -1.0f, 1.0f);
+        const float pitch_scale_max = deck_a_riser ? 400.0f : 100.0f;
+        const float pitch_norm = std::clamp(pitch_ct / pitch_scale_max, -1.0f, 1.0f);
 
         const float left_half_h = (fader_h - inner_pad * 2.0f) * 0.5f;
         draw_bipolar_fader("Tempo", tempo_norm, tempo_val,
@@ -563,13 +674,51 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
             dl->PopClipRect();
         }
 
-        // Subtle read-only transition progress bar along bottom edge when actively mixing
+        // Subtle read-only transition progress bar (Deck A) & live DSP activity meter (Deck B)
         if (tel.transition_active && is_outgoing) {
             const float p_clamped = std::clamp(tel.transition_progress, 0.0f, 1.0f);
             const float bar_y0 = d_max.y - std::round(3.0f * s);
             dl->AddRectFilled(ImVec2(d_min.x + 1.0f, bar_y0),
                               ImVec2(d_min.x + 1.0f + (d_max.x - d_min.x - 2.0f) * p_clamped, d_max.y - 1.0f),
                               pal.accent_secondary);
+        } else if (tel.transition_active && !is_outgoing) {
+            float dsp_lvl = 0.0f;
+            ImU32 bar_col = pal.accent_primary;
+            switch (tel.active_template) {
+                case TRANS_T5_MS_CENTER_CARVE:
+                    dsp_lvl = std::clamp(tel.ms_carve_depth, 0.0f, 1.0f);
+                    bar_col = pal.accent_secondary;
+                    break;
+                case TRANS_T6_WASHOUT_REVERB_DROP:
+                    dsp_lvl = std::clamp(tel.reverb_wash_wet, 0.0f, 1.0f);
+                    bar_col = pal.accent_secondary;
+                    break;
+                case TRANS_T7_VINYL_BRAKE_CUT:
+                    dsp_lvl = std::clamp(tel.varispeed_rate, 0.0f, 1.0f);
+                    bar_col = pal.vis_peak;
+                    break;
+                case TRANS_T8_BACKSPIN_CUT:
+                    dsp_lvl = std::clamp(std::fabs(tel.varispeed_rate) / 4.0f, 0.0f, 1.0f);
+                    bar_col = pal.vis_peak;
+                    break;
+                case TRANS_T9_MICRO_LOOP_RISER:
+                    dsp_lvl = std::clamp(static_cast<float>(tel.micro_loop_subdiv) / 16.0f, 0.0f, 1.0f);
+                    bar_col = pal.vis_peak;
+                    break;
+                case TRANS_T10_TRANSIENT_CHOP:
+                    dsp_lvl = std::clamp(tel.transient_gate_level, 0.0f, 1.0f);
+                    bar_col = pal.vis_peak;
+                    break;
+                default:
+                    dsp_lvl = 0.0f;
+                    break;
+            }
+            if (dsp_lvl > 0.005f) {
+                const float bar_y0 = d_max.y - std::round(3.0f * s);
+                dl->AddRectFilled(ImVec2(d_min.x + 1.0f, bar_y0),
+                                  ImVec2(d_min.x + 1.0f + (d_max.x - d_min.x - 2.0f) * dsp_lvl, d_max.y - 1.0f),
+                                  bar_col);
+            }
         }
 
         dl->PopClipRect();

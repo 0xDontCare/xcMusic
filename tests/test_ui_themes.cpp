@@ -58,7 +58,7 @@ struct AppWindowTestAccessor {
         };
         const auto& loaded_themes = ThemeRegistry::instance().themes();
 
-        for (int i = 0; i < 10; ++i) {
+        for (int i = 0; i < 16; ++i) {
             if (i < 2) {
                 win.state_.workspace_tab = WorkspaceTab::MediaLibrary;
                 win.state_.library_nav   = LibraryNavNode::LocalMedia;
@@ -66,6 +66,29 @@ struct AppWindowTestAccessor {
                 win.state_.workspace_tab = WorkspaceTab::Visualizations;
                 win.state_.full_vis_mode = static_cast<FullVisMode>(i - 4);
                 win.state_.mini_vis_mode = static_cast<MiniVisMode>(i % 2);
+            } else if (i >= 10) {
+                // Phase 16: Exercise [AutoDJ] workspace rendering across all T5-T10 live DSP indicators
+                static const TransitionTemplateId kP16Tpls[6] = {
+                    TRANS_T5_MS_CENTER_CARVE,
+                    TRANS_T6_WASHOUT_REVERB_DROP,
+                    TRANS_T7_VINYL_BRAKE_CUT,
+                    TRANS_T8_BACKSPIN_CUT,
+                    TRANS_T9_MICRO_LOOP_RISER,
+                    TRANS_T10_TRANSIENT_CHOP
+                };
+                win.state_.workspace_tab                 = WorkspaceTab::AutoDJ;
+                win.state_.autodj_allow_fx_transitions   = ((i % 2) == 0);
+                win.state_.autodj_telemetry.transition_active    = true;
+                win.state_.autodj_telemetry.active_template      = kP16Tpls[i - 10];
+                win.state_.autodj_telemetry.transition_progress  = 0.42f;
+                win.state_.autodj_telemetry.active_hpf_cutoff_hz = 1250.0f;
+                win.state_.autodj_telemetry.ms_carve_depth       = 0.85f;
+                win.state_.autodj_telemetry.reverb_wash_wet      = 0.78f;
+                win.state_.autodj_telemetry.reverb_stereo_width  = 1.68f;
+                win.state_.autodj_telemetry.varispeed_rate       = (kP16Tpls[i - 10] == TRANS_T8_BACKSPIN_CUT) ? -2.4f : 0.36f;
+                win.state_.autodj_telemetry.micro_loop_subdiv    = 8;
+                win.state_.autodj_telemetry.pitch_shift_cents    = 240.0f;
+                win.state_.autodj_telemetry.transient_gate_level = 0.82f;
             } else {
                 win.state_.workspace_tab = ws_tabs[(i - 1) % 4];
                 win.state_.library_nav   = nav_nodes[(i - 1) % 4];

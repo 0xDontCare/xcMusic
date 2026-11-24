@@ -57,6 +57,7 @@ void xcm_biquad_set_peaking_eq(xcm_biquad_t *bq, float sample_rate, float freq_h
 void xcm_biquad_set_lowpass_bw2(xcm_biquad_t *bq, float sample_rate, float freq_hz);
 void xcm_biquad_set_highpass_bw2(xcm_biquad_t *bq, float sample_rate, float freq_hz);
 void xcm_biquad_set_highpass_q(xcm_biquad_t *bq, float sample_rate, float freq_hz, float q);
+void xcm_biquad_set_bandpass(xcm_biquad_t *bq, float sample_rate, float freq_hz, float q);
 void xcm_biquad_process_stereo(xcm_biquad_t *bq, float *interleaved_lr, size_t frames);
 
 /**
@@ -121,6 +122,132 @@ void xcm_dub_echo_process_stereo(xcm_dub_echo_t *echo,
                                  float hpf_cutoff_hz,
                                  float dry_gain,
                                  float wet_gain);
+
+/**
+ * Mid-Side (M/S) Center-Channel Carving Processor (Phase 16: T5).
+ * Encodes stereo L/R <-> M/S, applies a 4th-order (24 dB/oct) sweeping HPF to the Mid
+ * channel with independent Mid and Side gain envelopes, then decodes back to stereo L/R.
+ */
+typedef struct {
+    float        sample_rate;
+    float        current_mid_hpf_hz;
+    xcm_biquad_t mid_hpf_1;
+    xcm_biquad_t mid_hpf_2;
+} xcm_ms_carve_t;
+
+void xcm_ms_carve_init(xcm_ms_carve_t *ms, float sample_rate);
+void xcm_ms_carve_reset(xcm_ms_carve_t *ms);
+void xcm_ms_carve_process_stereo(xcm_ms_carve_t *ms,
+                                 float *interleaved_lr,
+                                 size_t frames,
+                                 float mid_hpf_hz,
+                                 float mid_gain,
+                                 float side_gain);
+
+/**
+ * Deterministic Schroeder / Freeverb Stereo Reverb + Resonant HPF + Stereo Widener
+ * (Phase 16: T6 Wash-Out / Reverb-Tail Drop).
+ * 8 parallel LPF-damped comb filters + 4 series allpass filters per channel with
+ * sample-rate-calibrated RT60 decay (3-5 s), sweeping HPF (20 Hz -> 2 kHz), and M/S widener.
+ */
+#define XCM_FREEVERB_NUM_COMBS    8
+#define XCM_FREEVERB_NUM_ALLPASS  4
+
+typedef struct {
+    float       *pool;
+    size_t       pool_size;
+    float        sample_rate;
+    float       *comb_buf_l[XCM_FREEVERB_NUM_COMBS];
+    float       *comb_buf_r[XCM_FREEVERB_NUM_COMBS];
+    size_t       comb_len_l[XCM_FREEVERB_NUM_COMBS];
+    size_t       comb_len_r[XCM_FREEVERB_NUM_COMBS];
+    size_t       comb_idx_l[XCM_FREEVERB_NUM_COMBS];
+    size_t       comb_idx_r[XCM_FREEVERB_NUM_COMBS];
+    float        comb_filt_l[XCM_FREEVERB_NUM_COMBS];
+    float        comb_filt_r[XCM_FREEVERB_NUM_COMBS];
+    float       *ap_buf_l[XCM_FREEVERB_NUM_ALLPASS];
+    float       *ap_buf_r[XCM_FREEVERB_NUM_ALLPASS];
+    size_t       ap_len_l[XCM_FREEVERB_NUM_ALLPASS];
+    size_t       ap_len_r[XCM_FREEVERB_NUM_ALLPASS];
+    size_t       ap_idx_l[XCM_FREEVERB_NUM_ALLPASS];
+    size_t       ap_idx_r[XCM_FREEVERB_NUM_ALLPASS];
+    float        current_hpf_hz;
+    xcm_biquad_t wash_hpf;
+} xcm_freeverb_t;
+
+bool xcm_freeverb_init(xcm_freeverb_t *rv, float sample_rate);
+void xcm_freeverb_free(xcm_freeverb_t *rv);
+void xcm_freeverb_reset(xcm_freeverb_t *rv);
+void xcm_freeverb_process_stereo(xcm_freeverb_t *rv,
+                                 float *interleaved_lr,
+                                 size_t frames,
+                                 float hpf_cutoff_hz,
+                                 float decay_sec,
+                                 float damp,
+                                 float stereo_width,
+                                 float dry_gain,
+                                 float send_gain,
+                                 float wet_gain);
+
+/**
+ * 4-Point Cubic Hermite Variable-Rate Resampling Buffer Reader (Phase 16: T7 & T8).
+ * Captures a 0.5-1.5 s stereo buffer and renders forward deceleration (Vinyl Brake: 1.0x -> 0.0x
+ * + gentle LPF sweep) or reverse acceleration (Backspin: -1.0x -> -4.0x + fade-out).
+ */
+typedef struct {
+    float       *buf;
+    size_t       capacity_frames;
+    size_t       captured_frames;
+    double       read_pos;
+    float        sample_rate;
+    float        current_lpf_hz;
+    xcm_biquad_t lpf;
+} xcm_varispeed_t;
+
+bool xcm_varispeed_init(xcm_varispeed_t *vs, float sample_rate, size_t max_frames);
+void xcm_varispeed_free(xcm_varispeed_t *vs);
+void xcm_varispeed_reset(xcm_varispeed_t *vs);
+bool xcm_varispeed_load(xcm_varispeed_t *vs,
+                        const float *stereo_pcm,
+                        size_t frames,
+                        double start_pos);
+void xcm_varispeed_render_stereo(xcm_varispeed_t *vs,
+                                 float *out_interleaved_lr,
+                                 size_t frames,
+                                 float rate_start,
+                                 float rate_end,
+                                 float lpf_cutoff_hz,
+                                 float gain_start,
+                                 float gain_end);
+
+/**
+ * Sidechain Transient Envelope Follower & VCA Gate (Phase 16: T10 Rhythmic Chop).
+ * Isolates Deck A percussive transients (1-4 kHz BPF), tracks dual-timescale envelope,
+ * momentarily ducks Deck A, and opens a VCA gate on Deck B on each percussive hit.
+ */
+typedef struct {
+    float        sample_rate;
+    xcm_biquad_t sc_bpf;
+    float        env_fast;
+    float        env_slow;
+    float        gate_env;
+    float        atk_fast;
+    float        rel_fast;
+    float        atk_slow;
+    float        rel_slow;
+    float        atk_gate;
+    float        rel_gate;
+} xcm_transient_gate_t;
+
+void  xcm_transient_gate_init(xcm_transient_gate_t *tg, float sample_rate);
+void  xcm_transient_gate_reset(xcm_transient_gate_t *tg);
+float xcm_transient_gate_process_stereo(xcm_transient_gate_t *tg,
+                                        float *deck_a_lr,
+                                        float *deck_b_lr,
+                                        size_t frames,
+                                        float chop_depth,
+                                        float duck_depth,
+                                        float base_b_floor);
 
 /**
  * Logarithmic volume (0..100%) + Constant-Power Pan/Balance (-1.0 L .. +1.0 R).

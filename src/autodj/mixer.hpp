@@ -40,13 +40,21 @@ struct AutoDjTelemetry {
 
     // Phase-Vocoder (RubberBand), Pitch Bridge, Looper & Dub Echo telemetry
     float                time_stretch_ratio    = 1.0f;  // R_time(k) = dt_B(k) / dt_A(k)
-    float                pitch_shift_cents     = 0.0f;  // +/- 100 cents during T3
-    float                active_hpf_cutoff_hz  = 20.0f; // T2 (800->20Hz) or T4 (60->1500Hz)
+    float                pitch_shift_cents     = 0.0f;  // +/- 100 cents (T3) or 0..+350 cents (T9)
+    float                active_hpf_cutoff_hz  = 20.0f; // T2/T4/T5/T6/T9 active HPF cutoff
     float                dub_echo_feedback     = 0.0f;  // 0.0 .. 0.68 during T4
     bool                 looper_engaged        = false;
     uint32_t             loop_iteration        = 0;
     double               loop_start_sec        = 0.0;
     double               loop_end_sec          = 0.0;
+
+    // Phase 16 (T5-T10) Live Classical DSP Activity Telemetry
+    float                ms_carve_depth        = 0.0f;  // [0..1] T5 M/S Center-Channel Carving depth
+    float                reverb_wash_wet       = 0.0f;  // [0..1] T6 Freeverb Wash-Out wet return
+    float                reverb_stereo_width   = 1.0f;  // [1..2] T6 Stereo Widener factor
+    float                varispeed_rate        = 1.0f;  // T7 Brake (1->0) / T8 Backspin (-1->-4)
+    uint8_t              micro_loop_subdiv     = 0;     // T9 Micro-Loop subdivision (0=off, 1,2,4,8,16)
+    float                transient_gate_level  = 0.0f;  // [0..1] T10 Sidechain Transient Gate opening
 
     // Per-Deck 3-Band Linkwitz-Riley (LR4) Crossover Envelope Gains
     float                gain_a_low            = 1.0f;
@@ -144,6 +152,79 @@ private:
 };
 
 /**
+ * Windowed Micro-Loop Riser Engine (Phase 16: T9 Micro-Loop Buildup "Riser" Roll).
+ * Captures a zero-crossing-aligned 1-beat slice with extra splice tail and renders
+ * dynamically halved subdivisions (1 -> 1/2 -> 1/4 -> 1/8 -> 1/16 beat) with C1-continuous
+ * 2-5 ms Hann crossfade boundaries and 4-point Hermite pitch-rise (+0..+4 semitones).
+ */
+class MicroLoopRiser {
+public:
+    MicroLoopRiser() = default;
+
+    bool capture_from_stereo_buffer(const float* stereo_pcm,
+                                    size_t total_frames,
+                                    float sample_rate,
+                                    size_t start_frame,
+                                    size_t beat_frames);
+
+    void reset() noexcept;
+
+    void render_frames(float* out_stereo,
+                       size_t frames,
+                       uint8_t subdivision,
+                       float pitch_semitones) noexcept;
+
+    bool    is_captured() const noexcept { return !slice_pcm_.empty() && beat_frames_ > 0; }
+    size_t  beat_frames() const noexcept { return beat_frames_; }
+    size_t  splice_frames() const noexcept { return splice_frames_; }
+    uint8_t current_subdivision() const noexcept { return current_subdiv_; }
+
+private:
+    std::vector<float> slice_pcm_; // beat_frames_ + splice_frames_ + 4 stereo frames
+    size_t             total_slice_frames_ = 0;
+    size_t             beat_frames_        = 0;
+    size_t             splice_frames_      = 154; // ~3.5 ms @ 44.1 kHz
+    double             read_phase_         = 0.0;
+    uint8_t            current_subdiv_     = 1;
+};
+
+/**
+ * Deterministic per-frame / per-block Classical DSP parameter envelope for T1-T10.
+ */
+struct TemplateDspParams {
+    float   gain_a_low          = 1.0f;
+    float   gain_a_mid          = 1.0f;
+    float   gain_a_high         = 1.0f;
+    float   gain_b_low          = 0.0f;
+    float   gain_b_mid          = 0.0f;
+    float   gain_b_high         = 0.0f;
+    float   hpf_cutoff_hz       = 20.0f;
+    float   echo_dry_gain       = 1.0f;
+    float   echo_wet_gain       = 0.0f;
+    float   echo_feedback       = 0.0f;
+    // Phase 16 (T5-T10)
+    float   ms_mid_hpf_hz       = 20.0f;
+    float   ms_mid_gain_b       = 1.0f;
+    float   ms_side_gain_b      = 1.0f;
+    float   ms_carve_depth      = 0.0f;
+    float   reverb_dry_gain     = 1.0f;
+    float   reverb_send_gain    = 0.0f;
+    float   reverb_wet_gain     = 0.0f;
+    float   reverb_decay_sec    = 4.0f;
+    float   reverb_stereo_width = 1.0f;
+    float   varispeed_rate      = 1.0f;
+    float   varispeed_lpf_hz    = 18000.0f;
+    float   varispeed_gain      = 1.0f;
+    uint8_t micro_loop_subdiv   = 0;
+    float   micro_loop_pitch_st = 0.0f;
+    float   micro_loop_gain     = 1.0f;
+    float   chop_depth          = 0.0f;
+    float   chop_duck_depth     = 0.0f;
+    float   chop_b_floor        = 1.0f;
+    bool    deck_b_hold_silent  = false;
+};
+
+/**
  * Phase 6 Real-Time Dual-Deck Mixing Engine (`src/autodj/mixer`).
  * Coordinates:
  *  - Per-deck 3-Band Linkwitz-Riley (LR4, 24 dB/oct at 200 Hz and 3500 Hz) crossovers
@@ -209,6 +290,19 @@ public:
     void set_manual_override(TransitionTemplateId tpl, float progress_0_to_1, bool active);
 
     /**
+     * Evaluates the full deterministic Classical DSP parameter envelope for T1-T10.
+     */
+    static TemplateDspParams compute_template_dsp_params(TransitionTemplateId tpl,
+                                                         float p,
+                                                         uint32_t overlap_beats);
+
+    /**
+     * Returns true for beat-matched templates using RubberBand stretcher_b_ (T1, T2, T3, T5, T9, T10),
+     * and false for native-tempo unstretched drop templates (T4, T6, T7, T8).
+     */
+    static bool template_uses_stretcher(TransitionTemplateId tpl) noexcept;
+
+    /**
      * Evaluates deterministic LR4 crossover gains, HPF cutoff, and Dub Echo parameters
      * for a given template `tpl`, normalized progress `p` in [0, 1], and overlap beats.
      */
@@ -259,7 +353,11 @@ private:
 
     void engage_transition_phase_locked(double pos_a_sec,
                                         double phi_a,
+                                        TrackDecoder* deck_a,
                                         TrackDecoder& deck_b);
+
+    void capture_deck_a_fx_buffer(TransitionTemplateId tpl, TrackDecoder* deck_a);
+    void append_deck_a_history(const float* stereo_pcm, size_t frames) noexcept;
 
     size_t read_stretched_frames(RubberBand::RubberBandStretcher* stretcher,
                                  TrackDecoder& decoder,
@@ -278,6 +376,22 @@ private:
     xcm_lr4_crossover_t                                  deck_b_xo_{};
     xcm_biquad_t                                         deck_b_roll_hpf_{};
     xcm_dub_echo_t                                       deck_a_dub_echo_{};
+    // Phase 16 (T5-T10) Classical DSP processors
+    xcm_ms_carve_t                                       deck_b_ms_carve_{};
+    xcm_freeverb_t                                       deck_a_freeverb_{};
+    xcm_varispeed_t                                      deck_a_varispeed_{};
+    xcm_biquad_t                                         deck_a_riser_hpf_{};
+    xcm_transient_gate_t                                 transient_gate_{};
+    MicroLoopRiser                                       micro_looper_{};
+
+    // Rolling 2.0s stereo history of Deck A for zero-hitch Backspin (T8) & fallback captures
+    std::vector<float>                                   deck_a_history_;
+    size_t                                               deck_a_history_cap_    = 0;
+    size_t                                               deck_a_history_write_  = 0;
+    size_t                                               deck_a_history_filled_ = 0;
+    std::vector<float>                                   fx_capture_scratch_;
+    bool                                                 pending_deck_a_capture_ = false;
+    float                                                prev_transition_p_      = 0.0f;
 
     std::unique_ptr<RubberBand::RubberBandStretcher>     stretcher_b_;
     std::unique_ptr<RubberBand::RubberBandStretcher>     stretcher_a_glide_;

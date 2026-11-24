@@ -623,7 +623,9 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
     preload_inflight_filepath.clear();
     pending_shuffle_next_pos    = -1;
     standard_crossfade_sec      = 0.0f;
+    autodj_allow_fx_transitions = true;
     autodj_planner.set_music_square_bias(music_square_bias);
+    autodj_planner.set_allow_fx_transitions(autodj_allow_fx_transitions);
 
     vu_rms_left = vu_rms_right = 0.0f;
     vu_peak_left = vu_peak_right = 0.0f;
@@ -856,7 +858,7 @@ void UiState::reload_from_database() {
     for (const auto& t : all_tracks) {
         if (!t.in_library) continue;
         lib_cnt++;
-        if (t.is_mir_fresh()) mir_done++;
+        if (t.is_mir_playable()) mir_done++;
     }
 
     char msg[192];

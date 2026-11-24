@@ -282,28 +282,28 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 16 (`v0.9.0`): Expanded Classical DSP AutoDJ Transition Engine (`T5`–`T10`)
-- [ ] **1. MIR v5 Stereo-Width & Percussive-Density Features (`src/autodj/autodj_types.h`, `src/autodj/indexer.*`, `src/db/database.*`)**:
-  - [ ] Bump `kCurrentMirVersion` from `4` to `5` while preserving Phase 9's non-forcing upgrade policy (`v4` tracks remain playable with `T1`–`T4` + `T6`–`T8`; `[Analyze MIR]` upgrades selected Mix Pool tracks to `v5`).
-  - [ ] Extract and persist per-cue `side_mid_ratio` ($\text{RMS}(S)/\text{RMS}(M)$ stereo width ratio) and `onset_density` (normalized percussive/transient density in `[0, 1]`) in `CuePoint` and `autodj_cues` (with automatic `ALTER TABLE` migration and safe defaults).
-- [ ] **2. New Classical DSP Transition Primitives (`src/dsp/dsp_primitives.*`, `src/autodj/mixer.*`)**:
-  - [ ] **Mid-Side Matrix & Mid HPF (`xcm_ms_carve_t`)**: Stereo $L/R \leftrightarrow M/S$ matrix with sweeping high-pass filter on the Mid channel and independent Mid/Side gain envelopes.
-  - [ ] **Schroeder / Freeverb Stereo Reverb & Stereo Widener (`xcm_freeverb_t`)**: Deterministic stereo reverb (parallel comb + series allpass banks, `3–5 s` tunable decay) paired with a sweeping resonant HPF (`20 Hz -> 2 kHz`) and stereo width ramp.
-  - [ ] **Variable-Rate 4-Point Hermite Resampling Buffer Reader**: Captures a `0.5–1.5 s` Deck A transition buffer for smooth variable-rate deceleration (`1.0x -> 0.0x` + LPF sweep) and reverse spin (`-1.0x -> -4.0x` + rapid fade-out).
-  - [ ] **Windowed Micro-Loop Riser Engine**: Zero-crossing-snapped 1-beat slice with `2–5 ms` Hann crossfade window, exponential loop-length halving (`1 -> 1/2 -> 1/4 -> 1/8 -> 1/16` beat), subtle pitch-rise (`+1..+4` semitones), and HPF sweep.
-  - [ ] **Sidechain Transient Envelope Follower & VCA Gate (`xcm_transient_gate_t`)**: `1–4 kHz` band-pass filter + fast-attack/release envelope follower on Deck A ducking Deck A and gating Deck B rhythmically on percussive hits.
-- [ ] **3. Transition Strategy Refinement & `T5`–`T10` Templates (`src/autodj/autodj_types.h`, `src/autodj/mixer.*`)**:
-  - [ ] Refine **`T1` (`Phrase Blend + Bass Swap`)** with sharper phrase-downbeat low-end hand-off (incoming low band muted prior to exact downbeat swap).
-  - [ ] Implement **`T5`: Mid-Side (M/S) Center-Channel Carving** (`TRANS_T5_MS_CENTER_CARVE`) for vocal Track A outro $\rightarrow$ wide-stereo Track B intro.
-  - [ ] Implement **`T6`: Wash-Out / Reverb-Tail Drop** (`TRANS_T6_WASHOUT_REVERB_DROP`) for large BPM deltas (`> 6%`) or high-impact Track B downbeat intros.
-  - [ ] Implement **`T7`: Vinyl Brake Cut** (`TRANS_T7_VINYL_BRAKE_CUT`) for dramatic tempo/genre shifts (`> 10%`) via quadratic turntable deceleration (`1.0x -> 0.0x`).
-  - [ ] Implement **`T8`: Backspin Cut** (`TRANS_T8_BACKSPIN_CUT`) for high-energy peak-to-drop cuts via reverse spin acceleration (`-1.0x -> -4.0x`) straight into Track B's first kick.
-  - [ ] Implement **`T9`: Micro-Loop Buildup ("Riser" Roll)** (`TRANS_T9_MICRO_LOOP_RISER`) for percussive Track A outros $\rightarrow$ strong Track B drops with short intros.
-  - [ ] Implement **`T10`: Transient-Gated Crossfade ("Rhythmic Chop")** (`TRANS_T10_TRANSIENT_CHOP`) for tight BPM matches (`0–3%`) with high rhythmic contrast between minimal Track A and busy Track B.
-- [ ] **4. Expanded Decision Matrix, Arousal/FX Gating & `[AutoDJ]` UI (`src/autodj/planner.*`, `src/ui/panels/autodj_panel.cpp`, `src/db/database.*`)**:
-  - [ ] Upgrade `AutoDjPlanner::evaluate_cue_pair` decision matrix to choose deterministically across `T1`–`T10` using BPM delta, Camelot distance, vocal activity, `side_mid_ratio`, `onset_density`, section roles, and track arousal.
-  - [ ] Automatically gate high-energy FX transitions (`T7`, `T8`, `T9`, `T10`) by track energy/arousal so calm/ambient sets stay smooth, and add a persisted **"Allow FX Transitions"** toggle (`autodj_allow_fx_transitions` in `player_session`) in the `[AutoDJ]` panel.
-  - [ ] Display clean musical template labels and live DSP activity indicators (Reverb Wash, M/S Carve, Brake/Backspin speed, Micro-Loop subdivision `1/1..1/16`, Transient Gate level) in `[AutoDJ]`.
-- [ ] **Release `v0.9.0` Checkpoint**: Add comprehensive DSP & planner verification tests for `T5`–`T10`, MIR `v5` extraction, `v4` compatibility, and FX toggle gating in `tests/test_autodj.cpp`; bump `version.hpp` to `v0.9.0`, merge `develop` $\rightarrow$ `main`, and tag `v0.9.0`.
+- [x] **1. MIR v5 Stereo-Width & Percussive-Density Features (`src/autodj/autodj_types.h`, `src/autodj/indexer.*`, `src/db/database.*`)**:
+  - [x] Bump `kCurrentMirVersion` from `4` to `5` while preserving Phase 9's non-forcing upgrade policy (`v4` tracks remain playable with `T1`–`T4` + `T6`–`T8`; `[Analyze MIR]` upgrades selected Mix Pool tracks to `v5`).
+  - [x] Extract and persist per-cue `side_mid_ratio` ($\text{RMS}(S)/\text{RMS}(M)$ stereo width ratio) and `onset_density` (normalized percussive/transient density in `[0, 1]`) in `CuePoint` and `autodj_cues` (with automatic `ALTER TABLE` migration and safe defaults).
+- [x] **2. New Classical DSP Transition Primitives (`src/dsp/dsp_primitives.*`, `src/autodj/mixer.*`)**:
+  - [x] **Mid-Side Matrix & Mid HPF (`xcm_ms_carve_t`)**: Stereo $L/R \leftrightarrow M/S$ matrix with sweeping high-pass filter on the Mid channel and independent Mid/Side gain envelopes.
+  - [x] **Schroeder / Freeverb Stereo Reverb & Stereo Widener (`xcm_freeverb_t`)**: Deterministic stereo reverb (parallel comb + series allpass banks, `3–5 s` tunable decay) paired with a sweeping resonant HPF (`20 Hz -> 2 kHz`) and stereo width ramp.
+  - [x] **Variable-Rate 4-Point Hermite Resampling Buffer Reader**: Captures a `0.5–1.5 s` Deck A transition buffer for smooth variable-rate deceleration (`1.0x -> 0.0x` + LPF sweep) and reverse spin (`-1.0x -> -4.0x` + rapid fade-out).
+  - [x] **Windowed Micro-Loop Riser Engine**: Zero-crossing-snapped 1-beat slice with `2–5 ms` Hann crossfade window, exponential loop-length halving (`1 -> 1/2 -> 1/4 -> 1/8 -> 1/16` beat), subtle pitch-rise (`+1..+4` semitones), and HPF sweep.
+  - [x] **Sidechain Transient Envelope Follower & VCA Gate (`xcm_transient_gate_t`)**: `1–4 kHz` band-pass filter + fast-attack/release envelope follower on Deck A ducking Deck A and gating Deck B rhythmically on percussive hits.
+- [x] **3. Transition Strategy Refinement & `T5`–`T10` Templates (`src/autodj/autodj_types.h`, `src/autodj/mixer.*`)**:
+  - [x] Refine **`T1` (`Phrase Blend + Bass Swap`)** with sharper phrase-downbeat low-end hand-off (incoming low band muted prior to exact downbeat swap).
+  - [x] Implement **`T5`: Mid-Side (M/S) Center-Channel Carving** (`TRANS_T5_MS_CENTER_CARVE`) for vocal Track A outro $\rightarrow$ wide-stereo Track B intro.
+  - [x] Implement **`T6`: Wash-Out / Reverb-Tail Drop** (`TRANS_T6_WASHOUT_REVERB_DROP`) for large BPM deltas (`> 6%`) or high-impact Track B downbeat intros.
+  - [x] Implement **`T7`: Vinyl Brake Cut** (`TRANS_T7_VINYL_BRAKE_CUT`) for dramatic tempo/genre shifts (`> 10%`) via quadratic turntable deceleration (`1.0x -> 0.0x`).
+  - [x] Implement **`T8`: Backspin Cut** (`TRANS_T8_BACKSPIN_CUT`) for high-energy peak-to-drop cuts via reverse spin acceleration (`-1.0x -> -4.0x`) straight into Track B's first kick.
+  - [x] Implement **`T9`: Micro-Loop Buildup ("Riser" Roll)** (`TRANS_T9_MICRO_LOOP_RISER`) for percussive Track A outros $\rightarrow$ strong Track B drops with short intros.
+  - [x] Implement **`T10`: Transient-Gated Crossfade ("Rhythmic Chop")** (`TRANS_T10_TRANSIENT_CHOP`) for tight BPM matches (`0–3%`) with high rhythmic contrast between minimal Track A and busy Track B.
+- [x] **4. Expanded Decision Matrix, Arousal/FX Gating & `[AutoDJ]` UI (`src/autodj/planner.*`, `src/ui/panels/autodj_panel.cpp`, `src/db/database.*`)**:
+  - [x] Upgrade `AutoDjPlanner::evaluate_cue_pair` decision matrix to choose deterministically across `T1`–`T10` using BPM delta, Camelot distance, vocal activity, `side_mid_ratio`, `onset_density`, section roles, and track arousal.
+  - [x] Automatically gate high-energy FX transitions (`T7`, `T8`, `T9`, `T10`) by track energy/arousal so calm/ambient sets stay smooth, and add a persisted **"Allow FX Transitions"** toggle (`autodj_allow_fx_transitions` in `player_session`) in the `[AutoDJ]` panel.
+  - [x] Display clean musical template labels and live DSP activity indicators (Reverb Wash, M/S Carve, Brake/Backspin speed, Micro-Loop subdivision `1/1..1/16`, Transient Gate level) in `[AutoDJ]`.
+- [x] **Release `v0.9.0` Checkpoint**: Add comprehensive DSP & planner verification tests for `T5`–`T10`, MIR `v5` extraction, `v4` compatibility, and FX toggle gating in `tests/test_autodj.cpp`; bump `version.hpp` to `v0.9.0`, merge `develop` $\rightarrow$ `main`, and tag `v0.9.0`.
 
 ---
 

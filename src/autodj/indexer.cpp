@@ -608,6 +608,8 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
     // -------------------------------------------------------------------------
     // 4.1.2 ODF Local Mean Normalization & 4/4 Metrical Comb Tempo Estimator
     // -------------------------------------------------------------------------
+    std::vector<float> odf_local_mean(num_stft_frames, 0.0f);
+    std::vector<float> odf_raw_excess(num_stft_frames, 0.0f);
     std::vector<float> odf_norm(num_stft_frames, 0.0f);
     std::vector<float> odf_zero_mean(num_stft_frames, 0.0f);
     {
@@ -621,6 +623,8 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
             for (size_t j = lo; j <= hi; ++j) sum += odf[j];
             float local_mean = sum / static_cast<float>(hi - lo + 1);
             float v = std::max(0.0f, odf[i] - local_mean);
+            odf_local_mean[i] = local_mean;
+            odf_raw_excess[i] = v;
             odf_norm[i] = v;
             if (v > max_val) max_val = v;
         }
@@ -1282,6 +1286,67 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
             ? std::clamp(static_cast<float>(vocal_active_frames) / static_cast<float>(vocal_total_frames), 0.0f, 1.0f)
             : 0.0f;
         total_vocal_accum += cue.vocal_activity;
+
+        // Phase 16 (MIR v5): Per-cue stereo width ratio RMS(S) / RMS(M)
+        {
+            const size_t s_start = std::min(num_frames, f_start * static_cast<size_t>(kHopSize));
+            const size_t s_end   = std::min(num_frames, f_end * static_cast<size_t>(kHopSize) +
+                                                        static_cast<size_t>(kStftSize));
+            double mid_sq_sum  = 0.0;
+            double side_sq_sum = 0.0;
+            for (size_t s = s_start; s < s_end; ++s) {
+                const double mv = static_cast<double>(mid_pcm[s]);
+                const double sv = static_cast<double>(side_pcm[s]);
+                mid_sq_sum  += mv * mv;
+                side_sq_sum += sv * sv;
+            }
+            const size_t s_cnt = std::max<size_t>(1, s_end - s_start);
+            const double rms_m = std::sqrt(mid_sq_sum  / static_cast<double>(s_cnt));
+            const double rms_s = std::sqrt(side_sq_sum / static_cast<double>(s_cnt));
+            if (rms_m > 1e-6) {
+                cue.side_mid_ratio = std::clamp(static_cast<float>(rms_s / rms_m), 0.0f, 4.0f);
+            } else if (rms_s > 1e-6) {
+                cue.side_mid_ratio = 4.0f;
+            } else {
+                cue.side_mid_ratio = 0.0f;
+            }
+        }
+
+        // Phase 16 (MIR v5): Per-cue normalized percussive transient density in [0.0, 1.0]
+        // Uses adaptive relative prominence + absolute flux floor + 70 ms refractory window
+        // so steady tonal chords/pads stay near 0 while percussive drums/breaks score high.
+        {
+            constexpr size_t kRefractoryFrames = 6; // ~70 ms @ 86.13 Hz STFT rate
+            int cue_peaks = 0;
+            size_t last_peak_f = 0;
+            bool has_last_peak = false;
+            double raw_excess_sum = 0.0;
+            const size_t f_span = std::max<size_t>(1, f_end - f_start);
+            for (size_t f = f_start; f < f_end; ++f) {
+                const float raw_ex = odf_raw_excess[f];
+                const float peak_thresh = std::max(0.14f, 0.45f * odf_local_mean[f]);
+                if (raw_ex > 0.08f) {
+                    raw_excess_sum += static_cast<double>(raw_ex - 0.08f);
+                }
+                if (f > 0 && f + 1 < num_stft_frames &&
+                    raw_ex > peak_thresh &&
+                    odf_norm[f] > 0.16f &&
+                    odf_norm[f] >= odf_norm[f - 1] &&
+                    odf_norm[f] > odf_norm[f + 1] &&
+                    (!has_last_peak || (f - last_peak_f) >= kRefractoryFrames)) {
+                    cue_peaks++;
+                    last_peak_f   = f;
+                    has_last_peak = true;
+                }
+            }
+            const double cue_dur_sec    = std::max(0.25, static_cast<double>(f_span) / kFrameRateHz);
+            const float peaks_per_sec   = static_cast<float>(cue_peaks) / static_cast<float>(cue_dur_sec);
+            const float mean_raw_excess = static_cast<float>(raw_excess_sum / static_cast<double>(f_span));
+            cue.onset_density = std::clamp(
+                0.70f * std::clamp(peaks_per_sec / 5.5f, 0.0f, 1.0f) +
+                0.30f * std::clamp(mean_raw_excess / 0.35f, 0.0f, 1.0f),
+                0.0f, 1.0f);
+        }
 
         out_analysis.cues.push_back(cue);
     }

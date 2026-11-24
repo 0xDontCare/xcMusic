@@ -105,11 +105,12 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
             continue;
         }
 
-        // Strictly require completed, up-to-date MIR analysis with real extracted cues
+        // Strictly require completed playable MIR analysis with real extracted cues
+        // (v4 remains playable with T1-T4 + T6-T8; v5 unlocks T5, T9, T10)
         auto it = mir_map.find(r.track_id);
         if (it == mir_map.end()) continue;
         const MirTrackAnalysis& mir = it->second;
-        if (mir.status != 1 || mir.mir_version < kCurrentMirVersion || mir.cues.empty()) {
+        if (mir.status != 1 || mir.mir_version < kMinPlayableMirVersion || mir.cues.empty()) {
             continue;
         }
 
@@ -458,20 +459,110 @@ CuePairEvaluation AutoDjPlanner::evaluate_cue_pair(const PlannerTrackNode& track
         }
     }
 
-    // Section 6.1 Transition Strategy Selector (Decision Matrix T1 - T4)
+    // Phase 16 Expanded Classical DSP Transition Strategy Selector (T1 - T10)
     const bool fast_tempo = (track_a.nominal_bpm >= 138.0f);
-    const bool vocal_clash_escape = (c_out.type == SEC_DROP &&
-                                     c_out.vocal_activity > 0.80f &&
-                                     c_in.vocal_activity > 0.80f);
-    const bool drop_turnaround    = ((step_index % 5 == 4) && ev.delta_bpm_rel > 0.022f);
+    const bool has_v5_a   = (track_a.mir_version >= kCurrentMirVersion);
+    const bool has_v5_b   = (track_b.mir_version >= kCurrentMirVersion);
 
-    if (ev.delta_bpm_rel > 0.055f || ev.d_key >= 1.2f || vocal_clash_escape || drop_turnaround) {
+    // Automatic energy/arousal gating for high-energy FX transitions (T7, T8, T9, T10):
+    // Calm/ambient sessions always stay smooth even when "Allow FX Transitions" is enabled.
+    const float pair_arousal = 0.5f * (track_a.arousal + track_b.arousal);
+    const float pair_energy  = 0.5f * (track_a.global_energy + track_b.global_energy);
+    const bool  fx_energy_ok = (track_a.arousal >= 0.55f || pair_arousal >= 0.58f) &&
+                               (pair_energy >= 0.45f) &&
+                               (track_a.arousal >= 0.42f && track_b.arousal >= 0.40f);
+    const bool  fx_allowed   = allow_fx_transitions_ && fx_energy_ok;
+
+    const float e_out        = c_out.rms_low + c_out.rms_mid;
+    const float e_in         = c_in.rms_low  + c_in.rms_mid;
+    const bool  high_impact_b = (c_in.type == SEC_DROP) ||
+                                (e_in > std::max(0.28f, e_out * 1.15f)) ||
+                                (c_in.vocal_activity > 0.65f && c_in.phrase_length_bars <= 4);
+    const bool  vocal_clash_escape = (c_out.type == SEC_DROP &&
+                                      c_out.vocal_activity > 0.80f &&
+                                      c_in.vocal_activity > 0.80f);
+    const bool  drop_turnaround    = ((step_index % 5 == 4) && ev.delta_bpm_rel > 0.022f);
+
+    if (ev.delta_bpm_rel > 0.10f) {
+        // Branch 1: Dramatic tempo/genre jump (> 10%)
+        if (fx_allowed) {
+            if ((track_a.arousal >= 0.72f || c_out.type == SEC_DROP) &&
+                (c_in.rms_low >= 0.30f || high_impact_b)) {
+                ev.template_id  = TRANS_T8_BACKSPIN_CUT;
+                ev.overlap_bars = fast_tempo ? 2 : 1;
+            } else {
+                ev.template_id  = TRANS_T7_VINYL_BRAKE_CUT;
+                ev.overlap_bars = 2;
+            }
+        } else {
+            ev.template_id  = TRANS_T6_WASHOUT_REVERB_DROP;
+            ev.overlap_bars = fast_tempo ? 8 : 4;
+        }
+        ev.semitone_shift = 0;
+    } else if (ev.delta_bpm_rel > 0.06f) {
+        // Branch 2: Large BPM delta (> 6% .. 10%) -> atmospheric Wash-Out Reverb Drop (or Dub Echo on key clash)
+        if (ev.d_key < 1.2f || high_impact_b) {
+            ev.template_id  = TRANS_T6_WASHOUT_REVERB_DROP;
+            ev.overlap_bars = fast_tempo ? 8 : 4;
+        } else {
+            ev.template_id  = TRANS_T4_DUB_ECHO_FREEZE_OUT;
+            ev.overlap_bars = fast_tempo ? 8 : 4;
+        }
+        ev.semitone_shift = 0;
+    } else if (ev.delta_bpm_rel > 0.055f || ev.d_key >= 1.2f || vocal_clash_escape) {
+        // Branch 3: Harmonic or severe vocal clash escape
+        if (ev.d_key < 1.2f && !vocal_clash_escape && high_impact_b) {
+            ev.template_id  = TRANS_T6_WASHOUT_REVERB_DROP;
+            ev.overlap_bars = fast_tempo ? 8 : 4;
+        } else {
+            ev.template_id  = TRANS_T4_DUB_ECHO_FREEZE_OUT;
+            ev.overlap_bars = fast_tempo ? 8 : 4;
+        }
+        ev.semitone_shift = 0;
+    } else if (ev.delta_bpm_rel <= 0.055f && ev.semitone_shift != 0) {
+        // Branch 4: +-1 semitone Camelot transposition
+        ev.template_id  = TRANS_T3_HARMONIC_PITCH_BRIDGE;
+        ev.overlap_bars = fast_tempo ? 16 : 8;
+    } else if (has_v5_b &&
+               ev.delta_bpm_rel <= 0.04f &&
+               c_out.vocal_activity >= 0.45f &&
+               c_in.side_mid_ratio >= 0.45f &&
+               c_in.vocal_activity <= 0.55f) {
+        // Branch 5 (MIR v5): Vocal Track A outro -> Wide-stereo Track B intro (M/S Center Carve)
+        ev.template_id    = TRANS_T5_MS_CENTER_CARVE;
+        ev.overlap_bars   = fast_tempo ? 16 : 8;
+        ev.semitone_shift = 0;
+    } else if (fx_allowed &&
+               has_v5_a &&
+               ev.delta_bpm_rel <= 0.055f &&
+               c_out.onset_density >= 0.55f &&
+               c_in.phrase_length_bars <= 4 &&
+               (high_impact_b || c_in.rms_low >= 0.30f)) {
+        // Branch 6 (MIR v5, FX): Percussive Track A outro -> Short strong Track B drop (Micro-Loop Riser)
+        ev.template_id    = TRANS_T9_MICRO_LOOP_RISER;
+        ev.overlap_bars   = 4;
+        ev.semitone_shift = 0;
+    } else if (fx_allowed &&
+               has_v5_a &&
+               has_v5_b &&
+               ev.delta_bpm_rel <= 0.03f &&
+               c_out.onset_density <= 0.35f &&
+               c_in.onset_density >= 0.60f &&
+               (c_in.onset_density - c_out.onset_density) >= 0.30f) {
+        // Branch 7 (MIR v5, FX): Tight BPM match with minimal Track A -> busy Track B (Rhythmic Chop)
+        ev.template_id    = TRANS_T10_TRANSIENT_CHOP;
+        ev.overlap_bars   = fast_tempo ? 16 : 8;
+        ev.semitone_shift = 0;
+    } else if (c_in.phrase_length_bars <= 4 &&
+               (c_in.type == SEC_DROP || (c_in.vocal_activity > 0.65f && c_out.vocal_activity > 0.35f))) {
+        // Branch 8: High-impact drop/vocal hook Track B entry with minimal intro
+        ev.template_id    = TRANS_T6_WASHOUT_REVERB_DROP;
+        ev.overlap_bars   = fast_tempo ? 8 : 4;
+        ev.semitone_shift = 0;
+    } else if (drop_turnaround) {
         ev.template_id    = TRANS_T4_DUB_ECHO_FREEZE_OUT;
         ev.overlap_bars   = fast_tempo ? 8 : 4;
         ev.semitone_shift = 0;
-    } else if (ev.delta_bpm_rel <= 0.055f && ev.semitone_shift != 0) {
-        ev.template_id    = TRANS_T3_HARMONIC_PITCH_BRIDGE;
-        ev.overlap_bars   = fast_tempo ? 16 : 8;
     } else if (ev.delta_bpm_rel <= 0.045f &&
                (c_in.phrase_length_bars < 8 || (c_in.type == SEC_INTRO && (step_index % 3 == 1)))) {
         ev.template_id    = TRANS_T2_INTRO_BEAT_LOOP_ROLL;
@@ -520,7 +611,9 @@ CuePairEvaluation AutoDjPlanner::select_best_cue_pair(const PlannerTrackNode& tr
 
     for (const auto& c : track_b.cues) {
         double rel_b = c.timestamp_sec / dur_b;
-        if (is_in_cue_role(c.type) && (dur_b < 60.0 || (rel_b <= 0.22 && c.timestamp_sec <= 42.0))) {
+        const bool early_drop = (c.type == SEC_DROP && rel_b <= 0.18 && c.timestamp_sec <= 36.0);
+        if ((is_in_cue_role(c.type) || early_drop) &&
+            (dur_b < 60.0 || (rel_b <= 0.22 && c.timestamp_sec <= 42.0))) {
             in_candidates.push_back(&c);
         }
     }
@@ -866,12 +959,30 @@ const PlannerTrackNode* AutoDjPlanner::find_node(uint64_t track_id) const noexce
     return &graph_->nodes[it->second];
 }
 
+bool AutoDjPlanner::is_fx_template(TransitionTemplateId id) noexcept {
+    switch (id) {
+        case TRANS_T7_VINYL_BRAKE_CUT:
+        case TRANS_T8_BACKSPIN_CUT:
+        case TRANS_T9_MICRO_LOOP_RISER:
+        case TRANS_T10_TRANSIENT_CHOP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 const char* AutoDjPlanner::template_short_name(TransitionTemplateId id) noexcept {
     switch (id) {
         case TRANS_T1_PHRASE_BLEND_BASS_SWAP: return "T1: Phrase Blend + Bass Swap";
         case TRANS_T2_INTRO_BEAT_LOOP_ROLL:   return "T2: Intro Beat-Loop Roll-In";
         case TRANS_T3_HARMONIC_PITCH_BRIDGE:  return "T3: Harmonic Pitch Bridge";
         case TRANS_T4_DUB_ECHO_FREEZE_OUT:    return "T4: Dub Echo Freeze-Out";
+        case TRANS_T5_MS_CENTER_CARVE:        return "T5: M/S Center-Channel Carve";
+        case TRANS_T6_WASHOUT_REVERB_DROP:    return "T6: Wash-Out Reverb Drop";
+        case TRANS_T7_VINYL_BRAKE_CUT:        return "T7: Vinyl Brake Cut";
+        case TRANS_T8_BACKSPIN_CUT:           return "T8: Backspin Cut";
+        case TRANS_T9_MICRO_LOOP_RISER:       return "T9: Micro-Loop Riser Roll";
+        case TRANS_T10_TRANSIENT_CHOP:        return "T10: Transient-Gated Chop";
         default:                              return "T1: Phrase Blend";
     }
 }
@@ -882,6 +993,12 @@ const char* AutoDjPlanner::template_musical_name(TransitionTemplateId id) noexce
         case TRANS_T2_INTRO_BEAT_LOOP_ROLL:   return "Beat-Loop Roll-In";
         case TRANS_T3_HARMONIC_PITCH_BRIDGE:  return "Harmonic Pitch Bridge";
         case TRANS_T4_DUB_ECHO_FREEZE_OUT:    return "Dub Echo Freeze";
+        case TRANS_T5_MS_CENTER_CARVE:        return "M/S Center Carve";
+        case TRANS_T6_WASHOUT_REVERB_DROP:    return "Wash-Out Drop";
+        case TRANS_T7_VINYL_BRAKE_CUT:        return "Vinyl Brake";
+        case TRANS_T8_BACKSPIN_CUT:           return "Backspin Cut";
+        case TRANS_T9_MICRO_LOOP_RISER:       return "Micro-Loop Riser";
+        case TRANS_T10_TRANSIENT_CHOP:        return "Rhythmic Chop";
         default:                              return "Phrase Blend";
     }
 }

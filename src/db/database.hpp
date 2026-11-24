@@ -63,9 +63,12 @@ struct DbTableLayout {
     static bool deserialize(const std::string& text, DbTableLayout& out_layout);
 };
 
-// Current MIR analysis schema/feature version (v4: multi-band waveform_blob + continuous arousal/valence)
-inline constexpr int    kCurrentMirVersion = 4;
-inline constexpr size_t kMirWaveformBins   = 160; // 160 temporal bins x 3 bands (Low, Mid, High) = 480 bytes
+// Minimum MIR schema version playable by AutoDJ (v4: waveforms + arousal/valence;
+// v4 tracks remain playable with T1-T4 + T6-T8 while [Analyze MIR] upgrades to v5)
+inline constexpr int    kMinPlayableMirVersion = 4;
+// Current MIR analysis schema/feature version (v5: per-cue side_mid_ratio + onset_density for T5/T9/T10)
+inline constexpr int    kCurrentMirVersion     = 5;
+inline constexpr size_t kMirWaveformBins       = 160; // 160 temporal bins x 3 bands (Low, Mid, High) = 480 bytes
 
 struct MirTrackAnalysis {
     uint64_t              track_id       = 0;
@@ -198,6 +201,7 @@ struct DbSessionState {
     std::string                      artists_table_layout;     // Serialized DbTableLayout for Local Media Artists
     std::string                      albums_table_layout;      // Serialized DbTableLayout for Local Media Albums
     int                              autodj_source_idx       = 0;     // 0=Current Queue, 1=Entire Library, 2=Active Filter View
+    bool                             autodj_allow_fx_transitions = true; // Phase 16: allow T7-T10 FX strategies (auto-gated by arousal)
     float                            music_square_valence    = 0.50f; // [0.0, 1.0] Passionate <-> Joyful
     float                            music_square_arousal    = 0.50f; // [0.0, 1.0] Calm <-> Exciting
     float                            music_square_sharpness  = 0.35f; // [0.0, 1.0] Bias sharpness

@@ -387,7 +387,9 @@ bool DatabaseManager::initialize_schema() {
             rms_mid         REAL NOT NULL,
             rms_high        REAL NOT NULL,
             vocal_prob      REAL NOT NULL,
-            mfcc_blob       BLOB NOT NULL
+            mfcc_blob       BLOB NOT NULL,
+            side_mid_ratio  REAL NOT NULL DEFAULT 0.0,
+            onset_density   REAL NOT NULL DEFAULT 0.0
         );
 
         CREATE INDEX IF NOT EXISTS idx_autodj_cues_track ON autodj_cues(track_id);
@@ -461,7 +463,8 @@ bool DatabaseManager::initialize_schema() {
             aero_glass_opacity     REAL NOT NULL DEFAULT 0.62,
             music_square_enabled   INTEGER NOT NULL DEFAULT 0,
             standard_crossfade_sec REAL NOT NULL DEFAULT 0.0,
-            active_theme_key       TEXT NOT NULL DEFAULT ''
+            active_theme_key       TEXT NOT NULL DEFAULT '',
+            autodj_allow_fx_transitions INTEGER NOT NULL DEFAULT 1
         );
 
         CREATE TABLE IF NOT EXISTS session_queue (
@@ -545,8 +548,14 @@ bool DatabaseManager::initialize_schema() {
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN active_theme_key TEXT NOT NULL DEFAULT '';",
                  nullptr, nullptr, nullptr);
-    // Note (Phase 9): Never force automatic MIR re-analysis on mir_version bumps;
-    // per-track mir_version freshness is tracked and gated per selected Mix Pool subset.
+    sqlite3_exec(db_, "ALTER TABLE autodj_cues ADD COLUMN side_mid_ratio REAL NOT NULL DEFAULT 0.0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE autodj_cues ADD COLUMN onset_density REAL NOT NULL DEFAULT 0.0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN autodj_allow_fx_transitions INTEGER NOT NULL DEFAULT 1;",
+                 nullptr, nullptr, nullptr);
+    // Note (Phase 9 / Phase 16): Never force automatic MIR re-analysis on mir_version bumps;
+    // v4 tracks remain playable with T1-T4 + T6-T8 while [Analyze MIR] upgrades selected pools to v5.
     return true;
 }
 
@@ -1332,8 +1341,9 @@ bool DatabaseManager::save_mir_analysis_batch(const std::vector<MirTrackAnalysis
     static constexpr const char* kInsertCueSql = R"SQL(
         INSERT INTO autodj_cues (
             track_id, section_type, beat_index, timestamp_sec, phrase_bars,
-            camelot_key, rms_low, rms_mid, rms_high, vocal_prob, mfcc_blob
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);
+            camelot_key, rms_low, rms_mid, rms_high, vocal_prob, mfcc_blob,
+            side_mid_ratio, onset_density
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);
     )SQL";
 
     sqlite3_stmt* stmt_ana = nullptr;
@@ -1411,6 +1421,8 @@ bool DatabaseManager::save_mir_analysis_batch(const std::vector<MirTrackAnalysis
             sqlite3_bind_double(stmt_cue,10, static_cast<double>(std::clamp(c.vocal_activity, 0.0f, 1.0f)));
             sqlite3_bind_blob(stmt_cue,  11, c.mfcc_mean,
                               static_cast<int>(sizeof(c.mfcc_mean)), SQLITE_TRANSIENT);
+            sqlite3_bind_double(stmt_cue,12, static_cast<double>(std::clamp(c.side_mid_ratio, 0.0f, 4.0f)));
+            sqlite3_bind_double(stmt_cue,13, static_cast<double>(std::clamp(c.onset_density, 0.0f, 1.0f)));
             sqlite3_step(stmt_cue);
         }
     }
@@ -1498,7 +1510,8 @@ bool DatabaseManager::load_mir_analysis(uint64_t track_id, MirTrackAnalysis& out
 
     static constexpr const char* kSelectCuesSql = R"SQL(
         SELECT section_type, beat_index, timestamp_sec, phrase_bars, camelot_key,
-               rms_low, rms_mid, rms_high, vocal_prob, mfcc_blob
+               rms_low, rms_mid, rms_high, vocal_prob, mfcc_blob,
+               COALESCE(side_mid_ratio, 0.0), COALESCE(onset_density, 0.0)
         FROM autodj_cues
         WHERE track_id = ?1
         ORDER BY timestamp_sec ASC, cue_id ASC;
@@ -1524,6 +1537,8 @@ bool DatabaseManager::load_mir_analysis(uint64_t track_id, MirTrackAnalysis& out
             if (mfcc_ptr && mfcc_bytes >= static_cast<int>(sizeof(c.mfcc_mean))) {
                 std::memcpy(c.mfcc_mean, mfcc_ptr, sizeof(c.mfcc_mean));
             }
+            c.side_mid_ratio     = static_cast<float>(std::clamp(sqlite3_column_double(cstmt, 10), 0.0, 4.0));
+            c.onset_density      = static_cast<float>(std::clamp(sqlite3_column_double(cstmt, 11), 0.0, 1.0));
             vocal_sum += c.vocal_activity;
             out_analysis.cues.push_back(c);
         }
@@ -1873,7 +1888,8 @@ bool DatabaseManager::save_session_state(const DbSessionState& state,
             tracks_table_layout, artists_table_layout, albums_table_layout,
             autodj_source_idx, music_square_valence, music_square_arousal, music_square_sharpness,
             full_vis_mode, aero_tint_preset, aero_glass_opacity,
-            music_square_enabled, standard_crossfade_sec, active_theme_key
+            music_square_enabled, standard_crossfade_sec, active_theme_key,
+            autodj_allow_fx_transitions
         ) VALUES (
             1,
             ?1, ?2, ?3,
@@ -1887,7 +1903,8 @@ bool DatabaseManager::save_session_state(const DbSessionState& state,
             ?31, ?32, ?33,
             ?34, ?35, ?36, ?37,
             ?38, ?39, ?40,
-            ?41, ?42, ?43
+            ?41, ?42, ?43,
+            ?44
         );
     )SQL";
 
@@ -1945,6 +1962,7 @@ bool DatabaseManager::save_session_state(const DbSessionState& state,
         sqlite3_bind_int(stmt,    41, state.music_square_enabled ? 1 : 0);
         sqlite3_bind_double(stmt, 42, static_cast<double>(state.standard_crossfade_sec));
         sqlite3_bind_text(stmt,   43, state.active_theme_key.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt,    44, state.autodj_allow_fx_transitions ? 1 : 0);
 
         ok = (sqlite3_step(stmt) == SQLITE_DONE);
         sqlite3_finalize(stmt);
@@ -2025,7 +2043,8 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
             COALESCE(aero_glass_opacity, 0.62),
             COALESCE(music_square_enabled, 0),
             COALESCE(standard_crossfade_sec, 0.0),
-            COALESCE(active_theme_key, '')
+            COALESCE(active_theme_key, ''),
+            COALESCE(autodj_allow_fx_transitions, 1)
         FROM player_session
         WHERE session_id = 1;
     )SQL";
@@ -2089,6 +2108,7 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
     out_state.music_square_enabled   = (sqlite3_column_int(stmt, 40) != 0);
     out_state.standard_crossfade_sec = static_cast<float>(sqlite3_column_double(stmt, 41));
     out_state.active_theme_key       = safe_column_text(stmt, 42);
+    out_state.autodj_allow_fx_transitions = (sqlite3_column_int(stmt, 43) != 0);
 
     sqlite3_finalize(stmt);
 

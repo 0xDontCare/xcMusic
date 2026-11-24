@@ -77,6 +77,7 @@ DbSessionState build_session_fields_snapshot(UiState& ui) {
     s.artists_table_layout   = ui.artists_table_layout.serialize();
     s.albums_table_layout    = ui.albums_table_layout.serialize();
     s.autodj_source_idx      = std::clamp(ui.autodj_source_idx, 0, 2);
+    s.autodj_allow_fx_transitions = ui.autodj_allow_fx_transitions;
     s.music_square_valence   = std::clamp(ui.music_square_bias.target_valence, 0.0f, 1.0f);
     s.music_square_arousal   = std::clamp(ui.music_square_bias.target_arousal, 0.0f, 1.0f);
     s.music_square_sharpness = std::clamp(ui.music_square_bias.sharpness,      0.0f, 1.0f);
@@ -131,6 +132,7 @@ uint64_t compute_session_fields_hash(const DbSessionState& s) {
     hash_str(st, s.artists_table_layout);
     hash_str(st, s.albums_table_layout);
     hash_pod(st, s.autodj_source_idx);
+    hash_pod(st, s.autodj_allow_fx_transitions);
     hash_pod(st, s.music_square_valence);
     hash_pod(st, s.music_square_arousal);
     hash_pod(st, s.music_square_sharpness);
@@ -278,6 +280,8 @@ void UiState::load_session_from_db() {
     close_to_tray          = s.close_to_tray;
     ui_scale_mode          = std::clamp(s.ui_scale_mode, 0, 5);
     autodj_source_idx      = std::clamp(s.autodj_source_idx, 0, 2);
+    autodj_allow_fx_transitions = s.autodj_allow_fx_transitions;
+    autodj_planner.set_allow_fx_transitions(autodj_allow_fx_transitions);
     music_square_bias.enabled        = s.music_square_enabled;
     music_square_bias.target_valence = std::clamp(s.music_square_valence,   0.0f, 1.0f);
     music_square_bias.target_arousal = std::clamp(s.music_square_arousal,   0.0f, 1.0f);
