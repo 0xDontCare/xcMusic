@@ -222,3 +222,51 @@ CREATE TABLE IF NOT EXISTS session_queue (
    - **Left Workspace (`1fr`)**: Mode switcher tabs (`[Media Library]`, `[AutoDJ]`, `[Visualizations]` with 6 classical DSP studio modes: Spectrum, Dual-Trace Stereo Oscilloscope, Circular Beat Visualizer, Stereo Vectorscope / Goniometer, Scrolling Waterfall Spectrogram, and Dual Stereo VU / Peak + Phase Correlation Bar, `[Browser / File Info]`).
      - In `[Media Library]`: Left Tree Navigation (`200px`: `Local Media`, `Playlists`, `Devices / Portables`, `History`, `[Library Actions / Manage]`) + Right Content Area (Search bar, dual Artist/Album filter panes at `42%` height, virtualized Track Table View, and bottom status/action bar).
    - **Right Docked Pane (`300px`, collapsible)**: Playlist Editor / Current Queue with `Ctrl+Click`/`Shift+Click` multi-selection, cached active playback if the playing/paused track is removed from the queue, persistent untracked external queue entries (stored in `session_queue` by `filepath` only), bottom dropdowns (`[+Add]` native `SDL_ShowOpenFileDialog` / `SDL_ShowOpenFolderDialog`, `[-Rem]`, `[Sel]`, `[Misc]` with `File Info & Path` + `Sort Queue` hover submenus), queue duration, `[List Opts]`, and a unified track right-click context menu shared across Local Media, Active Queue, Playlists, and History (including `Explore Item Folder` via `org.freedesktop.FileManager1` / `SDL_OpenURL`).
+
+---
+
+## 5. Planned Architecture Evolution (Phases 14–17 & Parallel Tracks)
+
+### 5.1 Build Targets, Real-Time Hardening & Deployment Paths (Phase 14 / `v0.8.0` & Phase 17 / `v1.0.0`)
+- **Single-Compilation Target Split**: Extract all non-entrypoint application sources into an internal `xcmusic_core` static library target. `xcMusic` links `xcmusic_core` + slim `src/main.cpp` with zero embedded test code; when `-DXCMUSIC_BUILD_TESTS=ON`, CMake additionally builds a standalone `xcMusic_tests` executable (`tests/*.cpp`) registered with `CTest`.
+- **Audio & DSP Concurrency Invariants**:
+  - Top Deck `[Options]` backend (`PipeWire` / `PulseAudio` / `ALSA Direct`) and buffer latency (`4..40 ms`) drive `ma_context_init` backend priority and `periodSizeInFrames` live inside `AudioEngine`.
+  - `master_eq_` parameters are published from the UI thread via atomic values / version counter and synced safely at DSP block boundaries on the DSP worker thread (eliminating unsynchronized cross-thread biquad coefficient writes).
+  - Clearing `master_ring_` uses an atomic `flush_requested_` flag consumed inside `ma_data_callback` so only the single consumer modifies `read_pos`.
+- **UI State Modularization & Dirty Persistence**: Split `src/ui/ui_state.cpp` into focused state modules (`core`, `search`, `queue`, `metadata`, `autodj`, `session`), track dirty bits separately for `player_session` vs `session_queue`, and move cover-art extraction, AutoDJ Beam Search, and Deck B preloading off the UI render thread.
+- **Storage & Portable Deployment**: Default `xcmusic.db` resolves to `$XDG_DATA_HOME/xcMusic/xcmusic.db` (`~/.local/share/xcMusic/xcmusic.db`) with `--portable` storing the database beside the binary. `scripts/package_linux.sh` produces a self-contained portable `.tar.gz` using `$ORIGIN/lib` RPATH bundling non-core shared libraries while excluding base libc/GL/Wayland/systemd system libraries.
+
+### 5.2 Relational Numeric Search & High-Res Album Art Viewer (Phase 15 / `v0.8.1`)
+- **Query Grammar**: Extend structured `?` clauses with comparison operators `=`, `<`, `<=`, `>`, `>=` (accepting both `?field=<val` and `?field<val` forms, chained with `&`) across all numeric fields (`year`, `track`, `disc`, `rating`, `bpm`, `length`/`duration`, `bitrate`, `playcount`, `filesize`, `samplerate`, `trackgain`, `albumgain`), strictly excluding unset `0` / `NULL` values on `<` / `<=`.
+- **Artwork Pipeline**: Replace nearest-neighbor `256×256` downsampling with quality area/bilinear resampling and expose a high-resolution texture path (up to native / `1600×1600` cap) for the interactive click-to-enlarge **Album Art Viewer** modal triggered from the Top Deck cover box and Metadata Editor artwork preview.
+
+### 5.3 Expanded Classical DSP AutoDJ Transition Engine (`T1`–`T10`, Phase 16 / `v0.9.0`)
+- **MIR Schema v5 (`autodj_cues` additions, backward-compatible with `v4`)**:
+  - `side_mid_ratio REAL NOT NULL DEFAULT 0.0` — phrase-window $\text{RMS}(S)/\text{RMS}(M)$ stereo width ratio.
+  - `onset_density REAL NOT NULL DEFAULT 0.0` — normalized `[0.0, 1.0]` percussive transient density (`1–4 kHz` & sub-bass flux).
+- **Zero-ML Transition Strategy Matrix**:
+
+| Template | Name | Best BPM Delta | Trigger Condition / Musical Profile | Primary Classical DSP Primitives |
+| :--- | :--- | :--- | :--- | :--- |
+| **`T1`** | Phrase Blend + Bass Swap | `0–4%` | Compatible tempo/key; refined downbeat-locked low-end hand-off | 3-band LR4 crossover (`200 Hz`, `3.5 kHz`) + RubberBand |
+| **`T2`** | Intro Beat-Loop Roll-In | `0–4.5%` | Short Track B intro phrase (`< 8` bars) | `BeatLooper` (5 ms Hann splice) + sweeping HPF (`800 -> 20 Hz`) |
+| **`T3`** | Harmonic Pitch Bridge | `0–5.5%` | `±1` semitone Camelot transposition | RubberBand pitch bridge + 4-bar post-transition glide |
+| **`T4`** | Dub Echo Freeze-Out | `> 5.5%` or key clash | Harmonic/vocal clash escape | 3/4-beat feedback delay + sweeping resonant HPF (`60 -> 1.2 kHz`) |
+| **`T5`** | Mid-Side Center-Channel Carving | `0–4%` | Vocal Track A outro $\rightarrow$ wide-stereo Track B intro (high `side_mid_ratio`) | $L/R \leftrightarrow M/S$ matrix + aggressive Deck B Mid HPF |
+| **`T6`** | Wash-Out / Reverb-Tail Drop | Any (`6%+` ideal) | Large BPM jump or high-impact Track B downbeat drop/hook | Resonant HPF (`20 Hz -> 2 kHz`) + Stereo Schroeder/Freeverb (`3–5 s`) + Stereo Widener |
+| **`T7`** *(FX)* | Vinyl Brake Cut | Any (`10%+` ideal) | Genre/tempo shift into stripped or fresh downbeat | 4-point Hermite variable-rate buffer reader (`1.0x -> 0.0x` quadratic + LPF) |
+| **`T8`** *(FX)* | Backspin Cut | Any (`10%+` ideal) | High-energy peak into abrupt kick downbeat | 4-point Hermite variable-rate buffer reader (`-1.0x -> -4.0x` reverse + fade-out) |
+| **`T9`** *(FX)* | Micro-Loop Buildup ("Riser" Roll) | `0–6%` | Repetitive percussive Track A outro (high `onset_density`) $\rightarrow$ immediate Track B drop | 1-beat Hann-windowed micro-looper halving `1 -> 1/16` + pitch-rise (`+1..+4` st) + HPF |
+| **`T10`** *(FX)* | Transient-Gated Chop | `0–3%` | High rhythmic contrast (minimal Track A $\rightarrow$ busy Track B) | `1–4 kHz` BPF + sidechain envelope follower ducking Deck A & VCA-gating Deck B |
+
+- **Mood & FX Gating**: High-energy FX strategies (`T7`–`T10`) require elevated track energy/arousal and respect a persisted `autodj_allow_fx_transitions` toggle so calm/ambient sessions remain smooth.
+
+### 5.4 Parallel Long-Term Tracks Architecture
+- **Track W (`feat/win7-port` — Windows 7 SP1 x64)**:
+  - Isolates Linux specifics into `src/platform/` (`platform_paths`, `platform_desktop`, `platform_glass`, `platform_fonts`).
+  - Uses `MinGW-w64` / `LLVM-MinGW` (`_WIN32_WINNT=0x0601`), `glad` OpenGL 3.3 Core loader, `miniaudio` WASAPI/DirectSound/WinMM, Win32 `Shell_NotifyIconW` + `WM_APPCOMMAND` + `ITaskbarList3`, native Windows 7 **DWM Aero Glass** (`DwmEnableBlurBehindWindow`), and mandatory UTF-8 $\leftrightarrow$ UTF-16 (`wchar_t*`) wrappers for all file/TagLib/codec I/O. Includes an early SDL3 Win7 compatibility gate with a clean windowing adapter fallback if needed.
+- **Track N1 (`feat/lan-mesh` — LAN Federation & Hybrid Mixing)**:
+  - Uses a custom versioned HTTPS/TLS `/xcmusic/v1/*` API + LAN peer discovery (mDNS/UDP beacon) and PIN/TOFU pairing to mirror remote library metadata and compact MIR descriptors (`autodj_analysis` / `autodj_cues`) into SQLite (`network_peers`, `remote_tracks`).
+  - Enforces RT audio safety via a background **HTTP Byte-Range Prefetch & LRU Cache (`RemoteTrackCache`)** feeding `TrackDecoder`, allowing local files and LAN-streamed tracks to be mixed seamlessly through the exact same Dual-Deck AutoDJ pipeline.
+- **Track N2 (`feat/wan-gateway` — Self-Hosted WAN Gateway & Android Companion)**:
+  - Promotes one LAN node (or headless `xcMusic --gateway` daemon) into an authenticated HTTPS gateway federating all LAN peers' libraries for internet access, offering `/xcmusic/v1/*` (full MIR/AutoDJ/sync), on-the-fly Opus transcoding for cellular networks, and an optional **OpenSubsonic (`/rest/*`)** compatibility layer alongside a dedicated native Android companion app (Kotlin / Jetpack Compose / Media3).

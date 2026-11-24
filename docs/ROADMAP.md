@@ -242,3 +242,128 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
   - [x] Add `[Calculate Track Gain]` and `[Calculate Album Gain]` actions (with live progress bar) inside the Metadata Editor `Credits & DJ / ReplayGain` tab for single and multi-track batch selections, populating `Track Gain (dB)` and `Album Gain (dB)` ready for `Save to Database`, `Write to File`, or `Save Both` (honoring all tracked vs untracked file rules).
   - [x] Verify immediate loudness sync in `AudioEngine` and standards-compliant `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` (and Opus `R128_*`) tag persistence via TagLib.
 - [x] **Release `v0.7.1` Checkpoint**: Bump `version.hpp` to `v0.7.1`, verify clean build + `--verify-init`, and merge `develop` $\rightarrow$ `main`.
+- [x] **Patch `v0.7.2` Checkpoint**: Enforce strict per-album EBU R128 grouping & sibling pooling across multi-album and partial-album ReplayGain selections; merge `develop` $\rightarrow$ `main` and tag `v0.7.2`.
+
+---
+
+## Phase 14 (`v0.8.0`): Test Suite Extraction, Core Architecture Hardening & Codebase Optimization
+- [ ] **1. Modular Test Suite Extraction & Build Hygiene (`tests/`, `CMakeLists.txt`, `src/main.cpp`, `scripts/build.sh`, `AGENTS.md`)**:
+  - [ ] Split shared application code into an internal static library target (`xcmusic_core`) linked by both `xcMusic` and the test binary so source files compile once.
+  - [ ] Add CMake option `-DXCMUSIC_BUILD_TESTS=ON|OFF` (default `ON` in `Debug`, `OFF` in `Release`/packaging) building a standalone `xcMusic_tests` executable registered with `CTest`, completely removing verification test code (`run_headless_verification`, `write_test_wav_file`, headless UI verification methods) from the shipped `xcMusic` executable.
+  - [ ] Decompose the verification suite into focused test modules under `tests/` (`test_main.cpp`, `test_helpers.*`, `test_db_library.cpp`, `test_audio_dsp.cpp`, `test_autodj.cpp`, `test_replaygain.cpp`, `test_ui_themes.cpp`, `test_mpris.cpp`).
+  - [ ] Slim `src/main.cpp` to a clean application entry point supporting CLI flags (`--portable`, `--db-path <path>`, optional file/folder launch args); move `--diagnose-library` into a dedicated dev/diagnostic target or gated test tool.
+  - [ ] Remove unused `imgui_demo.cpp` from the `imgui` static target and drop unused `libFLAC` (`flac`) linkage from `CMakeLists.txt` (FLAC decoding is handled internally by `miniaudio` `dr_flac`).
+- [ ] **2. Audio Engine & Real-Time Thread-Safety Fixes (`src/audio/audio_engine.*`, `src/dsp/dsp_primitives.*`, `src/ui/panels/top_deck.cpp`)**:
+  - [ ] Wire Top Deck `[Options]` **Audio Backend** (`PipeWire`, `PulseAudio`, `ALSA Direct`) and **Buffer Latency** (`4..40 ms`) into `AudioEngine::start_device()` / live device reconfiguration (configuring `ma_context_init` backend priority and computed `periodSizeInFrames` + dynamic ring-buffer headroom) instead of ignoring persisted settings.
+  - [ ] Eliminate the UI-thread / DSP-worker data race on `master_eq_` by synchronizing EQ enable, preamp, and 10-band gains via lock-free atomic parameters / versioned snapshot applied cleanly at DSP block boundaries.
+  - [ ] Fix `xcm_spsc_clear(&master_ring_)` SPSC ownership violation (currently writing `read_pos` from non-consumer threads while the `miniaudio` RT callback pops) by switching to an atomic `flush_requested_` flag drained safely on the consumer side; remove unused duplicate `deck_a_xo_` / `deck_b_xo_` instances from `AudioEngine`.
+- [ ] **3. UI State Modularization, Dirty Session Persistence & Non-Blocking I/O (`src/ui/`, `src/db/database.*`, `src/ui/theme.cpp`)**:
+  - [ ] Refactor the ~5,000-line `src/ui/ui_state.cpp` into cohesive modules (`ui_state_core.cpp`, `ui_state_search.cpp`, `ui_state_queue.cpp`, `ui_state_metadata.cpp`, `ui_state_autodj.cpp`, `ui_state_session.cpp`).
+  - [ ] Track separate `session_dirty_` and `queue_dirty_` flags so periodic autosave never runs unconditional `DELETE FROM session_queue` + full queue re-INSERTs every 5 seconds while idle or unchanged.
+  - [ ] Offload synchronous main-thread disk/compute stalls — cover art extraction (`extract_cover_art_rgba`), AutoDJ Beam Search planning, and Deck B / standard next-track preloading — onto background worker tasks so UI rendering remains hitch-free.
+  - [ ] Resolve the default database path to `$XDG_DATA_HOME/xcMusic/xcmusic.db` (`~/.local/share/xcMusic/xcmusic.db`) with safe legacy `./xcmusic.db` migration and explicit `--portable` mode (storing `xcmusic.db` alongside the executable).
+  - [ ] Replace Fedora-hardcoded `/usr/share/fonts/...` paths in `configure_multilingual_fonts()` with distro-agnostic font discovery (`fontconfig` / multi-distro fallback paths + optional bundled permissive monospace font in `assets/fonts/`).
+- [ ] **Release `v0.8.0` Checkpoint**: Bump `version.hpp` to `v0.8.0`, update `AGENTS.md` build/test instructions for `ctest` / `xcMusic_tests`, verify clean `Debug` (all `ctest` tests passing) and `Release` (`XCMUSIC_BUILD_TESTS=OFF`) builds, merge `develop` $\rightarrow$ `main`, and tag `v0.8.0`.
+
+---
+
+## Phase 15 (`v0.8.1`): Relational Numeric Search & High-Resolution Album Art Viewer
+- [ ] **1. Relational Numerical Search Engine (`src/ui/ui_state_search.cpp`, `src/ui/panels/modals.cpp`, `tests/test_db_library.cpp`)**:
+  - [ ] Extend `ParsedSearchQuery` and `UiState::parse_search_query` / `matches_search_query` with relational comparison operators (`=`, `<`, `<=`, `>`, `>=`), accepting both operator-after-equals (`?year=<2017`, `?bpm=>=124`, `?rating=>3`) and direct operator forms (`?year<2017`, `?year<=2016`, `?bpm>=124`) with optional quoting.
+  - [ ] Enable relational filtering across **all numerical track attributes**: `year` / `date`, `track` / `tracknum` / `tracknumber`, `disc` / `discnum` / `discnumber`, `rating`, `bpm`, plus newly exposed `length` / `duration` (seconds or `MM:SS`), `bitrate` (kbps), `playcount` / `plays`, `filesize` / `size` (bytes or `KB`/`MB`), `samplerate` (Hz), `trackgain` / `track_gain` (dB), and `albumgain` / `album_gain` (dB).
+  - [ ] Exclude unset/missing numeric values (`0` for `year`/`track`/`disc`/`bpm`/`bitrate`/`samplerate` or absent ReplayGain) from `<` / `<=` comparisons so queries such as `?year=<2017` never match untagged tracks.
+  - [ ] Verify `&` chaining for compound numeric ranges (e.g., `?year=>=2010&year=<2020&bpm>=120&bpm<=132&rating>=4`) and update `Help -> Search Query Reference...` with relational syntax, supported fields, units, and examples.
+- [ ] **2. Click-to-Enlarge High-Resolution Album Art Viewer (`src/db/library_scanner.*`, `src/ui/panels/top_deck.cpp`, `src/ui/panels/modals.cpp`, `src/ui/app_window.*`)**:
+  - [ ] Upgrade `decode_rgba_and_downsample` from nearest-neighbor `256×256` to quality area/bilinear resampling, and provide a high-resolution decode path (up to native / `1600×1600` max dimension) for the full-size artwork viewer texture.
+  - [ ] Make the Top Deck playing track's `135×135` Album Art box clickable (with hover highlight/tooltip) to open a centered **Album Art Viewer** modal displaying the enlarged artwork preserving aspect ratio, track/album/artist caption, original resolution (`W × H px`), and artwork source (`Embedded` vs `Folder`), closable via click-outside, `Esc`, or `[Close]`.
+  - [ ] Reuse the same click-to-enlarge viewer trigger on the Metadata Editor `File Properties & Artwork` cover preview when cover art is available.
+- [ ] **Release `v0.8.1` Checkpoint**: Add unit tests for all relational operators, unit suffixes, unset-value exclusion, and headless Album Art Viewer modal rendering; bump `version.hpp` to `v0.8.1`, merge `develop` $\rightarrow$ `main`, and tag `v0.8.1`.
+
+---
+
+## Phase 16 (`v0.9.0`): Expanded Classical DSP AutoDJ Transition Engine (`T5`–`T10`)
+- [ ] **1. MIR v5 Stereo-Width & Percussive-Density Features (`src/autodj/autodj_types.h`, `src/autodj/indexer.*`, `src/db/database.*`)**:
+  - [ ] Bump `kCurrentMirVersion` from `4` to `5` while preserving Phase 9's non-forcing upgrade policy (`v4` tracks remain playable with `T1`–`T4` + `T6`–`T8`; `[Analyze MIR]` upgrades selected Mix Pool tracks to `v5`).
+  - [ ] Extract and persist per-cue `side_mid_ratio` ($\text{RMS}(S)/\text{RMS}(M)$ stereo width ratio) and `onset_density` (normalized percussive/transient density in `[0, 1]`) in `CuePoint` and `autodj_cues` (with automatic `ALTER TABLE` migration and safe defaults).
+- [ ] **2. New Classical DSP Transition Primitives (`src/dsp/dsp_primitives.*`, `src/autodj/mixer.*`)**:
+  - [ ] **Mid-Side Matrix & Mid HPF (`xcm_ms_carve_t`)**: Stereo $L/R \leftrightarrow M/S$ matrix with sweeping high-pass filter on the Mid channel and independent Mid/Side gain envelopes.
+  - [ ] **Schroeder / Freeverb Stereo Reverb & Stereo Widener (`xcm_freeverb_t`)**: Deterministic stereo reverb (parallel comb + series allpass banks, `3–5 s` tunable decay) paired with a sweeping resonant HPF (`20 Hz -> 2 kHz`) and stereo width ramp.
+  - [ ] **Variable-Rate 4-Point Hermite Resampling Buffer Reader**: Captures a `0.5–1.5 s` Deck A transition buffer for smooth variable-rate deceleration (`1.0x -> 0.0x` + LPF sweep) and reverse spin (`-1.0x -> -4.0x` + rapid fade-out).
+  - [ ] **Windowed Micro-Loop Riser Engine**: Zero-crossing-snapped 1-beat slice with `2–5 ms` Hann crossfade window, exponential loop-length halving (`1 -> 1/2 -> 1/4 -> 1/8 -> 1/16` beat), subtle pitch-rise (`+1..+4` semitones), and HPF sweep.
+  - [ ] **Sidechain Transient Envelope Follower & VCA Gate (`xcm_transient_gate_t`)**: `1–4 kHz` band-pass filter + fast-attack/release envelope follower on Deck A ducking Deck A and gating Deck B rhythmically on percussive hits.
+- [ ] **3. Transition Strategy Refinement & `T5`–`T10` Templates (`src/autodj/autodj_types.h`, `src/autodj/mixer.*`)**:
+  - [ ] Refine **`T1` (`Phrase Blend + Bass Swap`)** with sharper phrase-downbeat low-end hand-off (incoming low band muted prior to exact downbeat swap).
+  - [ ] Implement **`T5`: Mid-Side (M/S) Center-Channel Carving** (`TRANS_T5_MS_CENTER_CARVE`) for vocal Track A outro $\rightarrow$ wide-stereo Track B intro.
+  - [ ] Implement **`T6`: Wash-Out / Reverb-Tail Drop** (`TRANS_T6_WASHOUT_REVERB_DROP`) for large BPM deltas (`> 6%`) or high-impact Track B downbeat intros.
+  - [ ] Implement **`T7`: Vinyl Brake Cut** (`TRANS_T7_VINYL_BRAKE_CUT`) for dramatic tempo/genre shifts (`> 10%`) via quadratic turntable deceleration (`1.0x -> 0.0x`).
+  - [ ] Implement **`T8`: Backspin Cut** (`TRANS_T8_BACKSPIN_CUT`) for high-energy peak-to-drop cuts via reverse spin acceleration (`-1.0x -> -4.0x`) straight into Track B's first kick.
+  - [ ] Implement **`T9`: Micro-Loop Buildup ("Riser" Roll)** (`TRANS_T9_MICRO_LOOP_RISER`) for percussive Track A outros $\rightarrow$ strong Track B drops with short intros.
+  - [ ] Implement **`T10`: Transient-Gated Crossfade ("Rhythmic Chop")** (`TRANS_T10_TRANSIENT_CHOP`) for tight BPM matches (`0–3%`) with high rhythmic contrast between minimal Track A and busy Track B.
+- [ ] **4. Expanded Decision Matrix, Arousal/FX Gating & `[AutoDJ]` UI (`src/autodj/planner.*`, `src/ui/panels/autodj_panel.cpp`, `src/db/database.*`)**:
+  - [ ] Upgrade `AutoDjPlanner::evaluate_cue_pair` decision matrix to choose deterministically across `T1`–`T10` using BPM delta, Camelot distance, vocal activity, `side_mid_ratio`, `onset_density`, section roles, and track arousal.
+  - [ ] Automatically gate high-energy FX transitions (`T7`, `T8`, `T9`, `T10`) by track energy/arousal so calm/ambient sets stay smooth, and add a persisted **"Allow FX Transitions"** toggle (`autodj_allow_fx_transitions` in `player_session`) in the `[AutoDJ]` panel.
+  - [ ] Display clean musical template labels and live DSP activity indicators (Reverb Wash, M/S Carve, Brake/Backspin speed, Micro-Loop subdivision `1/1..1/16`, Transient Gate level) in `[AutoDJ]`.
+- [ ] **Release `v0.9.0` Checkpoint**: Add comprehensive DSP & planner verification tests for `T5`–`T10`, MIR `v5` extraction, `v4` compatibility, and FX toggle gating in `tests/test_autodj.cpp`; bump `version.hpp` to `v0.9.0`, merge `develop` $\rightarrow$ `main`, and tag `v0.9.0`.
+
+---
+
+## Phase 17 (`v1.0.0`): Linux Portable Client Packaging & Production Release
+- [ ] **1. Portable Linux Deployment Script (`scripts/package_linux.sh`, `CMakeLists.txt`, `packaging/`)**:
+  - [ ] Configure Release install/RPATH rules (`$ORIGIN/lib`, `XCMUSIC_BUILD_TESTS=OFF`) in `CMakeLists.txt`.
+  - [ ] Implement `scripts/package_linux.sh` to assemble a self-contained `dist/xcMusic-<version>-linux-x86_64.tar.gz` bundle containing:
+    - Stripped Release `xcMusic` executable (zero test code).
+    - `lib/`: Automated `ldd` collection of non-core runtime shared libraries (`libSDL3`, `libtag`, `librubberband`, `libfftw3f`, `libxxhash`, `libopusfile`, `libopus`, `libvorbisfile`, `libvorbis`, `libogg`, etc.), excluding ABI-bound base/GPU system libraries (`libc`, `libm`, `libGL`, `libEGL`, `libwayland-*`, `libsystemd`, `libdbus-1`).
+    - `themes/*.theme`, `assets/` (application icon + optional bundled permissive fallback font), `LICENSE.md`, `xcMusic.desktop` template, `run_xcmusic.sh` portable launcher, and optional `install_desktop.sh` helper.
+  - [ ] Add automated post-package verification checks inside `package_linux.sh` verifying zero unresolved `ldd` symbols, relative `themes/` discovery outside the repo tree, and clean `--portable` + XDG launch.
+- [ ] **2. `v1.0.0` Final Polish & Release Checkpoint**:
+  - [ ] Audit `About xcMusic` acknowledgements (removing unused `libFLAC`), verify zero compiler warnings in Debug & Release, pass full `ctest` suite, verify packaged tarball on a clean directory/environment, bump `version.hpp` to `v1.0.0`, merge `develop` $\rightarrow$ `main`, and tag `v1.0.0`.
+
+---
+
+## Long-Term Parallel Development Tracks (Dedicated Feature Branches)
+
+The following tracks run on **independent parallel branches** branched off `develop` (post-Phase 14) so mainline Linux stability is never disrupted.
+
+### Track W (`feat/win7-port`): Windows 7 SP1 x64 Native Port
+- [ ] **Milestone W1 — Platform Abstraction Layer & Win7 Feasibility Spike (`src/platform/`)**:
+  - [ ] Extract Linux/POSIX specifics (~6 files) behind clean `src/platform/` interfaces: `platform_paths` (XDG vs `%APPDATA%`/`%LOCALAPPDATA%`, executable path), `platform_desktop` (MPRIS2/SNI/FileManager1 vs Win32 `Shell_NotifyIconW` tray, `WM_APPCOMMAND`/global media hotkeys, `ITaskbarList3` thumbnail buttons, `explorer.exe /select,`), `platform_glass` (Wayland blur vs Win7 native DWM `DwmEnableBlurBehindWindow`), and `platform_fonts` (`%WINDIR%\Fonts` vs Linux).
+  - [ ] Validate cross-compilation toolchain (`MinGW-w64` / `LLVM-MinGW` targeting `_WIN32_WINNT=0x0601`, avoiding Win8+/10+ `WaitOnAddress`/UCRT regressions) and OpenGL 3.3 Core function loading (`glad`) inside a real **Windows 7 SP1 x64 VM** (plus Wine `win7` prefix for automated smoke tests).
+  - [ ] Explicitly verify **SDL3** runtime compatibility on Windows 7 SP1 (upstream SDL3 targets Windows 10+); if Win8+/10+ imports block Win7 startup, introduce a thin window/input backend adapter (Win7-patched SDL3 or SDL2/native Win32+WGL backend) isolating UI/DSP from windowing.
+- [ ] **Milestone W2 — UTF-16 File I/O, Windows Audio/DSP & Native DWM Aero Glass**:
+  - [ ] Build/vendor x64 Windows dependencies (`SQLite3`, `TagLib`, `libvorbis`/`opusfile`, `FreeType2`, `RubberBand`, `FFTW3f`, `xxHash`, `glad`) and wire `miniaudio` WASAPI / DirectSound / WinMM backend selector.
+  - [ ] Wrap all file opens in UTF-8 $\leftrightarrow$ UTF-16 (`_wfopen` / `TagLib::FileName(const wchar_t*)` / `ov_open_callbacks` / `op_open_callbacks`) since Windows 7 does not support UTF-8 process manifests.
+  - [ ] Connect `windows7_aero.theme` to authentic Win7 DWM Aero Glass (`DwmEnableBlurBehindWindow` / `DwmExtendFrameIntoClientArea`).
+- [ ] **Milestone W3 — Windows 7 Portable Packaging (`scripts/package_win7.sh`)**:
+  - [ ] Produce a self-contained `xcMusic-<version>-win7-x64.zip` release verified on Windows 7 SP1 x64 across audio playback, ReplayGain 2.0, AutoDJ `T1`–`T10`, and Aero Glass.
+
+### Track N1 (`feat/lan-mesh`): LAN Library Federation & Hybrid Local/Streamed Mixing
+- [ ] **Milestone N1.1 — Peer Discovery, Pairing & Catalog/MIR Sync (`src/net/`)**:
+  - [ ] Design and implement the versioned `xcMusic` LAN API (`/xcmusic/v1/*` over HTTPS/TLS) with automatic LAN peer discovery (mDNS/DNS-SD or UDP multicast beacon) and explicit peer pairing (PIN + TOFU TLS certificate pinning).
+  - [ ] Extend `xcmusic.db` with `network_peers` and `remote_tracks` (mirroring compact `autodj_analysis` + `autodj_cues` descriptors at ~1–2 KB/track so federated libraries participate in AutoDJ immediately).
+  - [ ] Add `Shared Libraries` peer nodes and a unified `Local + LAN` view to the Media Library Left Tree Navigation with peer status and source indicators.
+- [ ] **Milestone N1.2 — RT-Safe HTTP Range Prefetch Cache & Hybrid AutoDJ Mixing (`src/audio/stream_cache.*`)**:
+  - [ ] Implement a background HTTP byte-range prefetch & bounded LRU disk/RAM cache feeding `TrackDecoder`, guaranteeing the DSP mixing worker and RT audio callback **never** block on network sockets.
+  - [ ] Enable seamless standard playback, Gapless/Crossfade, ReplayGain, and AutoDJ `T1`–`T10` mixing across any combination of local files and LAN-streamed tracks (prefetching incoming Deck B around `in_cue` automatically upon planning).
+
+### Track N2 (`feat/wan-gateway`): Self-Hosted WAN Gateway & Android Companion App
+- [ ] **Milestone N2.1 — WAN Gateway Mode, Transcoding & OpenSubsonic Compatibility (`src/net/gateway_*`)**:
+  - [ ] Extend Track N1 so a designated LAN client (or headless `xcMusic --gateway` daemon) acts as an authenticated WAN gateway aggregating local + federated LAN peers' libraries into one unified internet-accessible catalog.
+  - [ ] Expose secure HTTPS `/xcmusic/v1/*` endpoints (reverse-proxy / WireGuard / Tailscale friendly, token/JWT auth, playlist/rating/history sync, full MIR/AutoDJ metadata) with optional on-the-fly **Opus transcoding** (`128–192 kbps`) for mobile networks.
+  - [ ] Add an optional **OpenSubsonic API compatibility layer** (`/rest/*`) on the gateway so existing Android players work immediately against the federated music network.
+- [ ] **Milestone N2.2 — Dedicated `xcMusic` Android Companion App (`clients/android/` or companion repo)**:
+  - [ ] Build a native Android client (Kotlin + Jetpack Compose + Media3/ExoPlayer) connecting to the `/xcmusic/v1/*` WAN gateway for unified library browsing, relational search, offline caching, ReplayGain playback, playlist/rating/history sync, and gateway AutoDJ / Music Squares session integration.
+
+---
+
+## Version & Milestone Summary
+
+| Version / Track | Phase | Primary Focus | Branch |
+| :--- | :--- | :--- | :--- |
+| **`v0.7.2`** *(Released)* | Phases 0–13 + Patch | Core Wayland Player, AutoDJ `T1`–`T4`, Music Squares, 6-Mode Vis, Custom INI Themes & Aero, ReplayGain 2.0 | `main` |
+| **`v0.8.0`** | Phase 14 | Standalone `xcMusic_tests` / `CTest`, Audio Backend/Latency Wiring, EQ & SPSC Thread Safety, `UiState` Split, XDG DB & Font Hygiene | `develop` $\rightarrow$ `main` |
+| **`v0.8.1`** | Phase 15 | Relational Numeric Search (`<`, `<=`, `>`, `>=` across all numeric fields) & Click-to-Enlarge High-Res Album Art Viewer | `develop` $\rightarrow$ `main` |
+| **`v0.9.0`** | Phase 16 | AutoDJ MIR `v5` (`side_mid_ratio`, `onset_density`) & Expanded Classical DSP Strategies (`T5`–`T10`) + Mood/FX Gating | `develop` $\rightarrow$ `main` |
+| **`v1.0.0`** | Phase 17 | Self-Contained Portable Linux `.tar.gz` Packaging Script (`$ORIGIN/lib`, `themes/`, Desktop Launcher) & Production Release | `develop` $\rightarrow$ `main` |
+| **Track W** | Parallel | Windows 7 SP1 x64 Port (`src/platform/` Abstraction, Win7 DWM Aero Glass, UTF-16 I/O, MinGW-w64 Portable Zip) | `feat/win7-port` |
+| **Track N1** | Parallel | LAN Library Federation, Peer MIR Sync & RT-Safe Hybrid Local/Streamed AutoDJ Mixing | `feat/lan-mesh` |
+| **Track N2** | Parallel | Self-Hosted WAN Gateway (`/xcmusic/v1/*` + OpenSubsonic Compat + Opus Transcoding) & Android Companion App | `feat/wan-gateway` |

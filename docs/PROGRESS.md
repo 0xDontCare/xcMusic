@@ -5,13 +5,28 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 13 + Patch `v0.7.2` Completed & Released** — All currently planned roadmap phases (`0` through `13`) plus patch `v0.7.2` (per-album ReplayGain grouping for multi-album / partial-album selections) are complete, verified, and merged to `main` (`v0.7.2`). Ready for next roadmap planning cycle on `develop`.
-- **Active Branch**: `develop` (merged cleanly into `main` and tagged `v0.7.2`).
-- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all 18 verification checks including per-album EBU R128 grouping across multi-album and partial-album selections.
+- **Current Phase**: **Phase 13 + Patch `v0.7.2` Released; Phases 14–17 (`v0.8.0`–`v1.0.0`) & Parallel Long-Term Tracks Planned** — All completed phases (`0` through `13` + `v0.7.2`) are merged and tagged on `main`. Next active milestone is **Phase 14 (`v0.8.0`: Test Suite Extraction, Core Architecture Hardening & Codebase Optimization)** on `develop`.
+- **Active Branch**: `develop` (clean working tree relative to `v0.7.2`; planning docs updated for Phases 14–17 and parallel tracks `W`, `N1`, `N2`).
+- **Build Status**: Compiles cleanly with zero warnings in both `Debug` and `Release` modes via `./scripts/build.sh`; `./build/xcMusic --verify-init` passes all 18 verification checks.
 
 ---
 
 ## Session Log
+
+### Session 20 — 2026-11-24: Codebase Audit & Roadmap Planning (`v0.8.0` – `v1.0.0` + Parallel Tracks)
+- **Completed**:
+  1. **Full Codebase Architecture & Flaw Audit (~31.7k LOC across `v0.7.2`)**:
+     - Identified concrete technical debt and optimization opportunities across the codebase: 2,725 lines of inline verification tests inside `src/main.cpp`; unused `imgui_demo.cpp` and dead `libFLAC` linkage in `CMakeLists.txt`; unwired Top Deck `[Options]` `audio_backend_idx` & `buffer_latency_ms` controls in `AudioEngine::start_device()`; cross-thread mutation data race on `master_eq_`; non-consumer `xcm_spsc_clear()` write to `read_pos` on `master_ring_`; unconditional 5-second `DELETE + re-INSERT` of `session_queue` in `UiState::tick()`; synchronous main-thread cover-art decode, Beam Search, and Deck B preloading; CWD-relative `"xcmusic.db"` open in `src/main.cpp`; Fedora-hardcoded font paths in `src/ui/theme.cpp`; `256×256` nearest-neighbor cover art downsampling; and ~5k-line monolithic `src/ui/ui_state.cpp`.
+  2. **Roadmap & Architecture Planning (`docs/ROADMAP.md`, `docs/ARCHITECTURE.md`)**:
+     - Planned **Phase 14 (`v0.8.0`)**: Separate `xcMusic_tests` / `CTest` executable (`-DXCMUSIC_BUILD_TESTS=ON|OFF`) via shared `xcmusic_core` target, build hygiene, AudioEngine backend/latency wiring, EQ & SPSC thread-safety fixes, `UiState` modularization, dirty session persistence, non-blocking cover/planner I/O, XDG DB path + `--portable`, and distro-agnostic fonts.
+     - Planned **Phase 15 (`v0.8.1`)**: Relational numeric search queries (`=`, `<`, `<=`, `>`, `>=` in both `?year=<2017` and `?year<2017` forms across all 12 numeric track attributes, excluding unset `0`/`NULL` values on `<`/`<=`) + click-to-enlarge high-resolution **Album Art Viewer** modal.
+     - Planned **Phase 16 (`v0.9.0`)**: MIR `v5` per-cue `side_mid_ratio` & `onset_density` features (with `v4` graceful fallback), refined `T1` Bass-Swap hand-off, and 6 new Classical DSP AutoDJ transitions (`T5` M/S Center-Channel Carving, `T6` Wash-Out / Freeverb Drop, `T7` Vinyl Brake Cut, `T8` Backspin Cut, `T9` Micro-Loop Riser Roll, `T10` Transient-Gated Rhythmic Chop) with automatic arousal/energy gating and a persisted `"Allow FX Transitions"` toggle.
+     - Planned **Phase 17 (`v1.0.0`)**: Portable self-contained Linux `.tar.gz` packaging script (`scripts/package_linux.sh`, `$ORIGIN/lib` RPATH, `themes/`, desktop entry & portable launcher) and `v1.0.0` production release.
+     - Documented three **Parallel Long-Term Development Tracks** on dedicated branches: **Track W** (`feat/win7-port` — Windows 7 SP1 x64 port with `src/platform/` abstraction, SDL3 Win7 compatibility gate, UTF-16 I/O, and native Win7 DWM Aero Glass), **Track N1** (`feat/lan-mesh` — LAN library federation, MIR sync, and RT-safe HTTP Range prefetch cache for hybrid local/streamed AutoDJ mixing), and **Track N2** (`feat/wan-gateway` — self-hosted WAN gateway with custom `/xcmusic/v1/*` API, Opus transcoding, OpenSubsonic compatibility layer, and native Android companion app).
+- **Immediate Next Steps for Next Session**:
+  1. Begin **Phase 14 (`v0.8.0`)** on `develop`:
+     - Refactor `CMakeLists.txt` to introduce `xcmusic_core` + toggleable `xcMusic_tests` (`-DXCMUSIC_BUILD_TESTS=ON|OFF`) and extract all verification tests out of `src/main.cpp` into `tests/`.
+     - Wire Audio Backend / Buffer Latency, fix `master_eq_` & `xcm_spsc_clear()` thread safety, split `src/ui/ui_state.cpp`, add dirty session persistence, offload blocking UI-thread I/O, and switch DB/font discovery to XDG + `--portable` / distro-agnostic paths.
 
 ### Session 19 — 2026-11-23: Patch `v0.7.2` — Per-Album Grouping for ReplayGain 2.0 Album Gain Calculation
 - **Completed**:
