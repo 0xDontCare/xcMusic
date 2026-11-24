@@ -229,16 +229,20 @@ CREATE TABLE IF NOT EXISTS session_queue (
 
 ---
 
-## 5. Planned Architecture Evolution (Phases 14–17 & Parallel Tracks)
+## 5. Production Architecture (`v0.8.0` – `v1.0.0`) & Parallel Long-Term Tracks
 
-### 5.1 Build Targets, Real-Time Hardening & Deployment Paths (Phase 14 / `v0.8.0` & Phase 17 / `v1.0.0`)
-- **Single-Compilation Target Split**: Extract all non-entrypoint application sources into an internal `xcmusic_core` static library target. `xcMusic` links `xcmusic_core` + slim `src/main.cpp` with zero embedded test code; when `-DXCMUSIC_BUILD_TESTS=ON`, CMake additionally builds a standalone `xcMusic_tests` executable (`tests/*.cpp`) registered with `CTest`.
+### 5.1 Build Targets, Real-Time Hardening & Portable Linux Packaging (`v0.8.0` & `v1.0.0`)
+- **Single-Compilation Target Split**: All non-entrypoint application sources compile once into the internal `xcmusic_core` static library target. `xcMusic` links `xcmusic_core` + slim `src/main.cpp` (supporting `--version`, `--print-paths`, `--portable`, `--db-path`, and launch paths) with zero embedded test code; when `-DXCMUSIC_BUILD_TESTS=ON`, CMake additionally builds a standalone `xcMusic_tests` executable (`tests/*.cpp`) registered with `CTest`.
 - **Audio & DSP Concurrency Invariants**:
   - Top Deck `[Options]` backend (`PipeWire` / `PulseAudio` / `ALSA Direct`) and buffer latency (`4..40 ms`) drive `ma_context_init` backend priority and `periodSizeInFrames` live inside `AudioEngine`.
   - `master_eq_` parameters are published from the UI thread via atomic values / version counter and synced safely at DSP block boundaries on the DSP worker thread (eliminating unsynchronized cross-thread biquad coefficient writes).
   - Clearing `master_ring_` uses an atomic `flush_requested_` flag consumed inside `ma_data_callback` so only the single consumer modifies `read_pos`.
-- **UI State Modularization & Dirty Persistence**: Split `src/ui/ui_state.cpp` into focused state modules (`core`, `search`, `queue`, `metadata`, `autodj`, `session`), track dirty bits separately for `player_session` vs `session_queue`, and move cover-art extraction, AutoDJ Beam Search, and Deck B preloading off the UI render thread.
-- **Storage & Portable Deployment**: Default `xcmusic.db` resolves to `$XDG_DATA_HOME/xcMusic/xcmusic.db` (`~/.local/share/xcMusic/xcmusic.db`) with `--portable` storing the database beside the binary. `scripts/package_linux.sh` produces a self-contained portable `.tar.gz` using `$ORIGIN/lib` RPATH bundling non-core shared libraries while excluding base libc/GL/Wayland/systemd system libraries.
+- **UI State Modularization & Dirty Persistence**: `src/ui/ui_state_*.cpp` splits state into cohesive modules (`core`, `search`, `queue`, `metadata`, `autodj`, `session`), tracks dirty bits separately for `player_session` vs `session_queue`, and offloads cover-art extraction, AutoDJ Beam Search, and Deck B preloading onto `UiAsyncWorker`.
+- **Storage, Desktop Identity & Portable Linux Packaging**:
+  - Default `xcmusic.db` resolves to `$XDG_DATA_HOME/xcMusic/xcmusic.db` (`~/.local/share/xcMusic/xcmusic.db`) with `--portable` storing the database beside the binary. Bundled `themes/`, `LICENSE.md`, and `assets/icons/xcmusic.png` resolve relative to the executable directory first (`<exe_dir>/...`) before falling back to CWD.
+  - `AppWindow::init()` sets SDL3 application metadata and Wayland `app_id = "xcmusic"` (matching `xcmusic.desktop`, `StartupWMClass=xcmusic`, and MPRIS2 `DesktopEntry="xcmusic"`) and applies `assets/icons/xcmusic.png` via `SDL_SetWindowIcon()`.
+  - `CMakeLists.txt` configures `BUILD_RPATH`/`INSTALL_RPATH = "$ORIGIN/lib"` with `-Wl,--disable-new-dtags` (`DT_RPATH` for transitive resolution without `patchelf`) and install rules for `xcMusic`, `themes/*.theme`, `assets/`, `LICENSE.md`, and `packaging/` scripts (`xcMusic.desktop`, `run_xcmusic.sh`, `install_desktop.sh`).
+  - `scripts/package_linux.sh` builds a stripped Release binary (`XCMUSIC_BUILD_TESTS=OFF`), collects transitive non-core shared libraries via `ldd` (excluding base glibc, C/C++ runtime, OpenGL/EGL, Wayland/X11, systemd/D-Bus, audio daemons, and host font/GLib ABI libraries), produces `dist/xcMusic-<version>-linux-x86_64.tar.gz` + `.sha256`, and runs full automated verification in a clean temporary directory outside the repository tree.
 
 ### 5.2 Relational Numeric Search & High-Res Album Art Viewer (Phase 15 / `v0.8.1`)
 - **Query Grammar**: Extend structured `?` clauses with comparison operators `=`, `<`, `<=`, `>`, `>=` (accepting both `?field=<val` and `?field<val` forms, chained with `&`) across all numeric fields (`year`, `track`, `disc`, `rating`, `bpm`, `length`/`duration`, `bitrate`, `playcount`, `filesize`, `samplerate`, `trackgain`, `albumgain`), strictly excluding unset `0` / `NULL` values on `<` / `<=`.

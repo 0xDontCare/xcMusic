@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=xcMusic
+GenericName=Music Player & AutoDJ
+Comment=High-density Linux/Wayland music player with Classical DSP AutoDJ Engine
+Exec=@EXEC_PATH@ %U
+Icon=@ICON_PATH@
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=music;audio;player;flac;mp3;opus;vorbis;dj;autodj;equalizer;replaygain;
+MimeType=audio/flac;audio/x-flac;audio/mpeg;audio/ogg;audio/opus;audio/wav;audio/x-wav;audio/aiff;audio/x-aiff;audio/x-mpegurl;
+StartupNotify=true
+StartupWMClass=xcmusic

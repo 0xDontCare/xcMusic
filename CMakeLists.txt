@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(xcMusic
-    VERSION 0.9.0
+    VERSION 1.0.0
     DESCRIPTION "High-density Linux/Wayland music player with Classical DSP AutoDJ Engine"
     LANGUAGES C CXX
 )
@@ -173,6 +173,49 @@ target_compile_options(xcMusic PRIVATE
 target_link_libraries(xcMusic PRIVATE
     xcmusic_core
 )
+
+# Portable $ORIGIN/lib RPATH on Linux ELF (DT_RPATH via --disable-new-dtags so
+# bundled runtime libraries and their transitive dependencies resolve from ./lib)
+set_target_properties(xcMusic PROPERTIES
+    BUILD_RPATH "$ORIGIN/lib"
+    INSTALL_RPATH "$ORIGIN/lib"
+    INSTALL_RPATH_USE_LINK_PATH FALSE
+)
+if(UNIX AND NOT APPLE)
+    target_link_options(xcMusic PRIVATE "-Wl,--disable-new-dtags")
+endif()
+
+# -----------------------------------------------------------------------------
+# Portable Linux Install Rules (used by scripts/package_linux.sh)
+# -----------------------------------------------------------------------------
+install(TARGETS xcMusic
+    RUNTIME DESTINATION .
+)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/themes"
+    DESTINATION .
+    FILES_MATCHING PATTERN "*.theme"
+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets"
+        DESTINATION .
+    )
+endif()
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE.md"
+    DESTINATION .
+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcMusic.desktop")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcMusic.desktop"
+        DESTINATION .
+    )
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/run_xcmusic.sh" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/install_desktop.sh")
+    install(PROGRAMS
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/run_xcmusic.sh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/install_desktop.sh"
+        DESTINATION .
+    )
+endif()
 
 # -----------------------------------------------------------------------------
 # Optional Standalone Test Runner & CTest Registration: xcMusic_tests

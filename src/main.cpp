@@ -4,6 +4,7 @@
 #include "db/database.hpp"
 #include "mpris/mpris_service.h"
 #include "ui/app_window.hpp"
+#include "ui/theme_loader.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -21,14 +22,34 @@ void print_help(const char* argv0) {
         "  -h, --help            Show this help message and exit\n"
         "  -v, --version         Print version information and exit\n"
         "  --portable            Store xcmusic.db alongside the executable instead of XDG_DATA_HOME\n"
-        "  --db-path <path>      Use an explicit SQLite database file path\n",
+        "  --db-path <path>      Use an explicit SQLite database file path\n"
+        "  --print-paths         Print resolved runtime paths (DB, bundled/user themes, license) and exit\n",
         XCMUSIC_VERSION_STRING, argv0);
+}
+
+std::string find_license_path() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path exe_dir(xcm::executable_directory());
+    const fs::path candidates[] = {
+        exe_dir / "LICENSE.md",
+        exe_dir.parent_path() / "LICENSE.md",
+        fs::absolute("LICENSE.md", ec)
+    };
+    for (const auto& cand : candidates) {
+        std::error_code cec;
+        if (!cand.empty() && fs::is_regular_file(cand, cec)) {
+            return fs::weakly_canonical(cand, cec).string();
+        }
+    }
+    return {};
 }
 
 } // namespace
 
 int main(int argc, char* argv[]) {
     xcm::DbPathOptions db_opts{};
+    bool print_paths_only = false;
     std::vector<std::string> launch_paths;
 
     for (int i = 1; i < argc; ++i) {
@@ -43,6 +64,10 @@ int main(int argc, char* argv[]) {
         }
         if (std::strcmp(arg, "--portable") == 0) {
             db_opts.portable_mode = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--print-paths") == 0) {
+            print_paths_only = true;
             continue;
         }
         if (std::strcmp(arg, "--db-path") == 0) {
@@ -68,6 +93,31 @@ int main(int argc, char* argv[]) {
     if (db_res.db_path.empty()) {
         std::fprintf(stderr, "[xcMusic] Failed to resolve database path.\n");
         return 1;
+    }
+
+    if (print_paths_only) {
+        auto& themes = xcm::ThemeRegistry::instance();
+        themes.reload();
+        size_t bundled_loaded = 0;
+        for (const auto& t : themes.themes()) {
+            if (t.is_builtin && !t.source_path.empty()) {
+                bundled_loaded++;
+            }
+        }
+        const std::string lic_path = find_license_path();
+        std::printf("xcMusic %s (%s)\n", XCMUSIC_VERSION_STRING, XCMUSIC_BUILD_DATE);
+        std::printf("  Executable dir : %s\n", xcm::executable_directory().c_str());
+        std::printf("  Database path  : %s (%s)\n",
+                    db_res.db_path.c_str(),
+                    !db_opts.explicit_db_path.empty() ? "explicit"
+                                                      : (db_opts.portable_mode ? "portable" : "xdg"));
+        std::printf("  Bundled themes : %s (%zu file(s) loaded, %zu total)\n",
+                    xcm::ThemeRegistry::bundled_themes_dir().c_str(),
+                    bundled_loaded,
+                    themes.themes().size());
+        std::printf("  User themes    : %s\n", xcm::ThemeRegistry::user_themes_dir().c_str());
+        std::printf("  License file   : %s\n", lic_path.empty() ? "(not found)" : lic_path.c_str());
+        return 0;
     }
     if (db_res.migrated_legacy && !db_res.migration_note.empty()) {
         std::printf("[xcMusic] %s\n", db_res.migration_note.c_str());

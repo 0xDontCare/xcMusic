@@ -1,5 +1,6 @@
 #include "ui/app_window.hpp"
 #include "ui/theme_loader.hpp"
+#include "core/app_paths.hpp"
 #include "core/version.hpp"
 
 #include <SDL3/SDL.h>
@@ -180,12 +181,25 @@ void AppWindow::render_modals(const ThemePalette& pal) {
         }
         ImGui::SameLine();
         if (ImGui::SmallButton("[Open Local LICENSE.md]")) {
+            namespace fs = std::filesystem;
             std::error_code ec;
-            auto abs_lic = std::filesystem::absolute("LICENSE.md", ec);
-            if (!ec && std::filesystem::exists(abs_lic, ec)) {
-                std::string uri = "file://" + abs_lic.string();
-                SDL_OpenURL(uri.c_str());
-            } else {
+            fs::path exe_dir(executable_directory());
+            const fs::path candidates[] = {
+                exe_dir / "LICENSE.md",
+                exe_dir.parent_path() / "LICENSE.md",
+                fs::absolute("LICENSE.md", ec)
+            };
+            bool opened = false;
+            for (const auto& cand : candidates) {
+                std::error_code cec;
+                if (!cand.empty() && fs::is_regular_file(cand, cec)) {
+                    std::string uri = "file://" + fs::weakly_canonical(cand, cec).string();
+                    SDL_OpenURL(uri.c_str());
+                    opened = true;
+                    break;
+                }
+            }
+            if (!opened) {
                 SDL_OpenURL("https://www.gnu.org/licenses/agpl-3.0.html");
             }
         }

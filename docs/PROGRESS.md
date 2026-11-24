@@ -5,13 +5,36 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 16 (`v0.9.0`: Expanded Classical DSP AutoDJ Transition Engine `T5`–`T10`) Released** — Merged to `main` and tagged `v0.9.0`. Next active milestone is **Phase 17 (`v1.0.0`: Linux Portable Client Packaging & Production Release)** on `develop`.
-- **Active Branch**: `develop` (synced with `v0.9.0` on `main`).
-- **Build Status**: Compiles cleanly with zero warnings in both `Debug` (`XCMUSIC_BUILD_TESTS=ON`) and `Release` (`XCMUSIC_BUILD_TESTS=OFF`, zero test symbols, no `libFLAC`) modes via `./scripts/build.sh`; `ctest --test-dir build --output-on-failure -j6` passes all 6 modular verification suites (`db_library`, `audio_dsp`, `autodj`, `replaygain`, `ui_themes`, `mpris`).
+- **Current Phase**: **Phase 17 (`v1.0.0`: Linux Portable Client Packaging & Production Release) Released** — All mainline Linux milestones (Phases 0–17) are complete, verified, merged to `main`, and tagged `v1.0.0`. Ready to branch parallel long-term tracks (`Track W: feat/win7-port`, `Track N1: feat/lan-mesh`, `Track N2: feat/wan-gateway`) off `develop`.
+- **Active Branch**: `develop` (synced with `v1.0.0` on `main`).
+- **Build Status**: Compiles cleanly with zero warnings in both `Debug` (`XCMUSIC_BUILD_TESTS=ON`) and `Release` (`XCMUSIC_BUILD_TESTS=OFF`, zero test/demo symbols, no `libFLAC`) modes via `./scripts/build.sh`; `ctest --test-dir build --output-on-failure -j6` passes all 6 modular verification suites (`db_library`, `audio_dsp`, `autodj`, `replaygain`, `ui_themes`, `mpris`); `./scripts/package_linux.sh` produces and verifies `dist/xcMusic-v1.0.0-linux-x86_64.tar.gz` + `.sha256` outside the repository tree.
 
 ---
 
 ## Session Log
+
+### Session 24 — 2026-11-25: Phase 17 (`v1.0.0`) — Linux Portable Client Packaging & Production Release
+- **Completed**:
+  1. **CMake Portable `$ORIGIN/lib` RPATH, Install Rules & Version Bump (`CMakeLists.txt`, `src/core/version.hpp`, `.gitignore`)**:
+     - Bumped version to `v1.0.0` (`1.0.0`, `2026-11-25`) and added `dist/` to `.gitignore`.
+     - Configured `xcMusic` target with `BUILD_RPATH "$ORIGIN/lib"`, `INSTALL_RPATH "$ORIGIN/lib"`, `INSTALL_RPATH_USE_LINK_PATH FALSE`, and `-Wl,--disable-new-dtags` on Linux/ELF (`DT_RPATH` so bundled shared libraries and their transitive dependencies resolve cleanly from `./lib/` without requiring `patchelf`).
+     - Added `CMakeLists.txt` `install(...)` rules staging `xcMusic`, `themes/*.theme`, `assets/`, `LICENSE.md`, `packaging/xcMusic.desktop`, `packaging/run_xcmusic.sh`, and `packaging/install_desktop.sh`.
+  2. **Application Icons, Desktop Identity & Portable Path Discovery (`assets/icons/`, `src/ui/app_window.cpp`, `src/ui/theme_loader.cpp`, `src/ui/panels/modals.cpp`, `src/main.cpp`)**:
+     - Created vector SVG icon `assets/icons/xcmusic.svg` (`256×256` viewBox) and rendered transparent RGBA PNG `assets/icons/xcmusic.png` (`256×256`).
+     - Set SDL3 application metadata and Wayland `SDL_HINT_APP_ID = "xcmusic"` (matching `xcmusic.desktop`, `StartupWMClass=xcmusic`, and MPRIS2 `DesktopEntry="xcmusic"`) and applied `assets/icons/xcmusic.png` via `SDL_SetWindowIcon` in `AppWindow::init()`.
+     - Updated `ThemeRegistry::bundled_themes_dir()` (`src/ui/theme_loader.cpp`) and `[Open Local LICENSE.md]` (`src/ui/panels/modals.cpp`) to resolve `<exe_dir>/...` first (then `<exe_dir>/../...`, then CWD) so portable/installed bundles are never shadowed by unrelated CWD directories.
+     - Audited `About xcMusic` acknowledgements (confirmed zero `libFLAC`, all 14 active dependencies listed accurately) and added `--print-paths` CLI diagnostics to `src/main.cpp`.
+  3. **Portable Packaging Templates & Automated Verification Script (`packaging/`, `scripts/package_linux.sh`)**:
+     - Added Freedesktop desktop template `packaging/xcMusic.desktop`, portable launcher `packaging/run_xcmusic.sh` (sets `LD_LIBRARY_PATH` and defaults to `--portable` unless `--xdg` or `--db-path` is passed), and user-space `packaging/install_desktop.sh` (`--portable` / `--uninstall`, installing `xcmusic.desktop` + hicolor SVG/PNG icons under `$XDG_DATA_HOME`).
+     - Implemented `scripts/package_linux.sh`: configures and builds a clean Release build (`XCMUSIC_BUILD_TESTS=OFF`), installs into staging, strips `xcMusic`, performs transitive `ldd` collection of non-core runtime `.so` libraries (`libSDL3`, `libsqlite3`, `libtag`, `librubberband`, `libfftw3`/`libfftw3f`, `libsamplerate`, `libxxhash`, `libopusfile`/`libopus`, `libvorbisfile`/`libvorbis`, `libogg`) while excluding ABI-bound base/C++/GPU/Wayland/X11/systemd/audio/font/GLib system libraries, packages `dist/xcMusic-v1.0.0-linux-x86_64.tar.gz` + `.sha256`, and runs full post-package verification in a clean `/tmp` directory outside the repository tree (`$ORIGIN/lib` RPATH, stripped binary, zero test/demo strings, zero unresolved `ldd` symbols with `LD_LIBRARY_PATH` unset, relative `themes/` 5/5 + `LICENSE.md` + `--portable` + XDG `--print-paths`, `install_desktop.sh` + `desktop-file-validate` + `--uninstall`).
+  4. **Verification & `v1.0.0` Production Release (`docs/*`, `AGENTS.md`)**:
+     - Verified zero compiler warnings across both `Debug` (`./scripts/build.sh Debug`, 6/6 CTest suites passing) and `Release` (`./scripts/package_linux.sh`, all post-package checks passing).
+     - Updated `docs/ROADMAP.md`, `docs/PROGRESS.md`, `docs/ARCHITECTURE.md`, and `AGENTS.md`, committed on `develop`, merged `--no-ff` to `main`, tagged `v1.0.0`, and returned to `develop`.
+- **Immediate Next Steps for Next Session**:
+  - Choose and branch a Parallel Long-Term Development Track off `develop`:
+    - **Track W (`feat/win7-port`)**: Windows 7 SP1 x64 native port (`src/platform/` abstraction, SDL3 Win7 compatibility gate, UTF-16 I/O, native DWM Aero Glass).
+    - **Track N1 (`feat/lan-mesh`)**: LAN library federation (`/xcmusic/v1/*` HTTPS + mDNS/PIN/TOFU pairing, MIR sync, RT-safe HTTP Range prefetch cache for hybrid local/streamed AutoDJ).
+    - **Track N2 (`feat/wan-gateway`)**: Self-hosted WAN gateway (`--gateway`, Opus transcoding, OpenSubsonic `/rest/*` compatibility) & native Android companion app.
 
 ### Session 23 — 2026-11-24: Phase 16 (`v0.9.0`) — Expanded Classical DSP AutoDJ Transition Engine (`T5`–`T10`)
 - **Completed**:
