@@ -35,6 +35,7 @@ bool xcm_spsc_init(xcm_spsc_ring_t *rb, size_t capacity_frames, size_t channels)
     rb->channels = channels;
     __atomic_store_n(&rb->write_pos, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&rb->read_pos, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&rb->flush_requested, 0u, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -47,18 +48,31 @@ void xcm_spsc_free(xcm_spsc_ring_t *rb) {
 
 void xcm_spsc_clear(xcm_spsc_ring_t *rb) {
     if (!rb) return;
-    size_t w = __atomic_load_n(&rb->write_pos, __ATOMIC_RELAXED);
+    __atomic_store_n(&rb->flush_requested, 0u, __ATOMIC_RELEASE);
+    size_t w = __atomic_load_n(&rb->write_pos, __ATOMIC_ACQUIRE);
     __atomic_store_n(&rb->read_pos, w, __ATOMIC_RELEASE);
+}
+
+void xcm_spsc_request_flush(xcm_spsc_ring_t *rb) {
+    if (!rb) return;
+    __atomic_store_n(&rb->flush_requested, 1u, __ATOMIC_RELEASE);
+}
+
+bool xcm_spsc_is_flush_pending(const xcm_spsc_ring_t *rb) {
+    if (!rb) return false;
+    return __atomic_load_n(&rb->flush_requested, __ATOMIC_ACQUIRE) != 0u;
 }
 
 size_t xcm_spsc_available_read(const xcm_spsc_ring_t *rb) {
     size_t w = __atomic_load_n(&rb->write_pos, __ATOMIC_ACQUIRE);
-    size_t r = __atomic_load_n(&rb->read_pos, __ATOMIC_RELAXED);
+    size_t r = __atomic_load_n(&rb->read_pos, __ATOMIC_ACQUIRE);
     return w - r;
 }
 
 size_t xcm_spsc_available_write(const xcm_spsc_ring_t *rb) {
-    return rb->capacity_frames - xcm_spsc_available_read(rb);
+    size_t w = __atomic_load_n(&rb->write_pos, __ATOMIC_RELAXED);
+    size_t r = __atomic_load_n(&rb->read_pos, __ATOMIC_ACQUIRE);
+    return rb->capacity_frames - (w - r);
 }
 
 size_t xcm_spsc_push(xcm_spsc_ring_t *rb, const float *frames, size_t frame_count) {
@@ -93,6 +107,15 @@ size_t xcm_spsc_push(xcm_spsc_ring_t *rb, const float *frames, size_t frame_coun
 }
 
 size_t xcm_spsc_pop(xcm_spsc_ring_t *rb, float *frames, size_t frame_count) {
+    if (!rb || !rb->buffer) {
+        return 0;
+    }
+    if (__atomic_exchange_n(&rb->flush_requested, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        size_t w = __atomic_load_n(&rb->write_pos, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&rb->read_pos, w, __ATOMIC_RELEASE);
+        return 0;
+    }
+
     size_t avail = xcm_spsc_available_read(rb);
     size_t to_read = (frame_count < avail) ? frame_count : avail;
     if (to_read == 0) {

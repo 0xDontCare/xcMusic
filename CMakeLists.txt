@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(xcMusic
-    VERSION 0.7.2
+    VERSION 0.8.0
     DESCRIPTION "High-density Linux/Wayland music player with Classical DSP AutoDJ Engine"
     LANGUAGES C CXX
 )
@@ -17,17 +17,26 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Export compile_commands.json for clangd and tooling
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Build standalone test suite by default in Debug builds; exclude from Release builds by default
+set(_XCMUSIC_TESTS_DEFAULT OFF)
+if(NOT CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(_XCMUSIC_TESTS_DEFAULT ON)
+endif()
+option(XCMUSIC_BUILD_TESTS "Build standalone xcMusic_tests verification executable and register CTest suites" ${_XCMUSIC_TESTS_DEFAULT})
+
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 
 # System dependencies via pkg-config
+# Note: FLAC decoding is provided directly by miniaudio's built-in dr_flac; libFLAC is not needed.
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
 pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client wayland-egl)
 pkg_check_modules(OPENGL REQUIRED IMPORTED_TARGET opengl egl)
 pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
-pkg_check_modules(CODECS REQUIRED IMPORTED_TARGET vorbis vorbisfile opus opusfile flac)
+pkg_check_modules(CODECS REQUIRED IMPORTED_TARGET vorbis vorbisfile opus opusfile)
 pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
+pkg_check_modules(FONTCONFIG IMPORTED_TARGET fontconfig)
 pkg_check_modules(RUBBERBAND REQUIRED IMPORTED_TARGET rubberband)
 pkg_check_modules(FFTW3F REQUIRED IMPORTED_TARGET fftw3f)
 pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
@@ -43,7 +52,6 @@ endif()
 
 add_library(imgui STATIC
     "${IMGUI_DIR}/imgui.cpp"
-    "${IMGUI_DIR}/imgui_demo.cpp"
     "${IMGUI_DIR}/imgui_draw.cpp"
     "${IMGUI_DIR}/imgui_tables.cpp"
     "${IMGUI_DIR}/imgui_widgets.cpp"
@@ -70,10 +78,10 @@ target_link_libraries(imgui PUBLIC
 )
 
 # -----------------------------------------------------------------------------
-# Main Executable: xcMusic
+# Core Static Library: xcmusic_core (shared by xcMusic and xcMusic_tests)
 # -----------------------------------------------------------------------------
-add_executable(xcMusic
-    src/main.cpp
+add_library(xcmusic_core STATIC
+    src/core/app_paths.cpp
     src/dsp/dsp_primitives.c
     src/dsp/fft_analyzer.cpp
     src/audio/decoder.cpp
@@ -85,7 +93,13 @@ add_executable(xcMusic
     src/db/database.cpp
     src/db/library_scanner.cpp
     src/mpris/mpris_service.c
-    src/ui/ui_state.cpp
+    src/ui/ui_async_worker.cpp
+    src/ui/ui_state_core.cpp
+    src/ui/ui_state_search.cpp
+    src/ui/ui_state_queue.cpp
+    src/ui/ui_state_metadata.cpp
+    src/ui/ui_state_autodj.cpp
+    src/ui/ui_state_session.cpp
     src/ui/theme_loader.cpp
     src/ui/theme.cpp
     src/ui/wayland_blur.cpp
@@ -103,23 +117,23 @@ add_executable(xcMusic
     src/ui/app_window.cpp
 )
 
-target_include_directories(xcMusic PRIVATE
+target_include_directories(xcmusic_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
-target_include_directories(xcMusic SYSTEM PRIVATE
+target_include_directories(xcmusic_core SYSTEM PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb"
 )
 
-target_compile_options(xcMusic PRIVATE
+target_compile_options(xcmusic_core PRIVATE
     -Wall
     -Wextra
     -Wpedantic
     -Wno-unused-parameter
 )
 
-target_link_libraries(xcMusic PRIVATE
+target_link_libraries(xcmusic_core PUBLIC
     imgui
     Threads::Threads
     PkgConfig::SDL3
@@ -136,3 +150,68 @@ target_link_libraries(xcMusic PRIVATE
     m
     dl
 )
+
+if(FONTCONFIG_FOUND)
+    target_compile_definitions(xcmusic_core PUBLIC XCMUSIC_HAS_FONTCONFIG=1)
+    target_link_libraries(xcmusic_core PUBLIC PkgConfig::FONTCONFIG)
+endif()
+
+# -----------------------------------------------------------------------------
+# Production Application Executable: xcMusic
+# -----------------------------------------------------------------------------
+add_executable(xcMusic
+    src/main.cpp
+)
+
+target_compile_options(xcMusic PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wno-unused-parameter
+)
+
+target_link_libraries(xcMusic PRIVATE
+    xcmusic_core
+)
+
+# -----------------------------------------------------------------------------
+# Optional Standalone Test Runner & CTest Registration: xcMusic_tests
+# -----------------------------------------------------------------------------
+if(XCMUSIC_BUILD_TESTS)
+    enable_testing()
+
+    add_executable(xcMusic_tests
+        tests/test_main.cpp
+        tests/test_helpers.cpp
+        tests/test_db_library.cpp
+        tests/test_audio_dsp.cpp
+        tests/test_autodj.cpp
+        tests/test_replaygain.cpp
+        tests/test_ui_themes.cpp
+        tests/test_mpris.cpp
+    )
+
+    target_include_directories(xcMusic_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    )
+
+    target_compile_options(xcMusic_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wno-unused-parameter
+    )
+
+    target_link_libraries(xcMusic_tests PRIVATE
+        xcmusic_core
+    )
+
+    set(_XCMUSIC_SUITES db_library audio_dsp autodj replaygain ui_themes mpris)
+    foreach(_suite IN LISTS _XCMUSIC_SUITES)
+        add_test(
+            NAME ${_suite}
+            COMMAND xcMusic_tests --suite ${_suite}
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+    endforeach()
+endif()

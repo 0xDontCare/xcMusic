@@ -1848,7 +1848,13 @@ std::vector<std::string> DatabaseManager::import_m3u8(const std::string& m3u_pat
 // =============================================================================
 // Persistent Player Session State
 // =============================================================================
-bool DatabaseManager::save_session_state(const DbSessionState& state) {
+bool DatabaseManager::save_session_state(const DbSessionState& state,
+                                         bool write_session_row,
+                                         bool write_queue) {
+    if (!write_session_row && !write_queue) {
+        return true;
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
     if (!db_) return false;
 
@@ -1886,96 +1892,108 @@ bool DatabaseManager::save_session_state(const DbSessionState& state) {
     )SQL";
 
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kUpsertSessionSql, -1, &stmt, nullptr) != SQLITE_OK) {
-        return false;
+    if (write_session_row) {
+        if (sqlite3_prepare_v2(db_, kUpsertSessionSql, -1, &stmt, nullptr) != SQLITE_OK) {
+            return false;
+        }
     }
 
     execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
 
-    sqlite3_bind_double(stmt, 1,  static_cast<double>(state.volume_pct));
-    sqlite3_bind_double(stmt, 2,  static_cast<double>(state.pan_balance));
-    sqlite3_bind_double(stmt, 3,  state.elapsed_sec);
-    sqlite3_bind_int(stmt,    4,  state.active_queue_pos);
-    sqlite3_bind_int(stmt,    5,  state.selected_queue_pos);
-    sqlite3_bind_int(stmt,    6,  state.repeat_mode);
-    sqlite3_bind_int(stmt,    7,  state.shuffle_enabled ? 1 : 0);
-    sqlite3_bind_int(stmt,    8,  state.clock_show_remaining ? 1 : 0);
-    sqlite3_bind_int(stmt,    9,  state.mini_vis_mode);
-    sqlite3_bind_double(stmt, 10, static_cast<double>(state.vis_smoothing));
-    sqlite3_bind_int(stmt,    11, state.theme_id);
-    sqlite3_bind_int(stmt,    12, state.workspace_tab);
-    sqlite3_bind_int(stmt,    13, state.top_deck_tab);
-    sqlite3_bind_int(stmt,    14, state.library_nav);
-    sqlite3_bind_int(stmt,    15, state.playlist_collapsed ? 1 : 0);
-    sqlite3_bind_int(stmt,    16, state.eq_enabled ? 1 : 0);
-    sqlite3_bind_int(stmt,    17, state.eq_auto ? 1 : 0);
-    sqlite3_bind_int(stmt,    18, state.eq_preset_idx);
-    sqlite3_bind_double(stmt, 19, static_cast<double>(state.preamp_db));
-    sqlite3_bind_blob(stmt,   20, state.eq_bands_db, static_cast<int>(sizeof(state.eq_bands_db)), SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt,    21, state.sort_column_idx);
-    sqlite3_bind_int(stmt,    22, state.sort_ascending ? 1 : 0);
-    sqlite3_bind_text(stmt,   23, state.browser_current_dir.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt,    24, state.audio_backend_idx);
-    sqlite3_bind_int(stmt,    25, state.buffer_latency_ms);
-    sqlite3_bind_int(stmt,    26, state.gapless_playback ? 1 : 0);
-    sqlite3_bind_int(stmt,    27, state.replaygain_enabled ? 1 : 0);
-    sqlite3_bind_int(stmt,    28, state.close_to_tray ? 1 : 0);
-    sqlite3_bind_int(stmt,    29, state.ui_scale_mode);
-    sqlite3_bind_int64(stmt,  30, static_cast<sqlite3_int64>(state.table_column_mask));
-    sqlite3_bind_text(stmt,   31, state.tracks_table_layout.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt,   32, state.artists_table_layout.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt,   33, state.albums_table_layout.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt,    34, state.autodj_source_idx);
-    sqlite3_bind_double(stmt, 35, static_cast<double>(state.music_square_valence));
-    sqlite3_bind_double(stmt, 36, static_cast<double>(state.music_square_arousal));
-    sqlite3_bind_double(stmt, 37, static_cast<double>(state.music_square_sharpness));
-    sqlite3_bind_int(stmt,    38, state.full_vis_mode);
-    sqlite3_bind_int(stmt,    39, state.aero_tint_preset);
-    sqlite3_bind_double(stmt, 40, static_cast<double>(state.aero_glass_opacity));
-    sqlite3_bind_int(stmt,    41, state.music_square_enabled ? 1 : 0);
-    sqlite3_bind_double(stmt, 42, static_cast<double>(state.standard_crossfade_sec));
-    sqlite3_bind_text(stmt,   43, state.active_theme_key.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = true;
+    if (write_session_row && stmt) {
+        sqlite3_bind_double(stmt, 1,  static_cast<double>(state.volume_pct));
+        sqlite3_bind_double(stmt, 2,  static_cast<double>(state.pan_balance));
+        sqlite3_bind_double(stmt, 3,  state.elapsed_sec);
+        sqlite3_bind_int(stmt,    4,  state.active_queue_pos);
+        sqlite3_bind_int(stmt,    5,  state.selected_queue_pos);
+        sqlite3_bind_int(stmt,    6,  state.repeat_mode);
+        sqlite3_bind_int(stmt,    7,  state.shuffle_enabled ? 1 : 0);
+        sqlite3_bind_int(stmt,    8,  state.clock_show_remaining ? 1 : 0);
+        sqlite3_bind_int(stmt,    9,  state.mini_vis_mode);
+        sqlite3_bind_double(stmt, 10, static_cast<double>(state.vis_smoothing));
+        sqlite3_bind_int(stmt,    11, state.theme_id);
+        sqlite3_bind_int(stmt,    12, state.workspace_tab);
+        sqlite3_bind_int(stmt,    13, state.top_deck_tab);
+        sqlite3_bind_int(stmt,    14, state.library_nav);
+        sqlite3_bind_int(stmt,    15, state.playlist_collapsed ? 1 : 0);
+        sqlite3_bind_int(stmt,    16, state.eq_enabled ? 1 : 0);
+        sqlite3_bind_int(stmt,    17, state.eq_auto ? 1 : 0);
+        sqlite3_bind_int(stmt,    18, state.eq_preset_idx);
+        sqlite3_bind_double(stmt, 19, static_cast<double>(state.preamp_db));
+        sqlite3_bind_blob(stmt,   20, state.eq_bands_db, static_cast<int>(sizeof(state.eq_bands_db)), SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt,    21, state.sort_column_idx);
+        sqlite3_bind_int(stmt,    22, state.sort_ascending ? 1 : 0);
+        sqlite3_bind_text(stmt,   23, state.browser_current_dir.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt,    24, state.audio_backend_idx);
+        sqlite3_bind_int(stmt,    25, state.buffer_latency_ms);
+        sqlite3_bind_int(stmt,    26, state.gapless_playback ? 1 : 0);
+        sqlite3_bind_int(stmt,    27, state.replaygain_enabled ? 1 : 0);
+        sqlite3_bind_int(stmt,    28, state.close_to_tray ? 1 : 0);
+        sqlite3_bind_int(stmt,    29, state.ui_scale_mode);
+        sqlite3_bind_int64(stmt,  30, static_cast<sqlite3_int64>(state.table_column_mask));
+        sqlite3_bind_text(stmt,   31, state.tracks_table_layout.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt,   32, state.artists_table_layout.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt,   33, state.albums_table_layout.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt,    34, state.autodj_source_idx);
+        sqlite3_bind_double(stmt, 35, static_cast<double>(state.music_square_valence));
+        sqlite3_bind_double(stmt, 36, static_cast<double>(state.music_square_arousal));
+        sqlite3_bind_double(stmt, 37, static_cast<double>(state.music_square_sharpness));
+        sqlite3_bind_int(stmt,    38, state.full_vis_mode);
+        sqlite3_bind_int(stmt,    39, state.aero_tint_preset);
+        sqlite3_bind_double(stmt, 40, static_cast<double>(state.aero_glass_opacity));
+        sqlite3_bind_int(stmt,    41, state.music_square_enabled ? 1 : 0);
+        sqlite3_bind_double(stmt, 42, static_cast<double>(state.standard_crossfade_sec));
+        sqlite3_bind_text(stmt,   43, state.active_theme_key.c_str(), -1, SQLITE_TRANSIENT);
 
-    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
-    sqlite3_finalize(stmt);
+        ok = (sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+    }
 
-    execute_sql_unlocked("DELETE FROM session_queue;");
-    if (!state.queue_items.empty()) {
-        sqlite3_stmt* q_stmt = nullptr;
-        if (sqlite3_prepare_v2(db_, "INSERT INTO session_queue(position, track_id, filepath) VALUES (?1, ?2, ?3);",
-                               -1, &q_stmt, nullptr) == SQLITE_OK) {
-            int pos = 0;
-            for (const auto& item : state.queue_items) {
-                if (item.track_id == 0 && item.filepath.empty()) continue;
-                sqlite3_reset(q_stmt);
-                sqlite3_bind_int(q_stmt, 1, pos++);
-                if (item.track_id != 0) {
-                    sqlite3_bind_int64(q_stmt, 2, static_cast<sqlite3_int64>(item.track_id));
-                    sqlite3_bind_text(q_stmt, 3, "", -1, SQLITE_STATIC);
-                } else {
-                    // Untracked queue item: persist by filepath only
-                    sqlite3_bind_int64(q_stmt, 2, 0);
-                    sqlite3_bind_text(q_stmt, 3, item.filepath.c_str(), -1, SQLITE_TRANSIENT);
+    if (write_queue) {
+        execute_sql_unlocked("DELETE FROM session_queue;");
+        if (!state.queue_items.empty()) {
+            sqlite3_stmt* q_stmt = nullptr;
+            if (sqlite3_prepare_v2(db_, "INSERT INTO session_queue(position, track_id, filepath) VALUES (?1, ?2, ?3);",
+                                   -1, &q_stmt, nullptr) == SQLITE_OK) {
+                int pos = 0;
+                for (const auto& item : state.queue_items) {
+                    if (item.track_id == 0 && item.filepath.empty()) continue;
+                    sqlite3_reset(q_stmt);
+                    sqlite3_bind_int(q_stmt, 1, pos++);
+                    if (item.track_id != 0) {
+                        sqlite3_bind_int64(q_stmt, 2, static_cast<sqlite3_int64>(item.track_id));
+                        sqlite3_bind_text(q_stmt, 3, "", -1, SQLITE_STATIC);
+                    } else {
+                        // Untracked queue item: persist by filepath only
+                        sqlite3_bind_int64(q_stmt, 2, 0);
+                        sqlite3_bind_text(q_stmt, 3, item.filepath.c_str(), -1, SQLITE_TRANSIENT);
+                    }
+                    sqlite3_step(q_stmt);
                 }
-                sqlite3_step(q_stmt);
+                sqlite3_finalize(q_stmt);
             }
-            sqlite3_finalize(q_stmt);
-        }
-    } else if (!state.queue_track_ids.empty()) {
-        sqlite3_stmt* q_stmt = nullptr;
-        if (sqlite3_prepare_v2(db_, "INSERT INTO session_queue(position, track_id, filepath) VALUES (?1, ?2, '');",
-                               -1, &q_stmt, nullptr) == SQLITE_OK) {
-            for (size_t i = 0; i < state.queue_track_ids.size(); ++i) {
-                sqlite3_reset(q_stmt);
-                sqlite3_bind_int(q_stmt, 1, static_cast<int>(i));
-                sqlite3_bind_int64(q_stmt, 2, static_cast<sqlite3_int64>(state.queue_track_ids[i]));
-                sqlite3_step(q_stmt);
+        } else if (!state.queue_track_ids.empty()) {
+            sqlite3_stmt* q_stmt = nullptr;
+            if (sqlite3_prepare_v2(db_, "INSERT INTO session_queue(position, track_id, filepath) VALUES (?1, ?2, '');",
+                                   -1, &q_stmt, nullptr) == SQLITE_OK) {
+                for (size_t i = 0; i < state.queue_track_ids.size(); ++i) {
+                    sqlite3_reset(q_stmt);
+                    sqlite3_bind_int(q_stmt, 1, static_cast<int>(i));
+                    sqlite3_bind_int64(q_stmt, 2, static_cast<sqlite3_int64>(state.queue_track_ids[i]));
+                    sqlite3_step(q_stmt);
+                }
+                sqlite3_finalize(q_stmt);
             }
-            sqlite3_finalize(q_stmt);
         }
     }
 
-    return execute_sql_unlocked("COMMIT;") && ok;
+    const bool committed = execute_sql_unlocked("COMMIT;") && ok;
+    if (committed) {
+        if (write_session_row) session_row_writes_++;
+        if (write_queue)       session_queue_writes_++;
+    }
+    return committed;
 }
 
 bool DatabaseManager::load_session_state(DbSessionState& out_state) {

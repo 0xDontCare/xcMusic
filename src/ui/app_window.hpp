@@ -29,7 +29,6 @@ public:
     AppWindow& operator=(const AppWindow&) = delete;
 
     bool init(const char* title, int width, int height,
-              xcm_eq10_t* eq_ptr,
               AudioEngine* audio_ptr = nullptr,
               DatabaseManager* db_ptr = nullptr,
               xcm_mpris_service_t* mpris_ptr = nullptr);
@@ -39,14 +38,11 @@ public:
     void request_window_close_or_tray();
     void restore_from_tray();
     bool is_hidden_to_tray() const noexcept { return window_hidden_to_tray_; }
-    bool verify_headless_ui_pass(xcm_eq10_t* eq_ptr,
-                                 AudioEngine* audio_ptr = nullptr,
-                                 DatabaseManager* db_ptr = nullptr);
-    static bool verify_full_table_autofit_headless();
 
     UiState& state() noexcept { return state_; }
 
 private:
+    friend struct AppWindowTestAccessor;
     static SDL_HitTestResult SDLCALL hit_test_callback(SDL_Window* win, const SDL_Point* area, void* data);
     static void SDLCALL on_add_files_dialog(void* userdata, const char* const* filelist, int filter);
     static void SDLCALL on_add_folder_dialog(void* userdata, const char* const* filelist, int filter);

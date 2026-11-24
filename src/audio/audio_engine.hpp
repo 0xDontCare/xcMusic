@@ -13,9 +13,16 @@
 #include <thread>
 #include <vector>
 
+struct ma_context;
 struct ma_device;
 
 namespace xcm {
+
+struct Eq10Params {
+    bool  enabled                         = true;
+    float preamp_db                       = 0.0f;
+    float band_gains_db[XCM_EQ_BAND_COUNT] = {0.0f};
+};
 
 class AudioEngine {
 public:
@@ -26,8 +33,34 @@ public:
     AudioEngine& operator=(const AudioEngine&) = delete;
 
     bool init_dsp_buffers(float sample_rate = 44100.0f);
-    bool start_device();
+
+    /**
+     * Starts audio hardware output & DSP worker thread using either the passed
+     * backend/latency settings or the last configured settings (0=PipeWire, 1=PulseAudio,
+     * 2=ALSA Direct; latency clamped to 4..40 ms).
+     */
+    bool start_device(int backend_idx = -1, int buffer_latency_ms = -1);
+
+    /**
+     * Configures (and live-reopens if already running) the audio backend priority,
+     * hardware period size, and software ring-buffer headroom without disrupting
+     * open decoders or playback position.
+     */
+    bool reconfigure_output(int backend_idx, int buffer_latency_ms);
+
     void shutdown();
+
+    static uint32_t compute_period_size_frames(float sample_rate, int buffer_latency_ms) noexcept;
+    static size_t   compute_target_queued_frames(float sample_rate,
+                                                 int buffer_latency_ms,
+                                                 size_t ring_capacity_frames) noexcept;
+
+    int         requested_backend_idx() const noexcept { return requested_backend_idx_.load(std::memory_order_relaxed); }
+    int         requested_latency_ms() const noexcept { return requested_latency_ms_.load(std::memory_order_relaxed); }
+    uint32_t    configured_period_frames() const noexcept { return configured_period_frames_.load(std::memory_order_relaxed); }
+    size_t      target_queued_frames() const noexcept { return target_queued_frames_.load(std::memory_order_relaxed); }
+    bool        has_hw_device() const noexcept { return has_hw_device_.load(std::memory_order_acquire); }
+    std::string active_backend_name() const;
 
     /**
      * Loads a verified audio track into Deck A (primary deck) and optionally starts playback
@@ -129,6 +162,20 @@ public:
     void set_crossfade(float progress_0_to_1, bool active) noexcept;
 
     /**
+     * Lock-free thread-safe 10-Band Master Equalizer parameter controls.
+     * UI writes atomic values and bumps eq_params_version_; DSP thread applies
+     * biquad coefficient updates cleanly at block boundaries.
+     */
+    void       set_eq_enabled(bool enabled) noexcept;
+    bool       is_eq_enabled() const noexcept;
+    void       set_eq_preamp_db(float preamp_db) noexcept;
+    float      eq_preamp_db() const noexcept;
+    void       set_eq_band_gain(size_t band_idx, float gain_db) noexcept;
+    float      eq_band_gain(size_t band_idx) const noexcept;
+    void       set_eq_all(bool enabled, float preamp_db, const float bands_db[XCM_EQ_BAND_COUNT]) noexcept;
+    Eq10Params eq_params() const noexcept;
+
+    /**
      * ReplayGain playback normalization controls (lock-free atomics, click-free smoothing).
      */
     void  set_replaygain_enabled(bool enabled) noexcept;
@@ -173,13 +220,16 @@ public:
                            float out_scope_right_256[256] = nullptr,
                            VisAudioTelemetry* out_telemetry = nullptr);
 
-    xcm_eq10_t&          master_eq() noexcept { return master_eq_; }
-    const FftAnalyzer&   fft_analyzer() const noexcept { return fft_analyzer_; }
-    AudioStreamInfo      active_stream_info() const;
-    std::string          last_error() const;
-    float                current_fade_gain() const noexcept { return fade_gain_.load(std::memory_order_relaxed); }
+    const FftAnalyzer& fft_analyzer() const noexcept { return fft_analyzer_; }
+    AudioStreamInfo    active_stream_info() const;
+    std::string        last_error() const;
+    float              current_fade_gain() const noexcept { return fade_gain_.load(std::memory_order_relaxed); }
 
 private:
+    bool open_hw_device_unlocked(int backend_idx, int buffer_latency_ms);
+    void close_hw_device_unlocked();
+    void request_master_ring_flush() noexcept;
+    void sync_master_eq_on_dsp_thread() noexcept;
     void dsp_worker_loop();
     static void ma_data_callback(ma_device* pDevice, void* pOutput, const void* pInput, uint32_t frameCount);
 
@@ -189,12 +239,18 @@ private:
 
     xcm_spsc_ring_t       master_ring_{};
     xcm_spsc_ring_t       visualizer_ring_{};
-    xcm_eq10_t            master_eq_{};
-    xcm_lr4_crossover_t   deck_a_xo_{};
-    xcm_lr4_crossover_t   deck_b_xo_{};
+    xcm_eq10_t            master_eq_{}; // DSP-thread owned (never mutated directly from UI thread)
     AutoDjMixer           autodj_mixer_{};
     FftAnalyzer           fft_analyzer_{};
 
+    // Lock-free atomic Master EQ parameters synced at DSP block boundaries
+    std::atomic<bool>     eq_enabled_{true};
+    std::atomic<float>    eq_preamp_db_{0.0f};
+    std::atomic<float>    eq_band_gains_db_[XCM_EQ_BAND_COUNT]{};
+    std::atomic<uint32_t> eq_params_version_{0};
+    uint32_t              applied_eq_version_  = 0;
+
+    mutable std::mutex    device_mutex_;
     mutable std::mutex    deck_mutex_;
     mutable std::mutex    telemetry_mutex_;
     AutoDjTelemetry       cached_telemetry_{};
@@ -205,11 +261,18 @@ private:
     std::string           deck_b_filepath_;
     std::string           queue_next_filepath_;
     std::string           last_error_;
+    std::string           active_backend_name_{"None (Headless)"};
 
+    ma_context*           ma_ctx_              = nullptr;
     ma_device*            ma_dev_              = nullptr;
     std::thread           dsp_thread_;
     std::atomic<bool>     worker_running_{false};
     std::atomic<bool>     has_hw_device_{false};
+    std::atomic<int>      requested_backend_idx_{0};
+    std::atomic<int>      requested_latency_ms_{12};
+    std::atomic<uint32_t> configured_period_frames_{528};
+    std::atomic<size_t>   target_queued_frames_{4224};
+    std::atomic<uint64_t> stream_generation_{0};
 
     std::atomic<bool>     playing_{false};
     std::atomic<bool>     target_playing_{false};
