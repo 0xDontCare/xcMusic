@@ -280,6 +280,9 @@ void AppWindow::render_modals(const ThemePalette& pal) {
     render_search_help_modal(pal);
     render_theme_help_modal(pal);
     render_metadata_editor_modal(pal);
+    if (!state_.album_art_viewer.from_editor) {
+        render_album_art_viewer_modal(pal);
+    }
     ImGui::PopStyleVar(2);
 }
 
@@ -293,27 +296,31 @@ void AppWindow::render_search_help_modal(const ThemePalette& pal) {
         state_.show_search_help_modal = false;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(760.0f * s, 0.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(820.0f * s, 0.0f), ImGuiCond_Appearing);
     if (!ImGui::BeginPopupModal("Search Query Reference", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         return;
     }
 
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
-                       "Local Media Search & Structured Query Syntax");
+                       "Local Media Search, Structured Clauses & Relational Numeric Queries");
     ImGui::Separator();
 
-    ImGui::PushTextWrapPos(720.0f * s);
+    ImGui::PushTextWrapPos(780.0f * s);
     ImGui::TextUnformatted(
         "Free-Text Mode (no leading '?'): matches substrings (case-insensitive) across Title, Artist, "
         "Album, Genre, Album Artist, Composer, Publisher, Comment, and Filename.\n"
-        "Structured Query Mode (starts with '?'): evaluates one or more exact field clauses left-to-right "
-        "(logical AND) separated by '&'. Wrap values with spaces or '&' in quotes (\"...\" or '...') and "
-        "escape literal quotes with \\\". Field names ignore case, spaces, hyphens, and underscores.");
+        "Structured Query Mode (starts with '?'): evaluates one or more clauses left-to-right (logical AND) "
+        "separated by '&'. Wrap text values with spaces or '&' in quotes (\"...\" or '...') and escape literal "
+        "quotes with \\\". Field names ignore case, spaces, hyphens, and underscores.\n"
+        "Relational Numeric Operators (=, <, <=, >, >=): all numerical fields accept both direct operator syntax "
+        "(?year<2017, ?bpm>=124) and operator-after-equals syntax (?year=<2017, ?bpm=>=124) with optional quotes. "
+        "Unset/missing metadata values (0 for year/track/disc/bpm/bitrate/samplerate/size/length or absent ReplayGain) "
+        "are automatically excluded from < / <= comparisons.");
     ImGui::PopTextWrapPos();
 
     ImGui::Spacing();
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
-                       "Examples:  ?artist=\"Daft Punk\"&album=\"Discovery\"   |   ?genre=\"Electronic\"&bpm=\"124\"   |   ?key=\"8A\"&ext=\"flac\"");
+                       "Examples:  ?year=>=2010&year=<2020&bpm>=120&bpm<=132   |   ?rating>=4&length>3:30   |   ?size>=20MB&samplerate>=48kHz");
     ImGui::Spacing();
 
     static const struct {
@@ -321,34 +328,41 @@ void AppWindow::render_search_help_modal(const ThemePalette& pal) {
         const char* description;
         const char* example;
     } kQueryKeywords[] = {
-        {"artist",                   "Exact track artist name (case-insensitive)",                              "?artist=\"Daft Punk\""},
-        {"album",                    "Exact album title (case-insensitive)",                                    "?album=\"Discovery\""},
-        {"title",                    "Exact track title (case-insensitive)",                                    "?title=\"Aerodynamic\""},
-        {"genre",                    "Exact genre tag (case-insensitive)",                                      "?genre=\"Electronic\""},
-        {"albumartist",              "Exact album artist tag (also accepts album_artist / album-artist)",       "?albumartist=\"Various Artists\""},
-        {"composer",                 "Exact composer credit (case-insensitive)",                                "?composer=\"Thomas Bangalter\""},
-        {"publisher / label",        "Exact record label or publisher tag",                                     "?publisher=\"Virgin Records\""},
-        {"comment",                  "Exact comment field text (case-insensitive)",                             "?comment=\"Club Edit\""},
-        {"year / date",              "Exact 4-digit release year",                                              "?year=\"2001\""},
-        {"track / tracknum / tracknumber", "Exact track number on disc",                                        "?track=\"2\""},
-        {"disc / discnum / discnumber",    "Exact disc number",                                                 "?disc=\"1\""},
-        {"rating",                   "Exact star rating (0 to 5)",                                              "?rating=\"5\""},
-        {"bpm",                      "Effective BPM (integer: +/-0.5 tolerance, decimal: +/-0.06 tolerance)",   "?bpm=\"128\" or ?bpm=\"124.5\""},
-        {"key / camelot / initialkey", "Camelot code (1A-12B) or musical key (Am, C, F#m, Bb maj)",            "?key=\"8A\" or ?key=\"Am\""},
-        {"type / codec",             "Exact audio codec / format name (FLAC, MP3, Ogg Vorbis, Opus, WAV)",      "?type=\"FLAC\""},
-        {"ext / extension",          "Exact file extension (leading dot optional)",                             "?ext=\"flac\" or ?ext=\".mp3\""},
-        {"filename",                 "Exact filename including extension",                                      "?filename=\"01_Track.flac\""},
-        {"filepath / path",          "Exact full canonical file path on disk",                                  "?path=\"/music/track.flac\""}
+        {"artist",                        "Exact track artist name (case-insensitive)",                                      "?artist=\"Daft Punk\""},
+        {"album",                         "Exact album title (case-insensitive)",                                            "?album=\"Discovery\""},
+        {"title",                         "Exact track title (case-insensitive)",                                            "?title=\"Aerodynamic\""},
+        {"genre",                         "Exact genre tag (case-insensitive)",                                              "?genre=\"Electronic\""},
+        {"albumartist",                   "Exact album artist tag (also accepts album_artist / album-artist)",               "?albumartist=\"Various Artists\""},
+        {"composer",                      "Exact composer credit (case-insensitive)",                                        "?composer=\"Thomas Bangalter\""},
+        {"publisher / label",             "Exact record label or publisher tag",                                             "?publisher=\"Virgin Records\""},
+        {"comment",                       "Exact comment field text (case-insensitive)",                                     "?comment=\"Club Edit\""},
+        {"key / camelot / initialkey",    "Camelot code (1A-12B) or musical key (Am, C, F#m, Bb maj)",                       "?key=\"8A\" or ?key=\"Am\""},
+        {"type / codec",                  "Exact audio codec / format name (FLAC, MP3, Ogg Vorbis, Opus, WAV)",              "?type=\"FLAC\""},
+        {"ext / extension",               "Exact file extension (leading dot optional)",                                     "?ext=\"flac\" or ?ext=\".mp3\""},
+        {"filename",                      "Exact filename including extension",                                              "?filename=\"01_Track.flac\""},
+        {"filepath / path",               "Exact full canonical file path on disk",                                          "?path=\"/music/track.flac\""},
+        {"year / date  [=, <, <=, >, >=]","Release year (unset year=0 excluded from < / <=)",                                "?year=<2017 or ?year>=2010"},
+        {"track / tracknum / tracknumber","Track number on disc (supports =, <, <=, >, >=)",                                 "?track<=3 or ?track=2"},
+        {"disc / discnum / discnumber",   "Disc number (supports =, <, <=, >, >=)",                                          "?disc>=2 or ?disc=1"},
+        {"rating  [=, <, <=, >, >=]",     "Star rating 0..5 (0 = unrated)",                                                  "?rating>=4 or ?rating=>3"},
+        {"bpm  [=, <, <=, >, >=]",        "Effective BPM (= tolerance +/-0.5 int, +/-0.06 dec; optional 'bpm')",             "?bpm>=120&bpm<=132"},
+        {"length / duration",             "Track duration in seconds, MM:SS, HH:MM:SS, or 's'/'m' units",                    "?length>3:30&length<=6m"},
+        {"bitrate",                       "Stream bitrate in kbps (optional 'kbps' suffix)",                                 "?bitrate>=320kbps"},
+        {"playcount / plays",             "Play history count (0 = unplayed)",                                               "?plays>=5 or ?playcount=0"},
+        {"filesize / size",               "File size in bytes or KB / MB / GB (1024-based)",                                 "?size>=20MB&size<100MB"},
+        {"samplerate",                    "Sample rate in Hz or kHz (e.g. 44100, 48kHz, 96kHz)",                             "?samplerate>=48kHz"},
+        {"trackgain / track_gain",        "ReplayGain Track Gain in dB (optional 'dB'; absent excluded)",                    "?trackgain<=-6dB"},
+        {"albumgain / album_gain",        "ReplayGain Album Gain in dB (optional 'dB'; absent excluded)",                    "?albumgain>-4.5"}
     };
 
     if (ImGui::BeginTable("##SearchQueryRefTable", 3,
                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
                           ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuter,
-                          ImVec2(730.0f * s, 320.0f * s))) {
+                          ImVec2(790.0f * s, 340.0f * s))) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Keyword / Aliases", ImGuiTableColumnFlags_WidthFixed, 175.0f * s);
-        ImGui::TableSetupColumn("Description",       ImGuiTableColumnFlags_WidthStretch, 1.5f);
-        ImGui::TableSetupColumn("Example",           ImGuiTableColumnFlags_WidthFixed, 195.0f * s);
+        ImGui::TableSetupColumn("Keyword / Aliases", ImGuiTableColumnFlags_WidthFixed, 195.0f * s);
+        ImGui::TableSetupColumn("Description",       ImGuiTableColumnFlags_WidthStretch, 1.55f);
+        ImGui::TableSetupColumn("Example",           ImGuiTableColumnFlags_WidthFixed, 210.0f * s);
         ImGui::TableHeadersRow();
 
         for (const auto& kw : kQueryKeywords) {
@@ -452,6 +466,9 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
     if (!ImGui::BeginPopupModal("Metadata Editor / File Info", &modal_open, ImGuiWindowFlags_None)) {
         if (ed.is_open) {
             state_.metadata_editor_cancel_replaygain();
+            if (state_.album_art_viewer.from_editor) {
+                state_.close_album_art_viewer();
+            }
         }
         ed.is_open = false;
         return;
@@ -806,13 +823,30 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
                                               ? static_cast<ImTextureID>(editor_art_gl_tex_)
                                               : ImTextureID_Invalid;
                     draw_album_art_box(edl, art_min, art_max, single_trk, pal, state_.anim_time_sec, false, art_tex);
-                    ImGui::Dummy(ImVec2(art_sz, art_sz));
                     if (ed.art_width > 0 && ed.art_height > 0) {
+                        if (ImGui::InvisibleButton("##EdAlbumArtBtn", ImVec2(art_sz, art_sz))) {
+                            state_.open_album_art_viewer(*single_trk, true);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                            edl->AddRect(art_min, art_max, pal.accent_primary, 0.0f, 0, 2.0f);
+                            const int ow = (ed.art_orig_width > 0) ? ed.art_orig_width : ed.art_width;
+                            const int oh = (ed.art_orig_height > 0) ? ed.art_orig_height : ed.art_height;
+                            const char* sl = ed.art_source_label.empty() ? "Artwork" : ed.art_source_label.c_str();
+                            ImGui::SetTooltip("Click to view full-size album artwork\nOriginal: %d x %d px  (%s)", ow, oh, sl);
+                        }
+                        const int ow = (ed.art_orig_width > 0) ? ed.art_orig_width : ed.art_width;
+                        const int oh = (ed.art_orig_height > 0) ? ed.art_orig_height : ed.art_height;
                         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
-                                           "Artwork: %dx%d", ed.art_width, ed.art_height);
+                                           "Artwork: %dx%d px", ow, oh);
+                        if (!ed.art_source_label.empty()) {
+                            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                                               "%s", ed.art_source_label.c_str());
+                        }
                     } else {
+                        ImGui::Dummy(ImVec2(art_sz, art_sz));
                         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
-                                           "No Embedded Art");
+                                           "No Artwork Found");
                     }
 
                     ImGui::TableSetColumnIndex(1);
@@ -929,8 +963,16 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
     ImGui::SameLine();
     if (ImGui::Button("Close", ImVec2(95.0f * s, 26.0f * s))) {
         state_.metadata_editor_cancel_replaygain();
+        if (state_.album_art_viewer.from_editor) {
+            state_.close_album_art_viewer();
+        }
         ed.is_open = false;
         ImGui::CloseCurrentPopup();
+    }
+
+    // Render nested Album Art Viewer on top of Metadata Editor without closing unsaved edits
+    if (state_.album_art_viewer.from_editor) {
+        render_album_art_viewer_modal(pal);
     }
 
     ImGui::EndPopup();
@@ -1116,6 +1158,162 @@ void AppWindow::render_theme_help_modal(const ThemePalette& pal) {
     }
     ImGui::SameLine();
     if (ImGui::Button("Close", ImVec2(120.0f * s, 24.0f * s))) {
+        ImGui::CloseCurrentPopup();
+    }
+
+    ImGui::EndPopup();
+}
+
+// =============================================================================
+// CLICK-TO-ENLARGE HIGH-RESOLUTION ALBUM ART VIEWER MODAL (Phase 15)
+// =============================================================================
+void AppWindow::render_album_art_viewer_modal(const ThemePalette& pal) {
+    const float s = state_.ui_scale;
+    auto& vw = state_.album_art_viewer;
+
+    if (vw.open_requested) {
+        ImGui::OpenPopup("Album Art Viewer");
+        vw.open_requested    = false;
+        vw.opened_this_frame = true;
+    }
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    if (vp) {
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    }
+
+    bool modal_open = true;
+    ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize |
+                             ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoSavedSettings;
+    if (!ImGui::BeginPopupModal("Album Art Viewer", &modal_open, flags)) {
+        if (vw.is_open) {
+            state_.close_album_art_viewer();
+        }
+        return;
+    }
+    vw.is_open = true;
+
+    const float vp_w = vp ? vp->Size.x : 1360.0f;
+    const float vp_h = vp ? vp->Size.y : 820.0f;
+    const float max_img_w = std::max(240.0f * s, vp_w * 0.76f - 32.0f * s);
+    const float max_img_h = std::max(240.0f * s, vp_h * 0.74f - 110.0f * s);
+
+    // Determine active texture (prefer high-res viewer texture; fall back smoothly to thumbnail while decoding)
+    ImTextureID display_tex = ImTextureID_Invalid;
+    int tex_w = 0;
+    int tex_h = 0;
+    if (viewer_art_gl_tex_ != 0 && vw.width > 0 && vw.height > 0) {
+        display_tex = static_cast<ImTextureID>(viewer_art_gl_tex_);
+        tex_w = vw.width;
+        tex_h = vw.height;
+    } else if (vw.width > 0 && vw.height > 0) {
+        // Headless mode (no GL context) still uses decoded dimensions for aspect-ratio layout
+        tex_w = vw.width;
+        tex_h = vw.height;
+    } else if (vw.from_editor && editor_art_gl_tex_ != 0 && state_.metadata_editor.art_width > 0) {
+        display_tex = static_cast<ImTextureID>(editor_art_gl_tex_);
+        tex_w = (vw.original_width > 0) ? vw.original_width : state_.metadata_editor.art_width;
+        tex_h = (vw.original_height > 0) ? vw.original_height : state_.metadata_editor.art_height;
+    } else if (!vw.from_editor && cover_art_gl_tex_ != 0 && state_.cover_art_width > 0) {
+        display_tex = static_cast<ImTextureID>(cover_art_gl_tex_);
+        tex_w = (vw.original_width > 0) ? vw.original_width : state_.cover_art_width;
+        tex_h = (vw.original_height > 0) ? vw.original_height : state_.cover_art_height;
+    } else {
+        tex_w = (vw.original_width > 0) ? vw.original_width : 320;
+        tex_h = (vw.original_height > 0) ? vw.original_height : 320;
+    }
+
+    const float src_w = static_cast<float>(std::max(1, tex_w));
+    const float src_h = static_cast<float>(std::max(1, tex_h));
+    const float fit_scale = std::min(max_img_w / src_w, max_img_h / src_h);
+    // Display up to native size (or allow moderate upscale up to 2x for smaller covers while staying crisp)
+    const float max_upscale = (std::max(src_w, src_h) < 160.0f)
+                                  ? std::min(fit_scale, (260.0f * s) / std::max(src_w, src_h))
+                                  : 2.0f;
+    const float scale  = std::min(fit_scale, std::max(1.0f, max_upscale));
+    const float disp_w = std::max(64.0f * s, std::round(src_w * scale));
+    const float disp_h = std::max(64.0f * s, std::round(src_h * scale));
+
+    const float content_w = std::max(disp_w, 340.0f * s);
+    const float img_off_x = std::floor((content_w - disp_w) * 0.5f);
+    if (img_off_x > 0.0f) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + img_off_x);
+    }
+
+    ImVec2 img_min = ImGui::GetCursorScreenPos();
+    ImVec2 img_max(img_min.x + disp_w, img_min.y + disp_h);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(img_min, img_max, pal.bg_recessed);
+    if (display_tex != ImTextureID_Invalid) {
+        dl->AddImage(display_tex, img_min, img_max);
+    } else {
+        const char* status_txt = vw.loading ? "Decoding high-resolution artwork..." : "Artwork Preview";
+        ImVec2 ts = ImGui::CalcTextSize(status_txt);
+        dl->AddText(ImVec2(img_min.x + (disp_w - ts.x) * 0.5f, img_min.y + (disp_h - ts.y) * 0.5f),
+                    pal.text_secondary, status_txt);
+    }
+    dl->AddRect(img_min, img_max, pal.border_strong, 0.0f, 0, 1.0f);
+    ImGui::Dummy(ImVec2(disp_w, disp_h));
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Track / Album / Artist caption
+    const std::string primary_caption = !vw.title.empty() ? vw.title
+                                      : (!vw.album.empty() ? vw.album : "Album Artwork");
+    std::string secondary_caption;
+    if (!vw.artist.empty() && !vw.album.empty()) {
+        secondary_caption = vw.artist + " — " + vw.album;
+    } else if (!vw.artist.empty()) {
+        secondary_caption = vw.artist;
+    } else if (!vw.album.empty()) {
+        secondary_caption = vw.album;
+    }
+
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + content_w);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary), "%s", primary_caption.c_str());
+    if (!secondary_caption.empty()) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_primary), "%s", secondary_caption.c_str());
+    }
+
+    const int ow = (vw.original_width > 0) ? vw.original_width : vw.width;
+    const int oh = (vw.original_height > 0) ? vw.original_height : vw.height;
+    const char* src_text = (vw.source == CoverArtSource::Embedded) ? "Embedded"
+                         : (!vw.source_label.empty() ? vw.source_label.c_str()
+                         : (vw.source == CoverArtSource::Folder ? "Folder" : "Unknown"));
+    if (ow > 0 && oh > 0) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                           "Original Resolution: %d x %d px   |   Source: %s", ow, oh, src_text);
+    } else if (vw.loading) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                           "Loading native artwork metadata...");
+    }
+    ImGui::PopTextWrapPos();
+
+    ImGui::Spacing();
+    const float btn_w = 110.0f * s;
+    const float btn_x = ImGui::GetCursorPosX() + std::max(0.0f, content_w - btn_w);
+    ImGui::SetCursorPosX(btn_x);
+
+    bool should_close = !modal_open;
+    if (ImGui::Button("Close", ImVec2(btn_w, 24.0f * s))) {
+        should_close = true;
+    }
+    if (!vw.opened_this_frame) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            should_close = true;
+        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+                   !ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows |
+                                           ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+            should_close = true;
+        }
+    }
+    vw.opened_this_frame = false;
+
+    if (should_close) {
+        state_.close_album_art_viewer();
         ImGui::CloseCurrentPopup();
     }
 

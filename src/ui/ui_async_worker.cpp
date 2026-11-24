@@ -21,14 +21,17 @@ void UiAsyncWorker::stop() {
         stop_requested_ = true;
         pending_active_cover_.reset();
         pending_editor_cover_.reset();
+        pending_viewer_cover_.reset();
         pending_preload_next_.reset();
         pending_autodj_plan_.reset();
         completed_active_cover_.reset();
         completed_editor_cover_.reset();
+        completed_viewer_cover_.reset();
         completed_preload_next_.reset();
         completed_autodj_plan_.reset();
         ++active_cover_gen_;
         ++editor_cover_gen_;
+        ++viewer_cover_gen_;
         ++preload_next_gen_;
         ++autodj_plan_gen_;
     }
@@ -50,6 +53,7 @@ void UiAsyncWorker::wait_idle() {
         return !busy_ &&
                !pending_active_cover_.has_value() &&
                !pending_editor_cover_.has_value() &&
+               !pending_viewer_cover_.has_value() &&
                !pending_preload_next_.has_value() &&
                !pending_autodj_plan_.has_value();
     });
@@ -59,7 +63,7 @@ uint64_t UiAsyncWorker::enqueue_active_cover(const std::string& filepath) {
     std::lock_guard<std::mutex> lock(mutex_);
     ensure_started_unlocked();
     const uint64_t gen = ++active_cover_gen_;
-    pending_active_cover_ = CoverRequest{gen, filepath};
+    pending_active_cover_ = CoverRequest{gen, filepath, 256};
     completed_active_cover_.reset();
     cv_.notify_one();
     return gen;
@@ -89,7 +93,7 @@ uint64_t UiAsyncWorker::enqueue_editor_cover(const std::string& filepath) {
     std::lock_guard<std::mutex> lock(mutex_);
     ensure_started_unlocked();
     const uint64_t gen = ++editor_cover_gen_;
-    pending_editor_cover_ = CoverRequest{gen, filepath};
+    pending_editor_cover_ = CoverRequest{gen, filepath, 256};
     completed_editor_cover_.reset();
     cv_.notify_one();
     return gen;
@@ -110,6 +114,36 @@ std::optional<AsyncCoverResult> UiAsyncWorker::take_editor_cover_result() {
     auto res = std::move(*completed_editor_cover_);
     completed_editor_cover_.reset();
     if (res.gen != editor_cover_gen_) {
+        return std::nullopt;
+    }
+    return res;
+}
+
+uint64_t UiAsyncWorker::enqueue_viewer_cover(const std::string& filepath, int max_dim) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ensure_started_unlocked();
+    const uint64_t gen = ++viewer_cover_gen_;
+    pending_viewer_cover_ = CoverRequest{gen, filepath, max_dim > 0 ? max_dim : 1600};
+    completed_viewer_cover_.reset();
+    cv_.notify_one();
+    return gen;
+}
+
+void UiAsyncWorker::cancel_viewer_cover() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++viewer_cover_gen_;
+    pending_viewer_cover_.reset();
+    completed_viewer_cover_.reset();
+}
+
+std::optional<AsyncCoverResult> UiAsyncWorker::take_viewer_cover_result() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!completed_viewer_cover_.has_value()) {
+        return std::nullopt;
+    }
+    auto res = std::move(*completed_viewer_cover_);
+    completed_viewer_cover_.reset();
+    if (res.gen != viewer_cover_gen_) {
         return std::nullopt;
     }
     return res;
@@ -189,6 +223,11 @@ uint64_t UiAsyncWorker::editor_cover_gen() const noexcept {
     return editor_cover_gen_;
 }
 
+uint64_t UiAsyncWorker::viewer_cover_gen() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return viewer_cover_gen_;
+}
+
 uint64_t UiAsyncWorker::preload_next_gen() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return preload_next_gen_;
@@ -204,6 +243,7 @@ bool UiAsyncWorker::is_busy() const noexcept {
     return busy_ ||
            pending_active_cover_.has_value() ||
            pending_editor_cover_.has_value() ||
+           pending_viewer_cover_.has_value() ||
            pending_preload_next_.has_value() ||
            pending_autodj_plan_.has_value();
 }
@@ -212,6 +252,7 @@ void UiAsyncWorker::worker_loop() {
     while (true) {
         std::optional<CoverRequest>           cov_req;
         std::optional<CoverRequest>           ed_req;
+        std::optional<CoverRequest>           view_req;
         std::optional<PreloadNextRequest>     pre_req;
         std::optional<AsyncAutoDjPlanRequest> adj_req;
 
@@ -221,6 +262,7 @@ void UiAsyncWorker::worker_loop() {
                 return stop_requested_ ||
                        pending_preload_next_.has_value() ||
                        pending_autodj_plan_.has_value() ||
+                       pending_viewer_cover_.has_value() ||
                        pending_active_cover_.has_value() ||
                        pending_editor_cover_.has_value();
             });
@@ -237,6 +279,9 @@ void UiAsyncWorker::worker_loop() {
             } else if (pending_autodj_plan_.has_value()) {
                 adj_req = std::move(*pending_autodj_plan_);
                 pending_autodj_plan_.reset();
+            } else if (pending_viewer_cover_.has_value()) {
+                view_req = std::move(*pending_viewer_cover_);
+                pending_viewer_cover_.reset();
             } else if (pending_active_cover_.has_value()) {
                 cov_req = std::move(*pending_active_cover_);
                 pending_active_cover_.reset();
@@ -316,12 +361,42 @@ void UiAsyncWorker::worker_loop() {
             if (!stop_requested_ && out.gen == autodj_plan_gen_) {
                 completed_autodj_plan_ = std::move(out);
             }
+        } else if (view_req.has_value()) {
+            AsyncCoverResult out{};
+            out.gen = view_req->gen;
+            if (!view_req->filepath.empty()) {
+                CoverArtDecoded dec{};
+                if (LibraryScanner::extract_cover_art(view_req->filepath, view_req->max_dim, dec, false)) {
+                    out.ok              = true;
+                    out.width           = dec.width;
+                    out.height          = dec.height;
+                    out.original_width  = dec.original_width;
+                    out.original_height = dec.original_height;
+                    out.source          = dec.source;
+                    out.source_label    = std::move(dec.source_label);
+                    out.rgba            = std::move(dec.rgba);
+                }
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!stop_requested_ && out.gen == viewer_cover_gen_) {
+                completed_viewer_cover_ = std::move(out);
+            }
         } else if (cov_req.has_value()) {
             AsyncCoverResult out{};
             out.gen = cov_req->gen;
             if (!cov_req->filepath.empty()) {
-                out.ok = LibraryScanner::extract_cover_art_rgba(
-                    cov_req->filepath, out.width, out.height, out.rgba, &out.uri);
+                CoverArtDecoded dec{};
+                if (LibraryScanner::extract_cover_art(cov_req->filepath, cov_req->max_dim, dec, true)) {
+                    out.ok              = true;
+                    out.width           = dec.width;
+                    out.height          = dec.height;
+                    out.original_width  = dec.original_width;
+                    out.original_height = dec.original_height;
+                    out.source          = dec.source;
+                    out.source_label    = std::move(dec.source_label);
+                    out.rgba            = std::move(dec.rgba);
+                    out.uri             = std::move(dec.art_uri);
+                }
             }
             std::lock_guard<std::mutex> lock(mutex_);
             if (!stop_requested_ && out.gen == active_cover_gen_) {
@@ -331,8 +406,17 @@ void UiAsyncWorker::worker_loop() {
             AsyncCoverResult out{};
             out.gen = ed_req->gen;
             if (!ed_req->filepath.empty()) {
-                out.ok = LibraryScanner::extract_cover_art_rgba(
-                    ed_req->filepath, out.width, out.height, out.rgba, nullptr);
+                CoverArtDecoded dec{};
+                if (LibraryScanner::extract_cover_art(ed_req->filepath, ed_req->max_dim, dec, false)) {
+                    out.ok              = true;
+                    out.width           = dec.width;
+                    out.height          = dec.height;
+                    out.original_width  = dec.original_width;
+                    out.original_height = dec.original_height;
+                    out.source          = dec.source;
+                    out.source_label    = std::move(dec.source_label);
+                    out.rgba            = std::move(dec.rgba);
+                }
             }
             std::lock_guard<std::mutex> lock(mutex_);
             if (!stop_requested_ && out.gen == editor_cover_gen_) {
@@ -345,6 +429,7 @@ void UiAsyncWorker::worker_loop() {
             busy_ = false;
             if (!pending_active_cover_.has_value() &&
                 !pending_editor_cover_.has_value() &&
+                !pending_viewer_cover_.has_value() &&
                 !pending_preload_next_.has_value() &&
                 !pending_autodj_plan_.has_value()) {
                 idle_cv_.notify_all();

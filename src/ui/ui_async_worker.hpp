@@ -1,6 +1,7 @@
 #pragma once
 
 #include "autodj/planner.hpp"
+#include "db/library_scanner.hpp"
 
 #include <condition_variable>
 #include <cstdint>
@@ -16,10 +17,14 @@ namespace xcm {
 class AudioEngine;
 
 struct AsyncCoverResult {
-    uint64_t             gen    = 0;
-    bool                 ok     = false;
-    int                  width  = 0;
-    int                  height = 0;
+    uint64_t             gen             = 0;
+    bool                 ok              = false;
+    int                  width           = 0;
+    int                  height          = 0;
+    int                  original_width  = 0;
+    int                  original_height = 0;
+    CoverArtSource       source          = CoverArtSource::None;
+    std::string          source_label;
     std::vector<uint8_t> rgba;
     std::string          uri;
 };
@@ -81,6 +86,10 @@ public:
     void     cancel_editor_cover();
     std::optional<AsyncCoverResult> take_editor_cover_result();
 
+    uint64_t enqueue_viewer_cover(const std::string& filepath, int max_dim = 1600);
+    void     cancel_viewer_cover();
+    std::optional<AsyncCoverResult> take_viewer_cover_result();
+
     uint64_t enqueue_preload_next(AudioEngine* engine,
                                   int target_qpos,
                                   const std::string& filepath,
@@ -94,6 +103,7 @@ public:
 
     uint64_t active_cover_gen() const noexcept;
     uint64_t editor_cover_gen() const noexcept;
+    uint64_t viewer_cover_gen() const noexcept;
     uint64_t preload_next_gen() const noexcept;
     uint64_t autodj_plan_gen() const noexcept;
 
@@ -101,8 +111,9 @@ public:
 
 private:
     struct CoverRequest {
-        uint64_t    gen = 0;
+        uint64_t    gen     = 0;
         std::string filepath;
+        int         max_dim = 256;
     };
 
     struct PreloadNextRequest {
@@ -125,16 +136,19 @@ private:
 
     uint64_t active_cover_gen_ = 0;
     uint64_t editor_cover_gen_ = 0;
+    uint64_t viewer_cover_gen_ = 0;
     uint64_t preload_next_gen_ = 0;
     uint64_t autodj_plan_gen_  = 0;
 
     std::optional<CoverRequest>           pending_active_cover_;
     std::optional<CoverRequest>           pending_editor_cover_;
+    std::optional<CoverRequest>           pending_viewer_cover_;
     std::optional<PreloadNextRequest>     pending_preload_next_;
     std::optional<AsyncAutoDjPlanRequest> pending_autodj_plan_;
 
     std::optional<AsyncCoverResult>       completed_active_cover_;
     std::optional<AsyncCoverResult>       completed_editor_cover_;
+    std::optional<AsyncCoverResult>       completed_viewer_cover_;
     std::optional<AsyncPreloadNextResult> completed_preload_next_;
     std::optional<AsyncAutoDjPlanResult>  completed_autodj_plan_;
 };

@@ -268,16 +268,16 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 15 (`v0.8.1`): Relational Numeric Search & High-Resolution Album Art Viewer
-- [ ] **1. Relational Numerical Search Engine (`src/ui/ui_state_search.cpp`, `src/ui/panels/modals.cpp`, `tests/test_db_library.cpp`)**:
-  - [ ] Extend `ParsedSearchQuery` and `UiState::parse_search_query` / `matches_search_query` with relational comparison operators (`=`, `<`, `<=`, `>`, `>=`), accepting both operator-after-equals (`?year=<2017`, `?bpm=>=124`, `?rating=>3`) and direct operator forms (`?year<2017`, `?year<=2016`, `?bpm>=124`) with optional quoting.
-  - [ ] Enable relational filtering across **all numerical track attributes**: `year` / `date`, `track` / `tracknum` / `tracknumber`, `disc` / `discnum` / `discnumber`, `rating`, `bpm`, plus newly exposed `length` / `duration` (seconds or `MM:SS`), `bitrate` (kbps), `playcount` / `plays`, `filesize` / `size` (bytes or `KB`/`MB`), `samplerate` (Hz), `trackgain` / `track_gain` (dB), and `albumgain` / `album_gain` (dB).
-  - [ ] Exclude unset/missing numeric values (`0` for `year`/`track`/`disc`/`bpm`/`bitrate`/`samplerate` or absent ReplayGain) from `<` / `<=` comparisons so queries such as `?year=<2017` never match untagged tracks.
-  - [ ] Verify `&` chaining for compound numeric ranges (e.g., `?year=>=2010&year=<2020&bpm>=120&bpm<=132&rating>=4`) and update `Help -> Search Query Reference...` with relational syntax, supported fields, units, and examples.
-- [ ] **2. Click-to-Enlarge High-Resolution Album Art Viewer (`src/db/library_scanner.*`, `src/ui/panels/top_deck.cpp`, `src/ui/panels/modals.cpp`, `src/ui/app_window.*`)**:
-  - [ ] Upgrade `decode_rgba_and_downsample` from nearest-neighbor `256×256` to quality area/bilinear resampling, and provide a high-resolution decode path (up to native / `1600×1600` max dimension) for the full-size artwork viewer texture.
-  - [ ] Make the Top Deck playing track's `135×135` Album Art box clickable (with hover highlight/tooltip) to open a centered **Album Art Viewer** modal displaying the enlarged artwork preserving aspect ratio, track/album/artist caption, original resolution (`W × H px`), and artwork source (`Embedded` vs `Folder`), closable via click-outside, `Esc`, or `[Close]`.
-  - [ ] Reuse the same click-to-enlarge viewer trigger on the Metadata Editor `File Properties & Artwork` cover preview when cover art is available.
-- [ ] **Release `v0.8.1` Checkpoint**: Add unit tests for all relational operators, unit suffixes, unset-value exclusion, and headless Album Art Viewer modal rendering; bump `version.hpp` to `v0.8.1`, merge `develop` $\rightarrow$ `main`, and tag `v0.8.1`.
+- [x] **1. Relational Numerical Search Engine (`src/ui/ui_state_search.cpp`, `src/ui/panels/modals.cpp`, `tests/test_db_library.cpp`)**:
+  - [x] Extend `ParsedSearchQuery` and `UiState::parse_search_query` / `matches_search_query` with relational comparison operators (`=`, `<`, `<=`, `>`, `>=`), accepting both operator-after-equals (`?year=<2017`, `?bpm=>=124`, `?rating=>3`) and direct operator forms (`?year<2017`, `?year<=2016`, `?bpm>=124`) with optional quoting.
+  - [x] Enable relational filtering across **all numerical track attributes**: `year` / `date`, `track` / `tracknum` / `tracknumber`, `disc` / `discnum` / `discnumber`, `rating`, `bpm`, plus newly exposed `length` / `duration` (seconds or `MM:SS`), `bitrate` (kbps), `playcount` / `plays`, `filesize` / `size` (bytes or `KB`/`MB`), `samplerate` (Hz), `trackgain` / `track_gain` (dB), and `albumgain` / `album_gain` (dB).
+  - [x] Exclude unset/missing numeric values (`0` for `year`/`track`/`disc`/`bpm`/`bitrate`/`samplerate` or absent ReplayGain) from `<` / `<=` comparisons so queries such as `?year=<2017` never match untagged tracks.
+  - [x] Verify `&` chaining for compound numeric ranges (e.g., `?year=>=2010&year=<2020&bpm>=120&bpm<=132&rating>=4`) and update `Help -> Search Query Reference...` with relational syntax, supported fields, units, and examples.
+- [x] **2. Click-to-Enlarge High-Resolution Album Art Viewer (`src/db/library_scanner.*`, `src/ui/panels/top_deck.cpp`, `src/ui/panels/modals.cpp`, `src/ui/app_window.*`)**:
+  - [x] Upgrade `decode_rgba_and_downsample` from nearest-neighbor `256×256` to quality area/bilinear resampling, and provide a high-resolution decode path (up to native / `1600×1600` max dimension) for the full-size artwork viewer texture.
+  - [x] Make the Top Deck playing track's `135×135` Album Art box clickable (with hover highlight/tooltip) to open a centered **Album Art Viewer** modal displaying the enlarged artwork preserving aspect ratio, track/album/artist caption, original resolution (`W × H px`), and artwork source (`Embedded` vs `Folder`), closable via click-outside, `Esc`, or `[Close]`.
+  - [x] Reuse the same click-to-enlarge viewer trigger on the Metadata Editor `File Properties & Artwork` cover preview when cover art is available.
+- [x] **Release `v0.8.1` Checkpoint**: Add unit tests for all relational operators, unit suffixes, unset-value exclusion, and headless Album Art Viewer modal rendering; bump `version.hpp` to `v0.8.1`, merge `develop` $\rightarrow$ `main`, and tag `v0.8.1`.
 
 ---
 

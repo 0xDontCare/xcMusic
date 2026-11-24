@@ -10,6 +10,24 @@
 
 namespace xcm {
 
+enum class CoverArtSource : uint8_t {
+    None     = 0,
+    Embedded = 1,
+    Folder   = 2
+};
+
+struct CoverArtDecoded {
+    bool                 ok              = false;
+    int                  width           = 0;
+    int                  height          = 0;
+    int                  original_width  = 0;
+    int                  original_height = 0;
+    CoverArtSource       source          = CoverArtSource::None;
+    std::string          source_label;
+    std::string          art_uri;
+    std::vector<uint8_t> rgba;
+};
+
 struct TrackTagUpdate {
     uint32_t    field_mask     = 0; // Bitmask of MetadataOverrideBits to write
     std::string title;
@@ -82,7 +100,13 @@ public:
     static bool is_supported_audio_file(const std::string& filepath);
 
     // Extract embedded cover art (or folder cover.jpg/png) decoded as 8-bit RGBA pixels
-    // and optionally write/resolve a local file:// URI for MPRIS2 mpris:artUrl
+    // with high-quality area/bilinear downsampling capped at max_dim (e.g. 256 thumbnail, 1600 viewer)
+    static bool extract_cover_art(const std::string& filepath,
+                                  int max_dim,
+                                  CoverArtDecoded& out,
+                                  bool resolve_art_uri = false);
+
+    // Convenience thumbnail wrapper (256px max dimension) + optional MPRIS2 file:// URI
     static bool extract_cover_art_rgba(const std::string& filepath,
                                        int& out_width,
                                        int& out_height,

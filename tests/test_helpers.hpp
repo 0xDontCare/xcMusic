@@ -36,6 +36,8 @@ bool write_calibrated_sine_wav(const std::string& path,
 
 bool write_test_png_2x2(const std::string& path);
 
+bool write_test_checkerboard_png(const std::string& path, int width, int height);
+
 // Modular verification test suite entrypoints (return 0 on pass, non-zero on failure)
 int run_suite_db_library();
 int run_suite_audio_dsp();
