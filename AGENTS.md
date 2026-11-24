@@ -35,13 +35,17 @@ xcMusic/
 ├── AGENTS.md                 # This guide (entry point for all agents)
 ├── CMakeLists.txt            # Root CMake build (xcmusic_core, xcMusic, optional xcMusic_tests/CTest)
 ├── _temp/                    # Original design specs (UI prototype HTML/PNG & AutoDJ_Spec.md)
+├── assets/
+│   └── icons/                # Application icons (xcmusic.svg, xcmusic.png)
 ├── docs/
 │   ├── ARCHITECTURE.md       # Threading model, SQLite WAL schema, DSP & UI architecture
 │   ├── ROADMAP.md            # Phased milestones and verification checklist
 │   └── PROGRESS.md           # Session-by-session log and active task tracker
+├── packaging/                # Linux desktop template (xcMusic.desktop), run_xcmusic.sh, install_desktop.sh
 ├── scripts/
 │   ├── setup_deps.sh         # Installs Fedora -devel packages & fetches third_party libs
-│   └── build.sh              # Configures CMake + Ninja and builds xcMusic (+ tests in Debug)
+│   ├── build.sh              # Configures CMake + Ninja and builds xcMusic (+ tests in Debug)
+│   └── package_linux.sh      # Builds & verifies self-contained dist/xcMusic-<ver>-linux-x86_64.tar.gz
 ├── third_party/              # Downloaded header/source libs (ignored by git)
 ├── themes/                   # Built-in INI .theme files (Classic Dark, Winamp, CRT, Wireframe, Win7 Aero)
 ├── tests/                    # Standalone verification test runner (xcMusic_tests, CTest suites)
@@ -49,16 +53,16 @@ xcMusic/
 │   ├── test_helpers.{hpp,cpp}# Synthetic WAV/PNG generators & TempDirGuard
 │   ├── test_db_library.cpp   # SQLite WAL, TagLib, Metadata/Search, Queue, Dirty Session, XDG Paths
 │   ├── test_audio_dsp.cpp    # AudioEngine, Gapless/Crossfade, FFT, SPSC Flush & Atomic EQ Stress
-│   ├── test_autodj.cpp       # MIR Indexer, Beam Search, BeatLooper/DubEcho/T1-T4, Async AutoDJ
+│   ├── test_autodj.cpp       # MIR Indexer v5, Beam Search, T1-T10 DSP/Planner, Arousal/FX Gating
 │   ├── test_replaygain.cpp   # BS.1770-4 / EBU R128, 4x True-Peak, Per-Album Pooling, Opus R128
 │   ├── test_ui_themes.cpp    # Popup Alignment, Auto-Fit, INI Themes, Fontconfig, Async UI Offload
 │   └── test_mpris.cpp        # MPRIS2 D-Bus, StatusNotifierItem/DBusMenu & Close-to-Tray
 └── src/
-    ├── main.cpp              # Slim CLI & application entry point (--portable, --db-path, launch paths)
+    ├── main.cpp              # Slim CLI & application entry point (--portable, --db-path, --print-paths)
     ├── core/                 # App version metadata & XDG/portable database path resolution
     ├── audio/                # miniaudio device I/O, multi-format decoder, Dual-Deck engine, ReplayGain 2.0
-    ├── dsp/                  # C17 lock-free SPSC ring buffer, 10-band EQ, LR4 crossover, FFT tap
-    ├── autodj/               # Offline MIR indexer (STFT/ODF/SSM/Key), Beam Search planner, T1-T4 mixer
+    ├── dsp/                  # C17 lock-free SPSC ring buffer, 10-band EQ, LR4 crossover, FFT tap, T5-T10 DSP
+    ├── autodj/               # Offline MIR indexer v5 (STFT/ODF/SSM/Key), Beam Search planner, T1-T10 mixer
     ├── db/                   # Unified SQLite3 WAL database, TagLib scanner, playlists, history
     ├── mpris/                # MPRIS2 D-Bus integration via libsystemd (sd-bus)
     └── ui/                   # SDL3 Wayland window, modular UiState (ui_state_*.cpp), UiAsyncWorker, panels
@@ -85,6 +89,10 @@ xcMusic/
   ./build/xcMusic_tests --suite audio_dsp
   ./build/xcMusic_tests --diagnose-library /path/to/music
   ```
+- **Build & verify self-contained portable Linux tarball (`dist/xcMusic-<version>-linux-x86_64.tar.gz`)**:
+  ```bash
+  ./scripts/package_linux.sh
+  ```
 - **Direct CMake / Ninja commands**:
   ```bash
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DXCMUSIC_BUILD_TESTS=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -107,7 +115,7 @@ xcMusic/
    - The `miniaudio` audio callback must **never** allocate memory (`malloc`/`new`), lock mutexes, or perform disk/SQLite I/O.
    - Communication between the DSP worker / UI thread and the audio callback must use atomic variables (`std::atomic` / C11 `_Atomic`) or lock-free Single-Producer Single-Consumer (`SPSC`) ring buffers.
 2. **Zero-ML Constraint for AutoDJ**:
-   - Per `_temp/AutoDJ_Spec.md`, all MIR feature extraction (beat tracking, structural segmentation, vocal activity detection, Krumhansl key profiling) and transitions (`T1`–`T4`) must be 100% deterministic classical DSP and graph algorithms.
+   - Per `_temp/AutoDJ_Spec.md`, all MIR feature extraction (beat tracking, structural segmentation, vocal activity detection, Krumhansl key profiling, stereo-width / onset density) and transitions (`T1`–`T10`) must be 100% deterministic classical DSP and graph algorithms.
 3. **Unified SQLite WAL Database**:
    - Keep library metadata (`tracks`, `playlists`, `play_history`) and AutoDJ descriptors (`autodj_analysis`, `autodj_cues`) inside a single SQLite database (`xcmusic.db`) with `PRAGMA journal_mode=WAL;` and `PRAGMA foreign_keys=ON;`.
    - `track_id` is the 64-bit `xxHash64` of canonical `filepath` + `mtime` (stored as `INTEGER PRIMARY KEY`).

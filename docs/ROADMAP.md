@@ -308,15 +308,15 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 ---
 
 ## Phase 17 (`v1.0.0`): Linux Portable Client Packaging & Production Release
-- [ ] **1. Portable Linux Deployment Script (`scripts/package_linux.sh`, `CMakeLists.txt`, `packaging/`)**:
-  - [ ] Configure Release install/RPATH rules (`$ORIGIN/lib`, `XCMUSIC_BUILD_TESTS=OFF`) in `CMakeLists.txt`.
-  - [ ] Implement `scripts/package_linux.sh` to assemble a self-contained `dist/xcMusic-<version>-linux-x86_64.tar.gz` bundle containing:
+- [x] **1. Portable Linux Deployment Script (`scripts/package_linux.sh`, `CMakeLists.txt`, `packaging/`)**:
+  - [x] Configure Release install/RPATH rules (`$ORIGIN/lib`, `XCMUSIC_BUILD_TESTS=OFF`) in `CMakeLists.txt`.
+  - [x] Implement `scripts/package_linux.sh` to assemble a self-contained `dist/xcMusic-<version>-linux-x86_64.tar.gz` bundle containing:
     - Stripped Release `xcMusic` executable (zero test code).
     - `lib/`: Automated `ldd` collection of non-core runtime shared libraries (`libSDL3`, `libtag`, `librubberband`, `libfftw3f`, `libxxhash`, `libopusfile`, `libopus`, `libvorbisfile`, `libvorbis`, `libogg`, etc.), excluding ABI-bound base/GPU system libraries (`libc`, `libm`, `libGL`, `libEGL`, `libwayland-*`, `libsystemd`, `libdbus-1`).
     - `themes/*.theme`, `assets/` (application icon + optional bundled permissive fallback font), `LICENSE.md`, `xcMusic.desktop` template, `run_xcmusic.sh` portable launcher, and optional `install_desktop.sh` helper.
-  - [ ] Add automated post-package verification checks inside `package_linux.sh` verifying zero unresolved `ldd` symbols, relative `themes/` discovery outside the repo tree, and clean `--portable` + XDG launch.
-- [ ] **2. `v1.0.0` Final Polish & Release Checkpoint**:
-  - [ ] Audit `About xcMusic` acknowledgements (removing unused `libFLAC`), verify zero compiler warnings in Debug & Release, pass full `ctest` suite, verify packaged tarball on a clean directory/environment, bump `version.hpp` to `v1.0.0`, merge `develop` $\rightarrow$ `main`, and tag `v1.0.0`.
+  - [x] Add automated post-package verification checks inside `package_linux.sh` verifying zero unresolved `ldd` symbols, relative `themes/` discovery outside the repo tree, and clean `--portable` + XDG launch.
+- [x] **2. `v1.0.0` Final Polish & Release Checkpoint**:
+  - [x] Audit `About xcMusic` acknowledgements (removing unused `libFLAC`), verify zero compiler warnings in Debug & Release, pass full `ctest` suite, verify packaged tarball on a clean directory/environment, bump `version.hpp` to `v1.0.0`, merge `develop` $\rightarrow$ `main`, and tag `v1.0.0`.
 
 ---
 
@@ -360,10 +360,10 @@ The following tracks run on **independent parallel branches** branched off `deve
 | Version / Track | Phase | Primary Focus | Branch |
 | :--- | :--- | :--- | :--- |
 | **`v0.7.2`** *(Released)* | Phases 0–13 + Patch | Core Wayland Player, AutoDJ `T1`–`T4`, Music Squares, 6-Mode Vis, Custom INI Themes & Aero, ReplayGain 2.0 | `main` |
-| **`v0.8.0`** | Phase 14 | Standalone `xcMusic_tests` / `CTest`, Audio Backend/Latency Wiring, EQ & SPSC Thread Safety, `UiState` Split, XDG DB & Font Hygiene | `develop` $\rightarrow$ `main` |
-| **`v0.8.1`** | Phase 15 | Relational Numeric Search (`<`, `<=`, `>`, `>=` across all numeric fields) & Click-to-Enlarge High-Res Album Art Viewer | `develop` $\rightarrow$ `main` |
-| **`v0.9.0`** | Phase 16 | AutoDJ MIR `v5` (`side_mid_ratio`, `onset_density`) & Expanded Classical DSP Strategies (`T5`–`T10`) + Mood/FX Gating | `develop` $\rightarrow$ `main` |
-| **`v1.0.0`** | Phase 17 | Self-Contained Portable Linux `.tar.gz` Packaging Script (`$ORIGIN/lib`, `themes/`, Desktop Launcher) & Production Release | `develop` $\rightarrow$ `main` |
+| **`v0.8.0`** *(Released)* | Phase 14 | Standalone `xcMusic_tests` / `CTest`, Audio Backend/Latency Wiring, EQ & SPSC Thread Safety, `UiState` Split, XDG DB & Font Hygiene | `main` |
+| **`v0.8.1`** *(Released)* | Phase 15 | Relational Numeric Search (`<`, `<=`, `>`, `>=` across all numeric fields) & Click-to-Enlarge High-Res Album Art Viewer | `main` |
+| **`v0.9.0`** *(Released)* | Phase 16 | AutoDJ MIR `v5` (`side_mid_ratio`, `onset_density`) & Expanded Classical DSP Strategies (`T5`–`T10`) + Mood/FX Gating | `main` |
+| **`v1.0.0`** *(Released)* | Phase 17 | Self-Contained Portable Linux `.tar.gz` Packaging Script (`$ORIGIN/lib`, `themes/`, Desktop Launcher) & Production Release | `main` |
 | **Track W** | Parallel | Windows 7 SP1 x64 Port (`src/platform/` Abstraction, Win7 DWM Aero Glass, UTF-16 I/O, MinGW-w64 Portable Zip) | `feat/win7-port` |
 | **Track N1** | Parallel | LAN Library Federation, Peer MIR Sync & RT-Safe Hybrid Local/Streamed AutoDJ Mixing | `feat/lan-mesh` |
 | **Track N2** | Parallel | Self-Hosted WAN Gateway (`/xcmusic/v1/*` + OpenSubsonic Compat + Opus Transcoding) & Android Companion App | `feat/wan-gateway` |

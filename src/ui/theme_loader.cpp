@@ -128,21 +128,28 @@ bool ThemeRegistry::ensure_user_themes_dir() {
 std::string ThemeRegistry::bundled_themes_dir() {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (fs::is_directory("themes", ec)) {
-        return fs::weakly_canonical("themes", ec).string();
-    }
-    // Probe relative to executable location (e.g. build/xcMusic -> ../themes)
-    char exe_buf[1024] = {0};
+
+    // 1. Prioritize executable-relative themes/ first (portable/installed bundle layout,
+    //    then dev build tree build/xcMusic -> ../themes) so CWD never shadows bundled themes.
+    char exe_buf[4096] = {0};
     ssize_t len = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
     if (len > 0) {
         exe_buf[len] = '\0';
-        fs::path exe_dir = fs::path(exe_buf).parent_path();
+        fs::path exe_path = fs::weakly_canonical(fs::path(exe_buf), ec);
+        fs::path exe_dir  = (!ec && exe_path.has_parent_path())
+                                ? exe_path.parent_path()
+                                : fs::path(exe_buf).parent_path();
         if (fs::is_directory(exe_dir / "themes", ec)) {
             return (exe_dir / "themes").string();
         }
-        if (fs::is_directory(exe_dir.parent_path() / "themes", ec)) {
+        if (exe_dir.has_parent_path() && fs::is_directory(exe_dir.parent_path() / "themes", ec)) {
             return (exe_dir.parent_path() / "themes").string();
         }
+    }
+
+    // 2. Fallback to current working directory themes/
+    if (fs::is_directory("themes", ec)) {
+        return fs::weakly_canonical("themes", ec).string();
     }
     return "themes";
 }

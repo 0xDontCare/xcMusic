@@ -1,7 +1,8 @@
-# Build directories
+# Build & packaging directories
 build/
 build-*/
 cmake-build-*/
+dist/
 out/
 
 # Editor / IDE directories

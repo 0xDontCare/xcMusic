@@ -1,5 +1,6 @@
 #include "ui/app_window.hpp"
 #include "audio/audio_engine.hpp"
+#include "core/app_paths.hpp"
 #include "core/version.hpp"
 
 #include <SDL3/SDL_opengl.h>
@@ -11,6 +12,7 @@
 #include <imgui.h>
 #include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl3.h>
+#include <stb_image.h>
 
 namespace xcm {
 
@@ -33,6 +35,40 @@ std::string build_percent_encoded_file_uri(const std::string& path) {
         }
     }
     return out;
+}
+
+void apply_window_icon_from_assets(SDL_Window* window) {
+    if (!window) return;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    std::vector<fs::path> candidates;
+    const std::string exe_dir = executable_directory();
+    if (!exe_dir.empty()) {
+        candidates.push_back(fs::path(exe_dir) / "assets" / "icons" / "xcmusic.png");
+        candidates.push_back(fs::path(exe_dir) / ".." / "assets" / "icons" / "xcmusic.png");
+    }
+    candidates.push_back(fs::path("assets") / "icons" / "xcmusic.png");
+
+    for (const auto& candidate : candidates) {
+        if (!fs::is_regular_file(candidate, ec) || ec) {
+            ec.clear();
+            continue;
+        }
+        int w = 0, h = 0, ch = 0;
+        unsigned char* pixels = stbi_load(candidate.string().c_str(), &w, &h, &ch, 4);
+        if (!pixels || w <= 0 || h <= 0) {
+            if (pixels) stbi_image_free(pixels);
+            continue;
+        }
+        SDL_Surface* surf = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, pixels, w * 4);
+        if (surf) {
+            SDL_SetWindowIcon(window, surf);
+            SDL_DestroySurface(surf);
+        }
+        stbi_image_free(pixels);
+        return;
+    }
 }
 
 } // namespace
@@ -238,6 +274,8 @@ bool AppWindow::init(const char* title, int width, int height,
     state_.init_defaults(audio_ptr, db_ptr);
     state_.mpris_service = mpris_ptr;
 
+    SDL_SetAppMetadata("xcMusic", XCMUSIC_VERSION_STRING, "xcmusic");
+    SDL_SetHint(SDL_HINT_APP_ID, "xcmusic");
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
 
@@ -278,6 +316,7 @@ bool AppWindow::init(const char* title, int width, int height,
 
     SDL_SetWindowMinimumSize(window_, 980, 600);
     SDL_SetWindowHitTest(window_, &AppWindow::hit_test_callback, this);
+    apply_window_icon_from_assets(window_);
 
     gl_context_ = SDL_GL_CreateContext(window_);
     if (!gl_context_) {
