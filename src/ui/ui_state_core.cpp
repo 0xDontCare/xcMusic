@@ -357,10 +357,14 @@ void UiState::request_cover_art_async(const std::string& filepath) {
     if (filepath.empty()) {
         async_worker.cancel_active_cover();
         cover_art_rgba.clear();
-        cover_art_width  = 0;
-        cover_art_height = 0;
+        cover_art_width       = 0;
+        cover_art_height      = 0;
+        cover_art_orig_width  = 0;
+        cover_art_orig_height = 0;
+        cover_art_source      = CoverArtSource::None;
+        cover_art_source_label.clear();
         cover_art_uri.clear();
-        cover_art_dirty  = true;
+        cover_art_dirty       = true;
         return;
     }
     async_worker.enqueue_active_cover(filepath);
@@ -370,12 +374,55 @@ void UiState::request_editor_art_async(const std::string& filepath) {
     if (filepath.empty()) {
         async_worker.cancel_editor_cover();
         metadata_editor.art_rgba.clear();
-        metadata_editor.art_width  = 0;
-        metadata_editor.art_height = 0;
-        metadata_editor.art_dirty  = true;
+        metadata_editor.art_width       = 0;
+        metadata_editor.art_height      = 0;
+        metadata_editor.art_orig_width  = 0;
+        metadata_editor.art_orig_height = 0;
+        metadata_editor.art_source      = CoverArtSource::None;
+        metadata_editor.art_source_label.clear();
+        metadata_editor.art_dirty       = true;
         return;
     }
     async_worker.enqueue_editor_cover(filepath);
+}
+
+void UiState::open_album_art_viewer(const UiTrack& track, bool from_editor) {
+    if (track.filepath.empty()) return;
+    AlbumArtViewerState st{};
+    st.open_requested  = true;
+    st.is_open         = true;
+    st.loading         = true;
+    st.from_editor     = from_editor;
+    st.filepath        = track.filepath;
+    st.title           = track.title;
+    st.artist          = track.artist;
+    st.album           = track.album;
+    st.art_dirty       = true;
+    if (from_editor) {
+        st.original_width  = metadata_editor.art_orig_width;
+        st.original_height = metadata_editor.art_orig_height;
+        st.source          = metadata_editor.art_source;
+        st.source_label    = metadata_editor.art_source_label;
+    } else {
+        st.original_width  = cover_art_orig_width;
+        st.original_height = cover_art_orig_height;
+        st.source          = cover_art_source;
+        st.source_label    = cover_art_source_label;
+    }
+    album_art_viewer = std::move(st);
+    async_worker.enqueue_viewer_cover(album_art_viewer.filepath, 1600);
+}
+
+void UiState::close_album_art_viewer() {
+    async_worker.cancel_viewer_cover();
+    album_art_viewer.open_requested    = false;
+    album_art_viewer.is_open           = false;
+    album_art_viewer.opened_this_frame = false;
+    album_art_viewer.loading           = false;
+    album_art_viewer.rgba.clear();
+    album_art_viewer.width             = 0;
+    album_art_viewer.height            = 0;
+    album_art_viewer.art_dirty         = true;
 }
 
 void UiState::wait_for_async_tasks() {
@@ -387,13 +434,21 @@ void UiState::poll_async_tasks() {
     // 1. Active track cover art decoded on background thread
     if (auto cov = async_worker.take_active_cover_result(); cov.has_value()) {
         if (cov->ok) {
-            cover_art_width  = cov->width;
-            cover_art_height = cov->height;
-            cover_art_rgba   = std::move(cov->rgba);
-            cover_art_uri    = std::move(cov->uri);
+            cover_art_width        = cov->width;
+            cover_art_height       = cov->height;
+            cover_art_orig_width   = cov->original_width;
+            cover_art_orig_height  = cov->original_height;
+            cover_art_source       = cov->source;
+            cover_art_source_label = std::move(cov->source_label);
+            cover_art_rgba         = std::move(cov->rgba);
+            cover_art_uri          = std::move(cov->uri);
         } else {
-            cover_art_width  = 0;
-            cover_art_height = 0;
+            cover_art_width        = 0;
+            cover_art_height       = 0;
+            cover_art_orig_width   = 0;
+            cover_art_orig_height  = 0;
+            cover_art_source       = CoverArtSource::None;
+            cover_art_source_label.clear();
             cover_art_rgba.clear();
             cover_art_uri.clear();
         }
@@ -403,15 +458,42 @@ void UiState::poll_async_tasks() {
     // 2. Metadata Editor cover preview decoded on background thread
     if (auto ed_cov = async_worker.take_editor_cover_result(); ed_cov.has_value()) {
         if (ed_cov->ok) {
-            metadata_editor.art_width  = ed_cov->width;
-            metadata_editor.art_height = ed_cov->height;
-            metadata_editor.art_rgba   = std::move(ed_cov->rgba);
+            metadata_editor.art_width        = ed_cov->width;
+            metadata_editor.art_height       = ed_cov->height;
+            metadata_editor.art_orig_width   = ed_cov->original_width;
+            metadata_editor.art_orig_height  = ed_cov->original_height;
+            metadata_editor.art_source       = ed_cov->source;
+            metadata_editor.art_source_label = std::move(ed_cov->source_label);
+            metadata_editor.art_rgba         = std::move(ed_cov->rgba);
         } else {
-            metadata_editor.art_width  = 0;
-            metadata_editor.art_height = 0;
+            metadata_editor.art_width        = 0;
+            metadata_editor.art_height       = 0;
+            metadata_editor.art_orig_width   = 0;
+            metadata_editor.art_orig_height  = 0;
+            metadata_editor.art_source       = CoverArtSource::None;
+            metadata_editor.art_source_label.clear();
             metadata_editor.art_rgba.clear();
         }
         metadata_editor.art_dirty = true;
+    }
+
+    // 2b. High-resolution Album Art Viewer image decoded on background thread (up to 1600x1600)
+    if (auto vw_cov = async_worker.take_viewer_cover_result(); vw_cov.has_value()) {
+        album_art_viewer.loading = false;
+        if (vw_cov->ok) {
+            album_art_viewer.width           = vw_cov->width;
+            album_art_viewer.height          = vw_cov->height;
+            album_art_viewer.original_width  = vw_cov->original_width;
+            album_art_viewer.original_height = vw_cov->original_height;
+            album_art_viewer.source          = vw_cov->source;
+            album_art_viewer.source_label    = std::move(vw_cov->source_label);
+            album_art_viewer.rgba            = std::move(vw_cov->rgba);
+        } else {
+            album_art_viewer.width           = 0;
+            album_art_viewer.height          = 0;
+            album_art_viewer.rgba.clear();
+        }
+        album_art_viewer.art_dirty = true;
     }
 
     // 3. Standard Queue next-track async preload completion
@@ -504,6 +586,7 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
     selected_playlist_row = 0;
     selected_history_row = 0;
     change_path_modal = ChangePathModalState{};
+    album_art_viewer  = AlbumArtViewerState{};
     table_column_mask = kDefaultTrackTableColMask;
     tracks_table_layout = DbTableLayout{};
     tracks_table_layout.visibility_mask = kDefaultTrackTableColMask;

@@ -92,12 +92,20 @@ struct AppWindowTestAccessor {
                 win.state_.show_about_modal = true;
             } else if (i == 3 && !win.state_.all_tracks.empty()) {
                 win.state_.open_metadata_editor_single(0);
+                win.state_.open_album_art_viewer(win.state_.all_tracks[0], true);
+                win.state_.wait_for_async_tasks();
             } else if (i == 4 && !win.state_.queue_track_indices.empty()) {
+                win.state_.close_album_art_viewer();
                 win.state_.open_change_path_modal(0);
             } else if (i == 5) {
                 win.state_.show_search_help_modal = true;
             } else if (i == 6) {
                 win.state_.show_theme_help_modal = true;
+            } else if (i == 7 && !win.state_.all_tracks.empty()) {
+                win.state_.open_album_art_viewer(win.state_.all_tracks[0], false);
+                win.state_.wait_for_async_tasks();
+            } else if (i == 8) {
+                win.state_.close_album_art_viewer();
             }
             if (i == 1 || i == 2 || i == 3) {
                 win.state_.transport_play_pause_toggle();
@@ -552,6 +560,74 @@ int run_suite_ui_themes() {
             }
         }
 
+        // Phase 15: Quality Area-Averaged Downsampling + High-Resolution (1600px) Cover Art Viewer Decode & Modal
+        {
+            fs::path hires_dir = tmp_dir / "hires_art_album";
+            fs::create_directories(hires_dir, ec);
+            std::string hw_wav = (hires_dir / "01_hires.wav").string();
+            std::string hw_png = (hires_dir / "cover.png").string();
+            write_test_wav_file(hw_wav, 44100, 1000, 124.0f, true);
+            // 2000x1000 1px alternating black/white checkerboard (2:1 aspect ratio)
+            if (!write_test_checkerboard_png(hw_png, 2000, 1000)) {
+                std::fprintf(stderr, "[FAIL] Phase 15 failed to generate 2000x1000 test PNG.\n");
+                return 1;
+            }
+
+            // (a) Verify thumbnail (256px max): 256x128 preserving 2:1 aspect ratio AND area-averaged ~128 gray
+            xcm::CoverArtDecoded thumb{};
+            if (!xcm::LibraryScanner::extract_cover_art(hw_wav, 256, thumb, true) ||
+                !thumb.ok || thumb.width != 256 || thumb.height != 128 ||
+                thumb.original_width != 2000 || thumb.original_height != 1000 ||
+                thumb.source != xcm::CoverArtSource::Folder ||
+                thumb.source_label != "Folder (cover.png)") {
+                std::fprintf(stderr, "[FAIL] Phase 15 thumbnail decode/aspect/metadata check failed (%dx%d orig %dx%d src=%s).\n",
+                             thumb.width, thumb.height, thumb.original_width, thumb.original_height,
+                             thumb.source_label.c_str());
+                return 1;
+            }
+            // Center pixel of area-averaged 1px black/white checkerboard must be ~128 (NOT 0 or 255 from nearest-neighbor!)
+            const size_t mid_idx = (static_cast<size_t>(64) * 256u + 128u) * 4u;
+            const int mid_r = static_cast<int>(thumb.rgba[mid_idx]);
+            if (mid_r < 110 || mid_r > 145) {
+                std::fprintf(stderr, "[FAIL] Phase 15 area-averaged downsampling failed (center pixel=%d, expected ~128).\n", mid_r);
+                return 1;
+            }
+
+            // (b) Verify high-res viewer path (1600px cap): 1600x800 preserving 2:1 aspect ratio + native 2000x1000 metadata
+            xcm::CoverArtDecoded hires{};
+            if (!xcm::LibraryScanner::extract_cover_art(hw_wav, 1600, hires, false) ||
+                !hires.ok || hires.width != 1600 || hires.height != 800 ||
+                hires.original_width != 2000 || hires.original_height != 1000 ||
+                hires.rgba.size() != static_cast<size_t>(1600u * 800u * 4u)) {
+                std::fprintf(stderr, "[FAIL] Phase 15 high-res 1600px viewer decode failed (%dx%d).\n",
+                             hires.width, hires.height);
+                return 1;
+            }
+
+            // (c) Verify async open_album_art_viewer & close_album_art_viewer via UiState
+            xcm::UiState vw_ui;
+            vw_ui.init_defaults(nullptr, nullptr);
+            xcm::UiTrack trk{};
+            trk.filepath = hw_wav;
+            trk.title    = "HiRes Track";
+            trk.artist   = "HiRes Artist";
+            trk.album    = "HiRes Album";
+            vw_ui.open_album_art_viewer(trk, false);
+            vw_ui.wait_for_async_tasks();
+            if (!vw_ui.album_art_viewer.is_open || vw_ui.album_art_viewer.loading ||
+                vw_ui.album_art_viewer.width != 1600 || vw_ui.album_art_viewer.height != 800 ||
+                vw_ui.album_art_viewer.original_width != 2000 || vw_ui.album_art_viewer.original_height != 1000 ||
+                vw_ui.album_art_viewer.source != xcm::CoverArtSource::Folder) {
+                std::fprintf(stderr, "[FAIL] Phase 15 async Album Art Viewer state verification failed.\n");
+                return 1;
+            }
+            vw_ui.close_album_art_viewer();
+            if (vw_ui.album_art_viewer.is_open || !vw_ui.album_art_viewer.rgba.empty()) {
+                std::fprintf(stderr, "[FAIL] Phase 15 close_album_art_viewer failed to release pixel buffer.\n");
+                return 1;
+            }
+        }
+
         // Full 10-frame headless Dear ImGui layout pass (populated + empty DB) including distro-agnostic Fontconfig Unicode glyphs
         xcm::AppWindow test_win;
         if (!AppWindowTestAccessor::run_headless_ui_pass(test_win, &ui_audio, &ui_db)) {
@@ -564,7 +640,7 @@ int run_suite_ui_themes() {
             return 1;
         }
     }
-    std::printf("  [OK] Phase 14 Async UI Offload (Cover Art + Next Preload) & Full Headless Dear ImGui + Fontconfig Unicode Pass\n");
+    std::printf("  [OK] Phase 14 & 15 UI (Async Cover Art + Preload, Area-Resampled 1600px Album Art Viewer, Fontconfig Headless Pass)\n");
     return 0;
 }
 

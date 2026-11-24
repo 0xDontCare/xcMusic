@@ -375,6 +375,40 @@ void AppWindow::update_editor_art_texture() {
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
+void AppWindow::update_viewer_art_texture() {
+    auto& vw = state_.album_art_viewer;
+    if (!gl_context_ || !vw.art_dirty) {
+        return;
+    }
+    vw.art_dirty = false;
+
+    if (vw.rgba.empty() || vw.width <= 0 || vw.height <= 0) {
+        if (viewer_art_gl_tex_ != 0) {
+            GLuint tex = viewer_art_gl_tex_;
+            glDeleteTextures(1, &tex);
+            viewer_art_gl_tex_ = 0;
+        }
+        return;
+    }
+
+    if (viewer_art_gl_tex_ == 0) {
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        viewer_art_gl_tex_ = tex;
+    }
+
+    glBindTexture(GL_TEXTURE_2D, viewer_art_gl_tex_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+                 vw.width, vw.height,
+                 0, GL_RGBA, GL_UNSIGNED_BYTE, vw.rgba.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
 void AppWindow::update_spectrogram_texture() {
     if (!gl_context_) return;
     if (state_.workspace_tab != WorkspaceTab::Visualizations ||
@@ -572,6 +606,7 @@ int AppWindow::run_loop() {
         if (!window_hidden_to_tray_) {
             update_cover_art_texture();
             update_editor_art_texture();
+            update_viewer_art_texture();
             update_spectrogram_texture();
             render_frame(dt_sec);
         } else {
@@ -796,6 +831,11 @@ void AppWindow::shutdown() {
             GLuint tex = editor_art_gl_tex_;
             glDeleteTextures(1, &tex);
             editor_art_gl_tex_ = 0;
+        }
+        if (viewer_art_gl_tex_ != 0) {
+            GLuint tex = viewer_art_gl_tex_;
+            glDeleteTextures(1, &tex);
+            viewer_art_gl_tex_ = 0;
         }
         if (spectrogram_gl_tex_ != 0) {
             GLuint tex = spectrogram_gl_tex_;

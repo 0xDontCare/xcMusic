@@ -853,6 +853,124 @@ int run_suite_db_library() {
         }
     }
     std::printf("  [OK] Phase 14 Persistence & Paths (Dirty-Tracked 0-Write Idle Autosave, XDG/Portable/WAL-Safe Migration)\n");
+
+    // 8. Phase 15 (v0.8.1): Relational Numeric Search Engine (all operators, both syntaxes, 12 numeric fields, units, unset exclusion)
+    {
+        xcm::UiTrack t_modern{};
+        t_modern.title           = "Neon Horizon";
+        t_modern.artist          = "Synth Wave";
+        t_modern.year            = 2016;
+        t_modern.track_num       = 4;
+        t_modern.disc_num        = 1;
+        t_modern.rating          = 5;
+        t_modern.bpm             = 128.0f;
+        t_modern.duration_sec    = 245.0; // 4:05
+        t_modern.bitrate_kbps    = 980;
+        t_modern.play_count      = 12;
+        t_modern.file_size_bytes = 25ULL * 1024ULL * 1024ULL; // 25 MB
+        t_modern.sample_rate_hz  = 48000;
+        t_modern.has_track_gain  = true;
+        t_modern.track_gain_db   = -6.40f;
+        t_modern.has_album_gain  = true;
+        t_modern.album_gain_db   = -5.80f;
+
+        xcm::UiTrack t_classic{};
+        t_classic.title           = "<3 Classic";
+        t_classic.artist          = "Old School";
+        t_classic.year            = 1998;
+        t_classic.track_num       = 1;
+        t_classic.disc_num        = 2;
+        t_classic.rating          = 2;
+        t_classic.bpm             = 110.5f;
+        t_classic.duration_sec    = 150.0; // 2:30
+        t_classic.bitrate_kbps    = 320;
+        t_classic.play_count      = 0;
+        t_classic.file_size_bytes = 4ULL * 1024ULL * 1024ULL; // 4 MB
+        t_classic.sample_rate_hz  = 44100;
+        t_classic.has_track_gain  = true;
+        t_classic.track_gain_db   = -2.10f;
+        t_classic.has_album_gain  = false;
+
+        xcm::UiTrack t_untagged{};
+        t_untagged.title           = "Raw Demo";
+        t_untagged.artist          = "Unknown";
+        t_untagged.year            = 0;
+        t_untagged.track_num       = 0;
+        t_untagged.disc_num        = 0;
+        t_untagged.rating          = 0;
+        t_untagged.bpm             = 0.0f;
+        t_untagged.duration_sec    = 0.0;
+        t_untagged.bitrate_kbps    = 0;
+        t_untagged.play_count      = 0;
+        t_untagged.file_size_bytes = 0;
+        t_untagged.sample_rate_hz  = 0;
+        t_untagged.has_track_gain  = false;
+        t_untagged.has_album_gain  = false;
+
+        auto m = [](const xcm::UiTrack& trk, const char* q) {
+            return xcm::UiState::matches_search_query(trk, q);
+        };
+
+        // Both operator-after-equals (?year=<2017) and direct (?year<2017) + quoted (?year="<2017") forms
+        if (!m(t_modern, "?year=<2017") || !m(t_modern, "?year<2017") ||
+            !m(t_modern, "?year<=2016") || !m(t_modern, "?year=<=2016") ||
+            !m(t_modern, "?year=\"<2017\"") || !m(t_modern, "?date>=2016") ||
+            m(t_modern, "?year>2016") || m(t_modern, "?year=<2016")) {
+            std::fprintf(stderr, "[FAIL] Phase 15 relational year/date comparisons failed.\n");
+            return 1;
+        }
+
+        // Strict exclusion of unset/missing values (0 / absent ReplayGain) on < and <=
+        if (m(t_untagged, "?year=<2017") || m(t_untagged, "?year<=2025") ||
+            m(t_untagged, "?track<5") || m(t_untagged, "?disc<=2") ||
+            m(t_untagged, "?bpm<150") || m(t_untagged, "?bitrate<=320") ||
+            m(t_untagged, "?samplerate<96000") || m(t_untagged, "?size<100MB") ||
+            m(t_untagged, "?length<10:00") ||
+            m(t_untagged, "?trackgain<=0") || m(t_untagged, "?albumgain<10") ||
+            m(t_classic, "?albumgain<=0")) {
+            std::fprintf(stderr, "[FAIL] Phase 15 unset numeric / absent ReplayGain exclusion failed.\n");
+            return 1;
+        }
+
+        // Text field with leading '<' must remain exact text match (zero regression)
+        if (!m(t_classic, "?title=\"<3 Classic\"") || m(t_modern, "?artist<Z")) {
+            std::fprintf(stderr, "[FAIL] Phase 15 text field literal '<' / operator rejection failed.\n");
+            return 1;
+        }
+
+        // Valid 0 values for rating & playcount
+        if (!m(t_untagged, "?rating<=2") || !m(t_untagged, "?rating=0") ||
+            !m(t_classic, "?playcount=0") || !m(t_classic, "?plays<5") ||
+            !m(t_modern, "?plays>=10&rating=>3")) {
+            std::fprintf(stderr, "[FAIL] Phase 15 rating / playcount relational filtering failed.\n");
+            return 1;
+        }
+
+        // Track, disc, BPM, duration (MM:SS / seconds / min), bitrate, filesize (KB/MB/GB), samplerate (Hz/kHz), ReplayGain (dB)
+        if (!m(t_modern, "?track>=4&disc=1&bpm=>=124&bpm<=130") ||
+            !m(t_classic, "?track<3&disc>=2&bpm=110.5") ||
+            !m(t_modern, "?length>3:30&duration<=5m&length=4:05") ||
+            !m(t_classic, "?duration=150s&length<3:00") ||
+            !m(t_modern, "?bitrate>=900kbps&bitrate<1200") ||
+            !m(t_classic, "?bitrate=320kbps") ||
+            !m(t_modern, "?size>=20MB&filesize<30MB&size=25MB") ||
+            !m(t_classic, "?size>=4096KB&size<5MB") ||
+            !m(t_modern, "?samplerate>=48kHz&samplerate=48000") ||
+            !m(t_classic, "?samplerate=44.1kHz&samplerate<48kHz") ||
+            !m(t_modern, "?track_gain<=-6dB&trackgain>-7&album_gain>=-6.0dB&albumgain<-5.0dB") ||
+            !m(t_classic, "?trackgain>-3dB&albumgain=\"\"")) {
+            std::fprintf(stderr, "[FAIL] Phase 15 numeric attributes / unit suffix relational queries failed.\n");
+            return 1;
+        }
+
+        // Compound & range chaining across mixed text + numeric attributes
+        if (!m(t_modern, "?year=>=2010&year=<2020&bpm>=120&bpm<=132&rating>=4&artist=\"Synth Wave\"") ||
+            m(t_classic, "?year=>=2010&year=<2020&bpm>=120&bpm<=132&rating>=4")) {
+            std::fprintf(stderr, "[FAIL] Phase 15 compound & range query failed.\n");
+            return 1;
+        }
+    }
+    std::printf("  [OK] Phase 15 Relational Numeric Search Engine (=, <, <=, >, >=, 12 numeric fields, units, unset exclusion)\n");
     return 0;
 }
 

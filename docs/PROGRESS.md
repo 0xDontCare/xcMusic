@@ -5,13 +5,32 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 14 (`v0.8.0`: Test Suite Extraction, Core Architecture Hardening & Codebase Optimization) Released** — Merged to `main` and tagged `v0.8.0`. Next active milestone is **Phase 15 (`v0.8.1`: Relational Numeric Search & High-Resolution Album Art Viewer)** on `develop`.
-- **Active Branch**: `develop` (synced with `v0.8.0` on `main`).
+- **Current Phase**: **Phase 15 (`v0.8.1`: Relational Numeric Search & High-Resolution Album Art Viewer) Released** — Merged to `main` and tagged `v0.8.1`. Next active milestone is **Phase 16 (`v0.9.0`: Expanded Classical DSP AutoDJ Transition Engine `T5`–`T10`)** on `develop`.
+- **Active Branch**: `develop` (synced with `v0.8.1` on `main`).
 - **Build Status**: Compiles cleanly with zero warnings in both `Debug` (`XCMUSIC_BUILD_TESTS=ON`) and `Release` (`XCMUSIC_BUILD_TESTS=OFF`, zero test symbols, no `libFLAC`) modes via `./scripts/build.sh`; `ctest --test-dir build --output-on-failure -j6` passes all 6 modular verification suites (`db_library`, `audio_dsp`, `autodj`, `replaygain`, `ui_themes`, `mpris`).
 
 ---
 
 ## Session Log
+
+### Session 22 — 2026-11-24: Phase 15 (`v0.8.1`) — Relational Numeric Search & High-Resolution Album Art Viewer
+- **Completed**:
+  1. **Relational Numerical Search Engine (`src/ui/ui_state.hpp`, `src/ui/ui_state_search.cpp`, `src/ui/panels/modals.cpp`)**:
+     - Added `SearchCompareOp` (`Eq`, `Lt`, `Le`, `Gt`, `Ge`) to `SearchQueryClause` and upgraded `UiState::parse_search_query` / `matches_search_query` to support both direct operator forms (`?year<2017`, `?year<=2016`, `?bpm>=124`, `?rating>3`) and operator-after-equals forms (`?year=<2017`, `?bpm=>=124`, `?rating=>3`) with optional quoting (preserving literal `<` / `>` inside quoted text fields such as `?title="<3 Classic"`).
+     - Enabled relational filtering across all 12 numerical track attributes with unit parsing: `year` / `date`, `track` / `tracknum` / `tracknumber`, `disc` / `discnum` / `discnumber`, `rating`, `bpm` (optional `bpm`), `length` / `duration` (`MM:SS`, `HH:MM:SS`, seconds/`s`/`m`/`h`), `bitrate` (`kbps`), `playcount` / `plays`, `filesize` / `size` (bytes, `KB`/`MB`/`GB` binary 1024-based), `samplerate` (`Hz`/`kHz`), `trackgain` / `track_gain` (`dB`), and `albumgain` / `album_gain` (`dB`).
+     - Strictly excluded unset/missing metadata values (`0` for `year`/`track`/`disc`/`bpm`/`bitrate`/`samplerate`/`size`/`length` and absent ReplayGain) from `<` / `<=` comparisons while allowing legitimate `0` values on `rating` and `playcount`.
+     - Updated `Help -> Search Query Reference...` (`render_search_help_modal`) with relational syntax, supported numeric fields, unit suffixes, unset-value exclusion behavior, and compound `&` range examples.
+  2. **Quality Area-Averaged Downsampling & High-Resolution Album Art Viewer (`src/db/library_scanner.*`, `src/ui/ui_async_worker.*`, `src/ui/ui_state.*`, `src/ui/ui_state_core.cpp`, `src/ui/panels/top_deck.cpp`, `src/ui/panels/modals.cpp`, `src/ui/app_window.*`)**:
+     - Replaced nearest-neighbor `256×256` resampling in `decode_rgba_and_downsample` with exact 2D fractional area-averaged box resampling and added `LibraryScanner::extract_cover_art(filepath, max_dim, CoverArtDecoded&, resolve_art_uri)` returning native dimensions (`original_width × original_height`) and artwork source (`CoverArtSource::Embedded` vs `CoverArtSource::Folder` + label).
+     - Added a 5th latest-wins async decode lane (`enqueue_viewer_cover` up to `1600×1600`) to `UiAsyncWorker`, GPU texture upload/cleanup (`viewer_art_gl_tex_` / `update_viewer_art_texture()`), and `UiState::open_album_art_viewer()` / `close_album_art_viewer()`.
+     - Made both the Top Deck `135×135` Album Art box and the Metadata Editor `File Properties & Artwork` cover preview clickable (with hand cursor, accent highlight border, zoom indicator, and native resolution/source tooltip) to launch the centered **Album Art Viewer** modal preserving aspect ratio (nested cleanly on top of Metadata Editor without closing unsaved edits), displaying track/artist/album caption, original resolution (`W × H px`), and artwork source, dismissible via click-outside, `Esc`, or `[Close]`.
+  3. **Verification & `v0.8.1` Release (`tests/test_helpers.*`, `tests/test_db_library.cpp`, `tests/test_ui_themes.cpp`, `src/core/version.hpp`, `CMakeLists.txt`, `docs/*`)**:
+     - Added `write_test_checkerboard_png` helper and Phase 15 verification tests covering all relational operators, both syntax forms, all 12 numeric fields and unit suffixes, unset-value exclusion, compound `&` range chaining, mathematical proof of 2D area-averaged downsampling (2000×1000 1px checkerboard -> ~128 gray 256×128 thumbnail), 1600×800 aspect-preserved high-res viewer decode with native 2000×1000 metadata, and headless Dear ImGui rendering of both Top Deck and nested Metadata Editor Album Art Viewer modals.
+     - Bumped version to `v0.8.1`, verified zero-warning `Debug` (6/6 CTest suites passing) and `Release` (`XCMUSIC_BUILD_TESTS=OFF`) builds, merged `develop` $\rightarrow$ `main`, tagged `v0.8.1`, and switched back to `develop`.
+- **Immediate Next Steps for Next Session**:
+  1. Begin **Phase 16 (`v0.9.0`: Expanded Classical DSP AutoDJ Transition Engine `T5`–`T10`)** on `develop`:
+     - Bump `kCurrentMirVersion` from `4` to `5` (preserving Phase 9 non-forcing `v4` compatibility) and extract per-cue `side_mid_ratio` and `onset_density` in `MirIndexer` + `autodj_cues`.
+     - Implement new Classical DSP transition primitives (`xcm_ms_carve_t`, `xcm_freeverb_t`, 4-point Hermite variable-rate buffer reader, windowed micro-loop riser engine, and `xcm_transient_gate_t`), refine `T1` bass-swap hand-off, implement `T5`–`T10`, expand the `AutoDjPlanner` decision matrix with arousal/FX gating + persisted `"Allow FX Transitions"` toggle, and add full DSP/planner tests in `tests/test_autodj.cpp`.
 
 ### Session 21 — 2026-11-24: Phase 14 (`v0.8.0`) — Test Suite Extraction, Core Architecture Hardening & Codebase Optimization
 - **Completed**:

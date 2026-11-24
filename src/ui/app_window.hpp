@@ -58,6 +58,7 @@ private:
     float compute_effective_ui_scale(float vp_w, float vp_h) const;
     void update_cover_art_texture();
     void update_editor_art_texture();
+    void update_viewer_art_texture();
     void update_spectrogram_texture();
     void handle_keyboard_shortcuts();
     void render_frame(double dt_sec);
@@ -83,6 +84,7 @@ private:
     void render_search_help_modal(const ThemePalette& pal);
     void render_theme_help_modal(const ThemePalette& pal);
     void render_metadata_editor_modal(const ThemePalette& pal);
+    void render_album_art_viewer_modal(const ThemePalette& pal);
     void render_modals(const ThemePalette& pal);
 
     SDL_Window*              window_                     = nullptr;
@@ -92,6 +94,7 @@ private:
     AeroGlassRenderer        aero_glass_{};
     unsigned int             cover_art_gl_tex_           = 0;
     unsigned int             editor_art_gl_tex_          = 0;
+    unsigned int             viewer_art_gl_tex_          = 0;
     unsigned int             spectrogram_gl_tex_         = 0;
     std::string              spectrogram_last_theme_key_ = "classic_dark";
     bool                     window_transparent_         = false;

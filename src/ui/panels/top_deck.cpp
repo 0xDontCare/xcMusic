@@ -563,7 +563,7 @@ void AppWindow::render_top_deck_now_playing(float width, float height, const The
 
     const UiTrack* cur = state_.current_track();
 
-    // Left: 135x135 (1:1 Square, scaled) Album Art Box
+    // Left: 135x135 (1:1 Square, scaled) Album Art Box (click to enlarge high-resolution viewer)
     const float art_sz = std::round(135.0f * s);
     ImVec2 art_min(p0.x + 8.0f * s, p0.y + 8.0f * s);
     ImVec2 art_max(art_min.x + art_sz, p0.y + height - 8.0f * s);
@@ -572,6 +572,37 @@ void AppWindow::render_top_deck_now_playing(float width, float height, const The
                               : ImTextureID_Invalid;
     draw_album_art_box(dl, art_min, art_max, cur, pal, state_.anim_time_sec,
                        state_.playback_status == PlaybackStatus::Playing, cov_tex);
+
+    const bool has_clickable_art = (cur != nullptr && state_.cover_art_width > 0 && state_.cover_art_height > 0);
+    if (has_clickable_art) {
+        ImGui::SetCursorScreenPos(art_min);
+        if (ImGui::InvisibleButton("##TopDeckAlbumArtBtn",
+                                   ImVec2(std::max(1.0f, art_max.x - art_min.x),
+                                          std::max(1.0f, art_max.y - art_min.y)))) {
+            state_.open_album_art_viewer(*cur, false);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            dl->AddRect(art_min, art_max, pal.accent_primary, 0.0f, 0, 2.0f);
+            // Subtle bottom-right zoom badge on hover
+            const float badge_w = 22.0f * s;
+            const float badge_h = 16.0f * s;
+            ImVec2 b_min(art_max.x - badge_w - 4.0f * s, art_max.y - badge_h - 4.0f * s);
+            ImVec2 b_max(art_max.x - 4.0f * s, art_max.y - 4.0f * s);
+            dl->AddRectFilled(b_min, b_max, IM_COL32(10, 14, 22, 195), 2.0f * s);
+            dl->AddRect(b_min, b_max, pal.accent_primary, 2.0f * s, 0, 1.0f);
+            ImVec2 ts = ImGui::CalcTextSize("[+]");
+            dl->AddText(ImVec2(b_min.x + (badge_w - ts.x) * 0.5f, b_min.y + (badge_h - ts.y) * 0.5f),
+                        IM_COL32(240, 246, 255, 255), "[+]");
+
+            const int ow = (state_.cover_art_orig_width > 0) ? state_.cover_art_orig_width : state_.cover_art_width;
+            const int oh = (state_.cover_art_orig_height > 0) ? state_.cover_art_orig_height : state_.cover_art_height;
+            const char* src_lbl = state_.cover_art_source_label.empty()
+                                      ? "Artwork"
+                                      : state_.cover_art_source_label.c_str();
+            ImGui::SetTooltip("Click to view full-size album artwork\nOriginal: %d x %d px  (%s)", ow, oh, src_lbl);
+        }
+    }
 
     // Right: Now Playing Details Box
     ImVec2 det_min(art_max.x + 8.0f * s, p0.y + 8.0f * s);

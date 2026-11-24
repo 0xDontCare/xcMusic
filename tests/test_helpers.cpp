@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <unistd.h>
+#include <vector>
 
 namespace xcm::test {
 
@@ -163,6 +165,98 @@ bool write_test_png_2x2(const std::string& path) {
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
     ofs.write(reinterpret_cast<const char*>(kPng2x2), sizeof(kPng2x2));
+    return ofs.good();
+}
+
+bool write_test_checkerboard_png(const std::string& path, int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+
+    auto be32 = [](std::vector<uint8_t>& out, uint32_t v) {
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >>  8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >>  0) & 0xFFu));
+    };
+
+    auto crc32 = [](const uint8_t* data, size_t len) -> uint32_t {
+        uint32_t c = 0xFFFFFFFFu;
+        for (size_t i = 0; i < len; ++i) {
+            c ^= data[i];
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+        }
+        return c ^ 0xFFFFFFFFu;
+    };
+
+    auto append_chunk = [&](std::vector<uint8_t>& png, const char tag[4], const std::vector<uint8_t>& payload) {
+        be32(png, static_cast<uint32_t>(payload.size()));
+        const size_t crc_start = png.size();
+        png.insert(png.end(), tag, tag + 4);
+        png.insert(png.end(), payload.begin(), payload.end());
+        const uint32_t c = crc32(png.data() + crc_start, png.size() - crc_start);
+        be32(png, c);
+    };
+
+    // Build raw RGB scanlines with 1px alternating black(0) / white(255) checkerboard
+    const size_t row_bytes = 1u + static_cast<size_t>(width) * 3u;
+    std::vector<uint8_t> raw(static_cast<size_t>(height) * row_bytes, 0u);
+    for (int y = 0; y < height; ++y) {
+        uint8_t* row = raw.data() + static_cast<size_t>(y) * row_bytes;
+        row[0] = 0u; // PNG filter type: None
+        for (int x = 0; x < width; ++x) {
+            const uint8_t v = (((x + y) & 1) == 0) ? 0u : 255u;
+            row[1u + static_cast<size_t>(x) * 3u + 0u] = v;
+            row[1u + static_cast<size_t>(x) * 3u + 1u] = v;
+            row[1u + static_cast<size_t>(x) * 3u + 2u] = v;
+        }
+    }
+
+    // Wrap raw scanlines in valid uncompressed zlib stream (stored DEFLATE blocks + Adler-32)
+    std::vector<uint8_t> zstream;
+    zstream.reserve(raw.size() + 64u);
+    zstream.push_back(0x78u);
+    zstream.push_back(0x01u);
+
+    uint32_t s1 = 1u, s2 = 0u;
+    for (uint8_t b : raw) {
+        s1 = (s1 + b) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t chunk_len = std::min<size_t>(65535u, raw.size() - pos);
+        const bool is_last = (pos + chunk_len >= raw.size());
+        zstream.push_back(is_last ? 0x01u : 0x00u);
+        const uint16_t len16  = static_cast<uint16_t>(chunk_len);
+        const uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zstream.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+        zstream.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFFu));
+        zstream.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+        zstream.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFFu));
+        zstream.insert(zstream.end(), raw.begin() + static_cast<std::ptrdiff_t>(pos),
+                       raw.begin() + static_cast<std::ptrdiff_t>(pos + chunk_len));
+        pos += chunk_len;
+    }
+    be32(zstream, (s2 << 16) | s1);
+
+    std::vector<uint8_t> png = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    std::vector<uint8_t> ihdr;
+    be32(ihdr, static_cast<uint32_t>(width));
+    be32(ihdr, static_cast<uint32_t>(height));
+    ihdr.push_back(8u); // bit depth
+    ihdr.push_back(2u); // color type: Truecolor RGB
+    ihdr.push_back(0u); // compression
+    ihdr.push_back(0u); // filter
+    ihdr.push_back(0u); // interlace
+    append_chunk(png, "IHDR", ihdr);
+    append_chunk(png, "IDAT", zstream);
+    append_chunk(png, "IEND", {});
+
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    ofs.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
     return ofs.good();
 }
 

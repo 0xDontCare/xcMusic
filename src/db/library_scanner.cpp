@@ -112,32 +112,76 @@ void set_or_erase_prop(TagLib::PropertyMap& props, const char* key, const std::s
 }
 
 bool decode_rgba_and_downsample(const unsigned char* raw_pixels, int w, int h,
+                                int max_dim,
                                 int& out_w, int& out_h, std::vector<uint8_t>& out_rgba) {
     if (!raw_pixels || w <= 0 || h <= 0) return false;
 
-    constexpr int kMaxDim = 256;
-    if (w <= kMaxDim && h <= kMaxDim) {
+    const int limit = (max_dim > 0) ? max_dim : std::max(w, h);
+    if (w <= limit && h <= limit) {
         out_w = w;
         out_h = h;
-        out_rgba.assign(raw_pixels, raw_pixels + static_cast<size_t>(w * h * 4));
+        out_rgba.assign(raw_pixels, raw_pixels + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
         return true;
     }
 
-    float scale = static_cast<float>(kMaxDim) / static_cast<float>(std::max(w, h));
-    out_w = std::max(1, static_cast<int>(std::round(w * scale)));
-    out_h = std::max(1, static_cast<int>(std::round(h * scale)));
-    out_rgba.resize(static_cast<size_t>(out_w * out_h * 4));
+    const double scale = static_cast<double>(limit) / static_cast<double>(std::max(w, h));
+    out_w = std::max(1, static_cast<int>(std::lround(static_cast<double>(w) * scale)));
+    out_h = std::max(1, static_cast<int>(std::lround(static_cast<double>(h) * scale)));
+    out_rgba.resize(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4u);
 
-    for (int y = 0; y < out_h; ++y) {
-        int sy = std::clamp(static_cast<int>((y + 0.5f) / scale), 0, h - 1);
-        for (int x = 0; x < out_w; ++x) {
-            int sx = std::clamp(static_cast<int>((x + 0.5f) / scale), 0, w - 1);
-            const unsigned char* src = raw_pixels + (sy * w + sx) * 4;
-            uint8_t* dst = out_rgba.data() + (y * out_w + x) * 4;
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
-            dst[3] = src[3];
+    // High-quality 2D area-averaged resampling (box integration over exact fractional pixel footprint)
+    // Eliminates aliasing / moire artifacts when downsampling large artwork to thumbnails or viewer sizes.
+    const double step_x = static_cast<double>(w) / static_cast<double>(out_w);
+    const double step_y = static_cast<double>(h) / static_cast<double>(out_h);
+
+    for (int dy = 0; dy < out_h; ++dy) {
+        const double sy0 = static_cast<double>(dy) * step_y;
+        const double sy1 = std::min(static_cast<double>(h), sy0 + step_y);
+        const int y_start = std::clamp(static_cast<int>(std::floor(sy0)), 0, h - 1);
+        const int y_end   = std::clamp(static_cast<int>(std::ceil(sy1)) - 1, y_start, h - 1);
+
+        for (int dx = 0; dx < out_w; ++dx) {
+            const double sx0 = static_cast<double>(dx) * step_x;
+            const double sx1 = std::min(static_cast<double>(w), sx0 + step_x);
+            const int x_start = std::clamp(static_cast<int>(std::floor(sx0)), 0, w - 1);
+            const int x_end   = std::clamp(static_cast<int>(std::ceil(sx1)) - 1, x_start, w - 1);
+
+            double acc_r = 0.0, acc_g = 0.0, acc_b = 0.0, acc_a = 0.0;
+            double total_w = 0.0;
+
+            for (int sy = y_start; sy <= y_end; ++sy) {
+                const double wy = std::max(0.0, std::min(static_cast<double>(sy + 1), sy1) -
+                                                std::max(static_cast<double>(sy), sy0));
+                if (wy <= 0.0) continue;
+                const unsigned char* row_ptr = raw_pixels + static_cast<size_t>(sy) * static_cast<size_t>(w) * 4u;
+
+                for (int sx = x_start; sx <= x_end; ++sx) {
+                    const double wx = std::max(0.0, std::min(static_cast<double>(sx + 1), sx1) -
+                                                    std::max(static_cast<double>(sx), sx0));
+                    const double wt = wx * wy;
+                    if (wt <= 0.0) continue;
+
+                    const unsigned char* src = row_ptr + static_cast<size_t>(sx) * 4u;
+                    acc_r += wt * static_cast<double>(src[0]);
+                    acc_g += wt * static_cast<double>(src[1]);
+                    acc_b += wt * static_cast<double>(src[2]);
+                    acc_a += wt * static_cast<double>(src[3]);
+                    total_w += wt;
+                }
+            }
+
+            uint8_t* dst = out_rgba.data() + (static_cast<size_t>(dy) * static_cast<size_t>(out_w) +
+                                              static_cast<size_t>(dx)) * 4u;
+            if (total_w > 0.0) {
+                const double inv = 1.0 / total_w;
+                dst[0] = static_cast<uint8_t>(std::clamp<long>(std::lround(acc_r * inv), 0L, 255L));
+                dst[1] = static_cast<uint8_t>(std::clamp<long>(std::lround(acc_g * inv), 0L, 255L));
+                dst[2] = static_cast<uint8_t>(std::clamp<long>(std::lround(acc_b * inv), 0L, 255L));
+                dst[3] = static_cast<uint8_t>(std::clamp<long>(std::lround(acc_a * inv), 0L, 255L));
+            } else {
+                dst[0] = dst[1] = dst[2] = 0;
+                dst[3] = 255;
+            }
         }
     }
     return true;
@@ -721,15 +765,11 @@ void LibraryScanner::start_async_scan(DatabaseManager& db, const std::vector<std
     });
 }
 
-bool LibraryScanner::extract_cover_art_rgba(const std::string& filepath,
-                                            int& out_width,
-                                            int& out_height,
-                                            std::vector<uint8_t>& out_rgba,
-                                            std::string* out_art_uri) {
-    out_width = 0;
-    out_height = 0;
-    out_rgba.clear();
-    if (out_art_uri) out_art_uri->clear();
+bool LibraryScanner::extract_cover_art(const std::string& filepath,
+                                       int max_dim,
+                                       CoverArtDecoded& out,
+                                       bool resolve_art_uri) {
+    out = CoverArtDecoded{};
 
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -752,11 +792,16 @@ bool LibraryScanner::extract_cover_art_rgba(const std::string& filepath,
                         static_cast<int>(bv.size()),
                         &w, &h, &comp, 4);
                     if (pixels) {
-                        bool ok = decode_rgba_and_downsample(pixels, w, h, out_width, out_height, out_rgba);
+                        bool ok = decode_rgba_and_downsample(pixels, w, h, max_dim, out.width, out.height, out.rgba);
                         stbi_image_free(pixels);
                         if (ok) {
-                            if (out_art_uri) {
-                                *out_art_uri = cache_embedded_cover_bytes(bv.data(), bv.size());
+                            out.ok              = true;
+                            out.original_width  = w;
+                            out.original_height = h;
+                            out.source          = CoverArtSource::Embedded;
+                            out.source_label    = "Embedded";
+                            if (resolve_art_uri) {
+                                out.art_uri = cache_embedded_cover_bytes(bv.data(), bv.size());
                             }
                             return true;
                         }
@@ -780,12 +825,17 @@ bool LibraryScanner::extract_cover_art_rgba(const std::string& filepath,
             int w = 0, h = 0, comp = 0;
             unsigned char* pixels = stbi_load(candidate.string().c_str(), &w, &h, &comp, 4);
             if (pixels) {
-                bool ok = decode_rgba_and_downsample(pixels, w, h, out_width, out_height, out_rgba);
+                bool ok = decode_rgba_and_downsample(pixels, w, h, max_dim, out.width, out.height, out.rgba);
                 stbi_image_free(pixels);
                 if (ok) {
-                    if (out_art_uri) {
+                    out.ok              = true;
+                    out.original_width  = w;
+                    out.original_height = h;
+                    out.source          = CoverArtSource::Folder;
+                    out.source_label    = std::string("Folder (") + name + ")";
+                    if (resolve_art_uri) {
                         fs::path canon_cov = fs::weakly_canonical(candidate, ec);
-                        *out_art_uri = std::string("file://") + (ec ? candidate.string() : canon_cov.string());
+                        out.art_uri = std::string("file://") + (ec ? candidate.string() : canon_cov.string());
                     }
                     return true;
                 }
@@ -794,6 +844,28 @@ bool LibraryScanner::extract_cover_art_rgba(const std::string& filepath,
     }
 
     return false;
+}
+
+bool LibraryScanner::extract_cover_art_rgba(const std::string& filepath,
+                                            int& out_width,
+                                            int& out_height,
+                                            std::vector<uint8_t>& out_rgba,
+                                            std::string* out_art_uri) {
+    CoverArtDecoded dec{};
+    if (!extract_cover_art(filepath, 256, dec, out_art_uri != nullptr)) {
+        out_width = 0;
+        out_height = 0;
+        out_rgba.clear();
+        if (out_art_uri) out_art_uri->clear();
+        return false;
+    }
+    out_width  = dec.width;
+    out_height = dec.height;
+    out_rgba   = std::move(dec.rgba);
+    if (out_art_uri) {
+        *out_art_uri = std::move(dec.art_uri);
+    }
+    return true;
 }
 
 } // namespace xcm

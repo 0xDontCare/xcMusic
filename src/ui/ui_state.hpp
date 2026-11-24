@@ -167,9 +167,18 @@ struct AlbumFilterRow {
     bool        is_all_row         = false;
 };
 
+enum class SearchCompareOp : uint8_t {
+    Eq = 0, // =
+    Lt = 1, // <
+    Le = 2, // <=
+    Gt = 3, // >
+    Ge = 4  // >=
+};
+
 struct SearchQueryClause {
-    std::string field;
-    std::string value;
+    std::string     field;
+    SearchCompareOp op = SearchCompareOp::Eq;
+    std::string     value;
 };
 
 struct ParsedSearchQuery {
@@ -245,10 +254,34 @@ struct MetadataEditorState {
     std::vector<uint8_t> art_rgba;
     int                  art_width              = 0;
     int                  art_height             = 0;
+    int                  art_orig_width         = 0;
+    int                  art_orig_height        = 0;
+    CoverArtSource       art_source             = CoverArtSource::None;
+    std::string          art_source_label;
     bool                 art_dirty              = false;
 
     std::string      status_msg;
     std::string      error_msg;
+};
+
+struct AlbumArtViewerState {
+    bool                 open_requested    = false;
+    bool                 is_open           = false;
+    bool                 opened_this_frame = false;
+    bool                 loading           = false;
+    bool                 from_editor       = false;
+    std::string          filepath;
+    std::string          title;
+    std::string          artist;
+    std::string          album;
+    int                  width             = 0;
+    int                  height            = 0;
+    int                  original_width    = 0;
+    int                  original_height   = 0;
+    CoverArtSource       source            = CoverArtSource::None;
+    std::string          source_label;
+    std::vector<uint8_t> rgba;
+    bool                 art_dirty         = false;
 };
 
 struct UiTrack {
@@ -391,8 +424,15 @@ struct UiState {
     std::vector<uint8_t> cover_art_rgba;
     int                  cover_art_width = 0;
     int                  cover_art_height = 0;
+    int                  cover_art_orig_width = 0;
+    int                  cover_art_orig_height = 0;
+    CoverArtSource       cover_art_source = CoverArtSource::None;
+    std::string          cover_art_source_label;
     bool                 cover_art_dirty = false;
     std::string          cover_art_uri;
+
+    // Click-to-Enlarge High-Resolution Album Art Viewer modal state (Phase 15)
+    AlbumArtViewerState  album_art_viewer{};
 
     // Options tab state
     int             audio_backend_idx = 0; // 0=PipeWire, 1=PulseAudio, 2=ALSA Direct
@@ -544,9 +584,11 @@ struct UiState {
     void sync_eq_to_audio_engine();
     void apply_audio_output_settings();
 
-    // Non-blocking background I/O & compute helpers (Phase 14)
+    // Non-blocking background I/O & compute helpers (Phase 14 & Phase 15)
     void request_cover_art_async(const std::string& filepath);
     void request_editor_art_async(const std::string& filepath);
+    void open_album_art_viewer(const UiTrack& track, bool from_editor = false);
+    void close_album_art_viewer();
     void request_autodj_next_plan_async(bool commit_step = false, bool deterministic_preview = false);
     void poll_async_tasks();
     void wait_for_async_tasks();
