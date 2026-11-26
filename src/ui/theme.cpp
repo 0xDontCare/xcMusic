@@ -1,16 +1,33 @@
 #include "ui/theme.hpp"
 #include "ui/aero_glass.hpp"
 #include "core/app_paths.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <imgui_freetype.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WINVER
+#define WINVER 0x0601
+#endif
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shlobj.h>
+#endif
 
 #ifdef XCMUSIC_HAS_FONTCONFIG
 #include <fontconfig/fontconfig.h>
@@ -265,7 +282,7 @@ bool is_supported_font_file(const std::filesystem::path& p) {
     if (!std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) {
         return false;
     }
-    std::string ext = p.extension().string();
+    std::string ext = fs_to_utf8(p.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return (ext == ".ttf" || ext == ".otf" || ext == ".ttc");
@@ -273,8 +290,8 @@ bool is_supported_font_file(const std::filesystem::path& p) {
 
 std::string font_dedup_key(const std::string& path, int index) {
     std::error_code ec;
-    auto canon = std::filesystem::weakly_canonical(path, ec);
-    const std::string base = ec ? path : canon.string();
+    auto canon = std::filesystem::weakly_canonical(fs_from_utf8(path), ec);
+    const std::string base = ec ? path : fs_to_utf8(canon);
     return base + "#" + std::to_string(std::max(0, index));
 }
 
@@ -364,7 +381,7 @@ const DiscoveredFontPlan& get_discovered_font_plan() {
         std::unordered_set<std::string> seen_keys;
 
         auto try_set_primary = [&](const std::string& p, int idx = 0) -> bool {
-            if (plan.has_primary || !is_supported_font_file(p)) return false;
+            if (plan.has_primary || !is_supported_font_file(fs_from_utf8(p))) return false;
             plan.has_primary        = true;
             plan.primary.path       = p;
             plan.primary.font_index = std::max(0, idx);
@@ -373,33 +390,78 @@ const DiscoveredFontPlan& get_discovered_font_plan() {
         };
 
         auto try_add_fallback = [&](const std::string& p, int idx = 0) {
-            if (!is_supported_font_file(p)) return;
+            if (!is_supported_font_file(fs_from_utf8(p))) return;
             const std::string key = font_dedup_key(p, idx);
             if (!seen_keys.insert(key).second) return;
             plan.fallbacks.push_back(DiscoveredFontEntry{p, std::max(0, idx)});
         };
 
         // 1. Check bundled assets/fonts/ in CWD and executable directory first
-        const std::filesystem::path exe_dir = executable_directory();
+        const std::filesystem::path exe_dir = fs_from_utf8(executable_directory());
         const std::filesystem::path bundled_primaries[] = {
-            std::filesystem::path("assets/fonts/primary.ttf"),
-            std::filesystem::path("assets/fonts/primary.otf"),
+            fs_from_utf8("assets/fonts/primary.ttf"),
+            fs_from_utf8("assets/fonts/primary.otf"),
             exe_dir / "assets/fonts/primary.ttf",
             exe_dir / "assets/fonts/primary.otf"
         };
         for (const auto& bp : bundled_primaries) {
-            if (try_set_primary(bp.string(), 0)) break;
+            if (try_set_primary(fs_to_utf8(bp), 0)) break;
         }
 
         const std::filesystem::path bundled_fallbacks[] = {
-            std::filesystem::path("assets/fonts/fallback.ttf"),
-            std::filesystem::path("assets/fonts/fallback.ttc"),
+            fs_from_utf8("assets/fonts/fallback.ttf"),
+            fs_from_utf8("assets/fonts/fallback.ttc"),
             exe_dir / "assets/fonts/fallback.ttf",
             exe_dir / "assets/fonts/fallback.ttc"
         };
         for (const auto& bf : bundled_fallbacks) {
-            try_add_fallback(bf.string(), 0);
+            try_add_fallback(fs_to_utf8(bf), 0);
         }
+
+#ifdef _WIN32
+        // 2a. Windows 7+ native system font discovery (%WINDIR%\Fonts)
+        std::filesystem::path win_fonts;
+        PWSTR known_fonts = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Fonts, 0, nullptr, &known_fonts)) && known_fonts) {
+            win_fonts = std::filesystem::path(known_fonts);
+            CoTaskMemFree(known_fonts);
+        } else if (const wchar_t* windir = _wgetenv(L"WINDIR"); windir && windir[0] != L'\0') {
+            win_fonts = std::filesystem::path(windir) / L"Fonts";
+        } else {
+            win_fonts = std::filesystem::path(L"C:\\Windows\\Fonts");
+        }
+
+        if (!plan.has_primary) {
+            static const char* kWinPrimaryMono[] = {
+                "consola.ttf", // Consolas (Latin, Latin-Ext, Cyrillic, Greek)
+                "lucon.ttf",   // Lucida Console
+                "cour.ttf"     // Courier New
+            };
+            for (const char* fn : kWinPrimaryMono) {
+                if (try_set_primary(fs_to_utf8(win_fonts / fn), 0)) break;
+            }
+        }
+
+        struct WinFallbackSpec {
+            const char* filename;
+            int         face_index;
+        };
+        static const WinFallbackSpec kWinFallbacks[] = {
+            {"segoeui.ttf",  0}, // Latin-Ext, Cyrillic, Greek, Arabic, Hebrew
+            {"seguisym.ttf", 0}, // Musical / UI symbols
+            {"meiryo.ttc",   0}, // Japanese (Katakana, Hiragana, Kanji)
+            {"msgothic.ttc", 0}, // Japanese fallback
+            {"msyh.ttf",     0}, // Chinese Simplified / CJK Ideographs
+            {"simsun.ttc",   0}, // CJK fallback
+            {"malgun.ttf",   0}, // Korean Hangul
+            {"gulim.ttc",    0}, // Korean fallback
+            {"tahoma.ttf",   0}, // Thai / RTL fallback
+            {"mangal.ttf",   0}  // Devanagari
+        };
+        for (const auto& fb : kWinFallbacks) {
+            try_add_fallback(fs_to_utf8(win_fonts / fb.filename), fb.face_index);
+        }
+#endif
 
 #ifdef XCMUSIC_HAS_FONTCONFIG
         // 2. Distro-agnostic system font discovery via Fontconfig

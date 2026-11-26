@@ -304,6 +304,10 @@ void WaylandBackdropBlur::shutdown() {
     last_h_           = 0;
 }
 
+bool WaylandBackdropBlur::has_compositor_blur() const noexcept {
+    return has_ext_blur() || kde_manager_ != nullptr;
+}
+
 const char* WaylandBackdropBlur::backend_name() const noexcept {
     if (has_ext_blur()) return "ext-background-effect-v1";
     if (kde_manager_)   return "org-kde-kwin-blur";

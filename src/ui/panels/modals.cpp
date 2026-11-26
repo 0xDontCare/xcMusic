@@ -2,6 +2,7 @@
 #include "ui/theme_loader.hpp"
 #include "core/app_paths.hpp"
 #include "core/version.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -169,7 +170,11 @@ void AppWindow::render_modals(const ThemePalette& pal) {
     if (ImGui::BeginPopupModal("About xcMusic", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
                            "xcMusic %s  (Built %s)", XCMUSIC_VERSION_STRING, XCMUSIC_BUILD_DATE);
+#ifdef _WIN32
+        ImGui::Text("Native Windows 7+ / Linux High-Density Music Player + Classical DSP AutoDJ Engine");
+#else
         ImGui::Text("Native Linux/Wayland High-Density Music Player + Classical DSP AutoDJ Engine");
+#endif
         ImGui::Separator();
 
         ImGui::Text("Project License:");
@@ -183,17 +188,18 @@ void AppWindow::render_modals(const ThemePalette& pal) {
         if (ImGui::SmallButton("[Open Local LICENSE.md]")) {
             namespace fs = std::filesystem;
             std::error_code ec;
-            fs::path exe_dir(executable_directory());
+            fs::path exe_dir = fs_from_utf8(executable_directory());
             const fs::path candidates[] = {
                 exe_dir / "LICENSE.md",
                 exe_dir.parent_path() / "LICENSE.md",
-                fs::absolute("LICENSE.md", ec)
+                fs::absolute(fs_from_utf8("LICENSE.md"), ec)
             };
             bool opened = false;
             for (const auto& cand : candidates) {
                 std::error_code cec;
                 if (!cand.empty() && fs::is_regular_file(cand, cec)) {
-                    std::string uri = "file://" + fs::weakly_canonical(cand, cec).string();
+                    fs::path canon = fs::weakly_canonical(cand, cec);
+                    std::string uri = path_to_file_uri(fs_to_utf8(cec ? cand : canon));
                     SDL_OpenURL(uri.c_str());
                     opened = true;
                     break;

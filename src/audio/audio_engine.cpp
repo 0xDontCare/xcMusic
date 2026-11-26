@@ -197,6 +197,29 @@ bool AudioEngine::open_hw_device_unlocked(int backend_idx, int buffer_latency_ms
     configured_period_frames_.store(period_frames, std::memory_order_relaxed);
     target_queued_frames_.store(queued_target, std::memory_order_relaxed);
 
+#ifdef _WIN32
+    // Backend priority order mapping Top Deck [Options] -> miniaudio Windows 7+ backends:
+    //  0: WASAPI (wasapi -> dsound -> winmm)
+    //  1: DirectSound (dsound -> wasapi -> winmm)
+    //  2: WinMM (winmm -> dsound)
+    ma_backend backend_list[3];
+    ma_uint32  backend_count = 0;
+    if (clamped_backend == 2) {
+        backend_list[0] = ma_backend_winmm;
+        backend_list[1] = ma_backend_dsound;
+        backend_count   = 2;
+    } else if (clamped_backend == 1) {
+        backend_list[0] = ma_backend_dsound;
+        backend_list[1] = ma_backend_wasapi;
+        backend_list[2] = ma_backend_winmm;
+        backend_count   = 3;
+    } else {
+        backend_list[0] = ma_backend_wasapi;
+        backend_list[1] = ma_backend_dsound;
+        backend_list[2] = ma_backend_winmm;
+        backend_count   = 3;
+    }
+#else
     // Backend priority order mapping Top Deck [Options] -> miniaudio Linux backends:
     //  0: PipeWire (via pipewire-pulse / pulseaudio -> alsa -> jack)
     //  1: PulseAudio (pulseaudio -> alsa)
@@ -217,6 +240,7 @@ bool AudioEngine::open_hw_device_unlocked(int backend_idx, int buffer_latency_ms
         backend_list[2] = ma_backend_jack;
         backend_count   = 3;
     }
+#endif
 
     ma_context_config ctx_cfg = ma_context_config_init();
     ctx_cfg.pulse.pApplicationName = "xcMusic";

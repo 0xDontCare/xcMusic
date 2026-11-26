@@ -22,48 +22,62 @@ AeroTintColor get_aero_tint_preset(int preset_idx) noexcept {
 
 namespace {
 
-// Dynamically loaded OpenGL 3.3 Core entrypoints (zero external GL loader dependency)
 struct AeroGlFns {
-    bool loaded = false;
-    PFNGLGENFRAMEBUFFERSPROC         GenFramebuffers        = nullptr;
-    PFNGLDELETEFRAMEBUFFERSPROC      DeleteFramebuffers     = nullptr;
-    PFNGLBINDFRAMEBUFFERPROC         BindFramebuffer        = nullptr;
-    PFNGLFRAMEBUFFERTEXTURE2DPROC    FramebufferTexture2D   = nullptr;
-    PFNGLCHECKFRAMEBUFFERSTATUSPROC  CheckFramebufferStatus = nullptr;
-    PFNGLCREATESHADERPROC            CreateShader           = nullptr;
-    PFNGLSHADERSOURCEPROC            ShaderSource           = nullptr;
-    PFNGLCOMPILESHADERPROC           CompileShader          = nullptr;
-    PFNGLGETSHADERIVPROC             GetShaderiv            = nullptr;
-    PFNGLDELETESHADERPROC            DeleteShader           = nullptr;
-    PFNGLCREATEPROGRAMPROC           CreateProgram          = nullptr;
-    PFNGLATTACHSHADERPROC            AttachShader           = nullptr;
-    PFNGLLINKPROGRAMPROC             LinkProgram            = nullptr;
-    PFNGLGETPROGRAMIVPROC            GetProgramiv           = nullptr;
-    PFNGLDELETEPROGRAMPROC           DeleteProgram          = nullptr;
-    PFNGLUSEPROGRAMPROC              UseProgram             = nullptr;
-    PFNGLGETUNIFORMLOCATIONPROC      GetUniformLocation     = nullptr;
-    PFNGLUNIFORM1IPROC               Uniform1i              = nullptr;
-    PFNGLUNIFORM1FPROC               Uniform1f              = nullptr;
-    PFNGLUNIFORM2FPROC               Uniform2f              = nullptr;
-    PFNGLUNIFORM3FPROC               Uniform3f              = nullptr;
-    PFNGLGENVERTEXARRAYSPROC         GenVertexArrays        = nullptr;
-    PFNGLDELETEVERTEXARRAYSPROC      DeleteVertexArrays     = nullptr;
-    PFNGLBINDVERTEXARRAYPROC         BindVertexArray        = nullptr;
-    PFNGLACTIVETEXTUREPROC           ActiveTexture          = nullptr;
-    PFNGLBLENDFUNCSEPARATEPROC       BlendFuncSeparate      = nullptr;
+    bool loaded_core = false;
+    bool loaded_gl21 = false;
+    PFNGLGENFRAMEBUFFERSPROC             GenFramebuffers             = nullptr;
+    PFNGLDELETEFRAMEBUFFERSPROC          DeleteFramebuffers          = nullptr;
+    PFNGLBINDFRAMEBUFFERPROC             BindFramebuffer             = nullptr;
+    PFNGLFRAMEBUFFERTEXTURE2DPROC        FramebufferTexture2D        = nullptr;
+    PFNGLCHECKFRAMEBUFFERSTATUSPROC      CheckFramebufferStatus      = nullptr;
+    PFNGLCREATESHADERPROC                CreateShader                = nullptr;
+    PFNGLSHADERSOURCEPROC                ShaderSource                = nullptr;
+    PFNGLCOMPILESHADERPROC               CompileShader               = nullptr;
+    PFNGLGETSHADERIVPROC                 GetShaderiv                 = nullptr;
+    PFNGLDELETESHADERPROC                DeleteShader                = nullptr;
+    PFNGLCREATEPROGRAMPROC               CreateProgram               = nullptr;
+    PFNGLATTACHSHADERPROC                AttachShader                = nullptr;
+    PFNGLLINKPROGRAMPROC                 LinkProgram                 = nullptr;
+    PFNGLBINDATTRIBLOCATIONPROC          BindAttribLocation          = nullptr;
+    PFNGLGETPROGRAMIVPROC                GetProgramiv                = nullptr;
+    PFNGLDELETEPROGRAMPROC               DeleteProgram               = nullptr;
+    PFNGLUSEPROGRAMPROC                  UseProgram                  = nullptr;
+    PFNGLGETUNIFORMLOCATIONPROC          GetUniformLocation          = nullptr;
+    PFNGLUNIFORM1IPROC                   Uniform1i                   = nullptr;
+    PFNGLUNIFORM1FPROC                   Uniform1f                   = nullptr;
+    PFNGLUNIFORM2FPROC                   Uniform2f                   = nullptr;
+    PFNGLUNIFORM3FPROC                   Uniform3f                   = nullptr;
+    PFNGLGENVERTEXARRAYSPROC             GenVertexArrays             = nullptr;
+    PFNGLDELETEVERTEXARRAYSPROC          DeleteVertexArrays          = nullptr;
+    PFNGLBINDVERTEXARRAYPROC             BindVertexArray             = nullptr;
+    PFNGLGENBUFFERSPROC                  GenBuffers                  = nullptr;
+    PFNGLDELETEBUFFERSPROC               DeleteBuffers               = nullptr;
+    PFNGLBINDBUFFERPROC                  BindBuffer                  = nullptr;
+    PFNGLBUFFERDATAPROC                  BufferData                  = nullptr;
+    PFNGLENABLEVERTEXATTRIBARRAYPROC     EnableVertexAttribArray     = nullptr;
+    PFNGLDISABLEVERTEXATTRIBARRAYPROC    DisableVertexAttribArray    = nullptr;
+    PFNGLVERTEXATTRIBPOINTERPROC         VertexAttribPointer         = nullptr;
+    PFNGLACTIVETEXTUREPROC               ActiveTexture               = nullptr;
+    PFNGLBLENDFUNCSEPARATEPROC           BlendFuncSeparate           = nullptr;
 };
 
 AeroGlFns g_gl{};
 
 template <typename FnPtr>
-bool load_proc(FnPtr& dst, const char* name) {
+bool load_proc(FnPtr& dst, const char* name, const char* alt_ext_name = nullptr) {
     SDL_FunctionPointer p = SDL_GL_GetProcAddress(name);
+    if (!p && alt_ext_name) {
+        p = SDL_GL_GetProcAddress(alt_ext_name);
+    }
     if (!p) return false;
     dst = reinterpret_cast<FnPtr>(p);
     return true;
 }
 
-static const char* kFullscreenVertSrc = R"GLSL(
+// =============================================================================
+// OpenGL 3.3 Core Shaders (#version 330 core)
+// =============================================================================
+static const char* kFullscreenVert330 = R"GLSL(
 #version 330 core
 out vec2 vUV;
 void main() {
@@ -74,7 +88,7 @@ void main() {
 }
 )GLSL";
 
-static const char* kBackdropFragSrc = R"GLSL(
+static const char* kBackdropFrag330 = R"GLSL(
 #version 330 core
 in vec2 vUV;
 out vec4 FragColor;
@@ -85,19 +99,16 @@ uniform float     uHasCover;
 uniform sampler2D uCoverTex;
 
 void main() {
-    // Soft Windows 7 Aero atmospheric luminance field
     vec2 uv = vUV;
     float vertical = smoothstep(0.0, 1.0, uv.y);
     vec3 sky_top   = mix(uTint, vec3(0.82, 0.92, 1.0), 0.36);
     vec3 sky_bot   = uTint * 0.42;
     vec3 base_col  = mix(sky_bot, sky_top, vertical);
 
-    // Subtle organic glass light undulation
     float wave1 = 0.5 + 0.5 * sin(uv.x * 4.2 + uv.y * 2.1 + uTime * 0.12);
     float wave2 = 0.5 + 0.5 * cos(uv.x * 2.6 - uv.y * 3.8 - uTime * 0.08);
     base_col += vec3(0.08, 0.12, 0.16) * (wave1 * 0.6 + wave2 * 0.4);
 
-    // Optional soft album-art ambient refraction inside frosted glass
     if (uHasCover > 0.5) {
         vec2 cuv = vec2(uv.x, 1.0 - uv.y);
         vec3 art = texture(uCoverTex, cuv).rgb;
@@ -110,7 +121,7 @@ void main() {
 }
 )GLSL";
 
-static const char* kKawaseFragSrc = R"GLSL(
+static const char* kKawaseFrag330 = R"GLSL(
 #version 330 core
 in vec2 vUV;
 out vec4 FragColor;
@@ -129,7 +140,7 @@ void main() {
 }
 )GLSL";
 
-static const char* kCompositeFragSrc = R"GLSL(
+static const char* kCompositeFrag330 = R"GLSL(
 #version 330 core
 in vec2 vUV;
 out vec4 FragColor;
@@ -144,7 +155,6 @@ void main() {
     vec3 frosted = texture(uFrostedTex, vUV).rgb;
     vec3 glass   = mix(frosted, uTint, 0.32);
 
-    // Classic Windows 7 Aero diagonal specular light streaks (window pane reflections)
     float diag  = vUV.x * 1.18 + (1.0 - vUV.y) * 0.82;
     float s1    = exp(-pow((diag - 0.36) * 9.5,  2.0)) * 0.20;
     float s2    = exp(-pow((diag - 0.54) * 16.0, 2.0)) * 0.13;
@@ -152,20 +162,113 @@ void main() {
     float s4    = exp(-pow((diag - 1.32) * 14.0, 2.0)) * 0.10;
     float sheen = s1 + s2 + s3 + s4;
 
-    // Subtle upper-frame crystal highlight & gentle vignette depth
     float top_gloss = smoothstep(0.76, 1.0, vUV.y) * 0.14;
     float edge_dist = min(min(vUV.x, 1.0 - vUV.x), min(vUV.y, 1.0 - vUV.y));
     float inner_rim = (1.0 - smoothstep(0.0, 0.012, edge_dist)) * 0.12;
 
     vec3 rgb = clamp(glass + vec3(0.86, 0.94, 1.0) * (sheen + top_gloss + inner_rim), 0.0, 1.0);
 
-    // When native Wayland compositor blur is active, let more blurred desktop pass through;
-    // when absent, slightly raise frosted opacity so glass still feels rich and cohesive.
     float base_a = mix(uOpacity * 0.72, uOpacity * 0.52, uHasCompBlur);
     float alpha  = clamp(base_a + sheen * 0.22 + top_gloss * 0.15, 0.18, 0.90);
 
-    // Premultiplied alpha for Wayland EGL translucent compositing
     FragColor = vec4(rgb * alpha, alpha);
+}
+)GLSL";
+
+// =============================================================================
+// OpenGL 2.1 Compatibility Shaders (#version 120)
+// =============================================================================
+static const char* kFullscreenVert120 = R"GLSL(
+#version 120
+attribute vec2 aPos;
+varying vec2 vUV;
+void main() {
+    vUV = aPos * 0.5 + 0.5;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+)GLSL";
+
+static const char* kBackdropFrag120 = R"GLSL(
+#version 120
+varying vec2 vUV;
+
+uniform vec3      uTint;
+uniform float     uTime;
+uniform float     uHasCover;
+uniform sampler2D uCoverTex;
+
+void main() {
+    vec2 uv = vUV;
+    float vertical = smoothstep(0.0, 1.0, uv.y);
+    vec3 sky_top   = mix(uTint, vec3(0.82, 0.92, 1.0), 0.36);
+    vec3 sky_bot   = uTint * 0.42;
+    vec3 base_col  = mix(sky_bot, sky_top, vertical);
+
+    float wave1 = 0.5 + 0.5 * sin(uv.x * 4.2 + uv.y * 2.1 + uTime * 0.12);
+    float wave2 = 0.5 + 0.5 * cos(uv.x * 2.6 - uv.y * 3.8 - uTime * 0.08);
+    base_col += vec3(0.08, 0.12, 0.16) * (wave1 * 0.6 + wave2 * 0.4);
+
+    if (uHasCover > 0.5) {
+        vec2 cuv = vec2(uv.x, 1.0 - uv.y);
+        vec3 art = texture2D(uCoverTex, cuv).rgb;
+        float lum = dot(art, vec3(0.299, 0.587, 0.114));
+        art = mix(vec3(lum), art, 0.65);
+        base_col = mix(base_col, art * 0.85 + uTint * 0.25, 0.28);
+    }
+
+    gl_FragColor = vec4(clamp(base_col, 0.0, 1.0), 1.0);
+}
+)GLSL";
+
+static const char* kKawaseFrag120 = R"GLSL(
+#version 120
+varying vec2 vUV;
+
+uniform sampler2D uTex;
+uniform vec2      uTexel;
+uniform float     uOffset;
+
+void main() {
+    vec2 d = uTexel * uOffset;
+    vec4 s = texture2D(uTex, vUV + vec2( d.x,  d.y))
+           + texture2D(uTex, vUV + vec2(-d.x,  d.y))
+           + texture2D(uTex, vUV + vec2( d.x, -d.y))
+           + texture2D(uTex, vUV + vec2(-d.x, -d.y));
+    gl_FragColor = s * 0.25;
+}
+)GLSL";
+
+static const char* kCompositeFrag120 = R"GLSL(
+#version 120
+varying vec2 vUV;
+
+uniform sampler2D uFrostedTex;
+uniform vec3      uTint;
+uniform float     uOpacity;
+uniform float     uHasCompBlur;
+uniform vec2      uResolution;
+
+void main() {
+    vec3 frosted = texture2D(uFrostedTex, vUV).rgb;
+    vec3 glass   = mix(frosted, uTint, 0.32);
+
+    float diag  = vUV.x * 1.18 + (1.0 - vUV.y) * 0.82;
+    float s1    = exp(-pow((diag - 0.36) * 9.5,  2.0)) * 0.20;
+    float s2    = exp(-pow((diag - 0.54) * 16.0, 2.0)) * 0.13;
+    float s3    = exp(-pow((diag - 0.88) * 11.0, 2.0)) * 0.16;
+    float s4    = exp(-pow((diag - 1.32) * 14.0, 2.0)) * 0.10;
+    float sheen = s1 + s2 + s3 + s4;
+
+    float top_gloss = smoothstep(0.76, 1.0, vUV.y) * 0.14;
+    float edge_dist = min(min(vUV.x, 1.0 - vUV.x), min(vUV.y, 1.0 - vUV.y));
+    float inner_rim = (1.0 - smoothstep(0.0, 0.012, edge_dist)) * 0.12;
+
+    vec3 rgb = clamp(glass + vec3(0.86, 0.94, 1.0) * (sheen + top_gloss + inner_rim), 0.0, 1.0);
+
+    float base_a = mix(uOpacity * 0.72, uOpacity * 0.52, uHasCompBlur);
+    float alpha  = clamp(base_a + sheen * 0.22 + top_gloss * 0.15, 0.18, 0.90);
+
+    gl_FragColor = vec4(rgb * alpha, alpha);
 }
 )GLSL";
 
@@ -183,7 +286,7 @@ unsigned int compile_shader(GLenum type, const char* src) {
     return sh;
 }
 
-unsigned int link_program(const char* vert_src, const char* frag_src) {
+unsigned int link_program(const char* vert_src, const char* frag_src, bool bind_aPos) {
     unsigned int vs = compile_shader(GL_VERTEX_SHADER, vert_src);
     unsigned int fs = compile_shader(GL_FRAGMENT_SHADER, frag_src);
     if (!vs || !fs) {
@@ -194,6 +297,9 @@ unsigned int link_program(const char* vert_src, const char* frag_src) {
     unsigned int prog = g_gl.CreateProgram();
     g_gl.AttachShader(prog, vs);
     g_gl.AttachShader(prog, fs);
+    if (bind_aPos && g_gl.BindAttribLocation) {
+        g_gl.BindAttribLocation(prog, 0u, "aPos");
+    }
     g_gl.LinkProgram(prog);
     g_gl.DeleteShader(vs);
     g_gl.DeleteShader(fs);
@@ -213,14 +319,16 @@ AeroGlassRenderer::~AeroGlassRenderer() {
     shutdown();
 }
 
-bool AeroGlassRenderer::load_gl_functions() {
-    if (g_gl.loaded) return true;
-    bool ok =
-        load_proc(g_gl.GenFramebuffers,        "glGenFramebuffers") &&
-        load_proc(g_gl.DeleteFramebuffers,     "glDeleteFramebuffers") &&
-        load_proc(g_gl.BindFramebuffer,        "glBindFramebuffer") &&
-        load_proc(g_gl.FramebufferTexture2D,   "glFramebufferTexture2D") &&
-        load_proc(g_gl.CheckFramebufferStatus, "glCheckFramebufferStatus") &&
+bool AeroGlassRenderer::load_gl_functions(bool gl21_mode) {
+    if (!gl21_mode && g_gl.loaded_core) return true;
+    if (gl21_mode && g_gl.loaded_gl21)  return true;
+
+    bool common_ok =
+        load_proc(g_gl.GenFramebuffers,        "glGenFramebuffers",        "glGenFramebuffersEXT") &&
+        load_proc(g_gl.DeleteFramebuffers,     "glDeleteFramebuffers",     "glDeleteFramebuffersEXT") &&
+        load_proc(g_gl.BindFramebuffer,        "glBindFramebuffer",        "glBindFramebufferEXT") &&
+        load_proc(g_gl.FramebufferTexture2D,   "glFramebufferTexture2D",   "glFramebufferTexture2DEXT") &&
+        load_proc(g_gl.CheckFramebufferStatus, "glCheckFramebufferStatus", "glCheckFramebufferStatusEXT") &&
         load_proc(g_gl.CreateShader,           "glCreateShader") &&
         load_proc(g_gl.ShaderSource,           "glShaderSource") &&
         load_proc(g_gl.CompileShader,          "glCompileShader") &&
@@ -237,19 +345,43 @@ bool AeroGlassRenderer::load_gl_functions() {
         load_proc(g_gl.Uniform1f,              "glUniform1f") &&
         load_proc(g_gl.Uniform2f,              "glUniform2f") &&
         load_proc(g_gl.Uniform3f,              "glUniform3f") &&
-        load_proc(g_gl.GenVertexArrays,        "glGenVertexArrays") &&
-        load_proc(g_gl.DeleteVertexArrays,     "glDeleteVertexArrays") &&
-        load_proc(g_gl.BindVertexArray,        "glBindVertexArray") &&
-        load_proc(g_gl.ActiveTexture,          "glActiveTexture") &&
-        load_proc(g_gl.BlendFuncSeparate,      "glBlendFuncSeparate");
-    g_gl.loaded = ok;
-    return ok;
+        load_proc(g_gl.ActiveTexture,          "glActiveTexture");
+
+    if (!common_ok) return false;
+    load_proc(g_gl.BlendFuncSeparate, "glBlendFuncSeparate");
+
+    if (gl21_mode) {
+        bool gl21_ok =
+            load_proc(g_gl.BindAttribLocation,       "glBindAttribLocation") &&
+            load_proc(g_gl.GenBuffers,               "glGenBuffers") &&
+            load_proc(g_gl.DeleteBuffers,            "glDeleteBuffers") &&
+            load_proc(g_gl.BindBuffer,               "glBindBuffer") &&
+            load_proc(g_gl.BufferData,               "glBufferData") &&
+            load_proc(g_gl.EnableVertexAttribArray,  "glEnableVertexAttribArray") &&
+            load_proc(g_gl.DisableVertexAttribArray, "glDisableVertexAttribArray") &&
+            load_proc(g_gl.VertexAttribPointer,      "glVertexAttribPointer");
+        g_gl.loaded_gl21 = gl21_ok;
+        return gl21_ok;
+    }
+
+    bool core_ok =
+        load_proc(g_gl.GenVertexArrays,    "glGenVertexArrays") &&
+        load_proc(g_gl.DeleteVertexArrays, "glDeleteVertexArrays") &&
+        load_proc(g_gl.BindVertexArray,    "glBindVertexArray");
+    g_gl.loaded_core = core_ok;
+    return core_ok;
 }
 
-bool AeroGlassRenderer::build_shaders() {
-    backdrop_prog_ = link_program(kFullscreenVertSrc, kBackdropFragSrc);
-    kawase_prog_   = link_program(kFullscreenVertSrc, kKawaseFragSrc);
-    comp_prog_     = link_program(kFullscreenVertSrc, kCompositeFragSrc);
+bool AeroGlassRenderer::build_shaders(bool gl21_mode) {
+    if (gl21_mode) {
+        backdrop_prog_ = link_program(kFullscreenVert120, kBackdropFrag120, true);
+        kawase_prog_   = link_program(kFullscreenVert120, kKawaseFrag120,   true);
+        comp_prog_     = link_program(kFullscreenVert120, kCompositeFrag120,true);
+    } else {
+        backdrop_prog_ = link_program(kFullscreenVert330, kBackdropFrag330, false);
+        kawase_prog_   = link_program(kFullscreenVert330, kKawaseFrag330,   false);
+        comp_prog_     = link_program(kFullscreenVert330, kCompositeFrag330,false);
+    }
     if (!backdrop_prog_ || !kawase_prog_ || !comp_prog_) {
         return false;
     }
@@ -308,10 +440,8 @@ bool AeroGlassRenderer::ensure_fbos(int half_w, int half_h) {
 }
 
 void AeroGlassRenderer::destroy_fbos() {
-    if (g_gl.loaded) {
-        if (kawase_fbo_[0] || kawase_fbo_[1]) {
-            g_gl.DeleteFramebuffers(2, kawase_fbo_);
-        }
+    if (g_gl.DeleteFramebuffers && (kawase_fbo_[0] || kawase_fbo_[1])) {
+        g_gl.DeleteFramebuffers(2, kawase_fbo_);
     }
     if (kawase_tex_[0] || kawase_tex_[1]) {
         glDeleteTextures(2, kawase_tex_);
@@ -321,19 +451,32 @@ void AeroGlassRenderer::destroy_fbos() {
     fbo_w_ = fbo_h_ = 0;
 }
 
-bool AeroGlassRenderer::init() {
+bool AeroGlassRenderer::init(bool use_gl21_fallback) {
     shutdown();
-    if (!load_gl_functions()) {
+    gl21_mode_ = use_gl21_fallback;
+    if (!load_gl_functions(gl21_mode_)) {
         return false;
     }
-    if (!build_shaders()) {
+    if (!build_shaders(gl21_mode_)) {
         shutdown();
         return false;
     }
-    g_gl.GenVertexArrays(1, &vao_);
-    if (!vao_) {
-        shutdown();
-        return false;
+    if (gl21_mode_) {
+        static const float kTriVerts[6] = {-1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f};
+        g_gl.GenBuffers(1, &quad_vbo_);
+        if (!quad_vbo_) {
+            shutdown();
+            return false;
+        }
+        g_gl.BindBuffer(GL_ARRAY_BUFFER, quad_vbo_);
+        g_gl.BufferData(GL_ARRAY_BUFFER, sizeof(kTriVerts), kTriVerts, GL_STATIC_DRAW);
+        g_gl.BindBuffer(GL_ARRAY_BUFFER, 0);
+    } else {
+        g_gl.GenVertexArrays(1, &vao_);
+        if (!vao_) {
+            shutdown();
+            return false;
+        }
     }
     ready_ = true;
     return true;
@@ -341,13 +484,19 @@ bool AeroGlassRenderer::init() {
 
 void AeroGlassRenderer::shutdown() {
     destroy_fbos();
-    if (g_gl.loaded) {
-        if (vao_)           g_gl.DeleteVertexArrays(1, &vao_);
+    if (vao_ && g_gl.DeleteVertexArrays) {
+        g_gl.DeleteVertexArrays(1, &vao_);
+    }
+    if (quad_vbo_ && g_gl.DeleteBuffers) {
+        g_gl.DeleteBuffers(1, &quad_vbo_);
+    }
+    if (g_gl.DeleteProgram) {
         if (backdrop_prog_) g_gl.DeleteProgram(backdrop_prog_);
         if (kawase_prog_)   g_gl.DeleteProgram(kawase_prog_);
         if (comp_prog_)     g_gl.DeleteProgram(comp_prog_);
     }
     vao_           = 0;
+    quad_vbo_      = 0;
     backdrop_prog_ = 0;
     kawase_prog_   = 0;
     comp_prog_     = 0;
@@ -393,7 +542,13 @@ void AeroGlassRenderer::render_backdrop_rgb(int fb_w,
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
 
-    g_gl.BindVertexArray(vao_);
+    if (gl21_mode_) {
+        g_gl.BindBuffer(GL_ARRAY_BUFFER, quad_vbo_);
+        g_gl.EnableVertexAttribArray(0u);
+        g_gl.VertexAttribPointer(0u, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+    } else {
+        g_gl.BindVertexArray(vao_);
+    }
     g_gl.ActiveTexture(GL_TEXTURE0);
 
     // Pass 1: Synthesize ambient Aero atmospheric + optional cover-art refraction field -> FBO[0]
@@ -438,7 +593,12 @@ void AeroGlassRenderer::render_backdrop_rgb(int fb_w,
     // Restore clean GL state before Dear ImGui OpenGL3 backend renders
     glBindTexture(GL_TEXTURE_2D, 0);
     g_gl.UseProgram(0);
-    g_gl.BindVertexArray(0);
+    if (gl21_mode_) {
+        g_gl.DisableVertexAttribArray(0u);
+        g_gl.BindBuffer(GL_ARRAY_BUFFER, 0);
+    } else {
+        g_gl.BindVertexArray(0);
+    }
 }
 
 } // namespace xcm

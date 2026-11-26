@@ -1,20 +1,31 @@
 #include "test_helpers.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
-#include <unistd.h>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace xcm::test {
 
 TempDirGuard::TempDirGuard(const std::string& suite_name) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const std::string leaf = "xcmusic_test_" + suite_name + "_" + std::to_string(static_cast<long>(::getpid()));
-    dir_ = fs::temp_directory_path(ec) / leaf;
+#ifdef _WIN32
+    const long pid = static_cast<long>(::_getpid());
+#else
+    const long pid = static_cast<long>(::getpid());
+#endif
+    const std::string leaf = "xcmusic_test_" + suite_name + "_" + std::to_string(pid);
+    dir_ = fs::temp_directory_path(ec) / fs_from_utf8(leaf);
     fs::remove_all(dir_, ec);
     fs::create_directories(dir_, ec);
 }
@@ -31,7 +42,7 @@ bool write_test_wav_file(const std::string& path,
                          int duration_ms,
                          float target_bpm,
                          bool minor_key) {
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    std::ofstream ofs(fs_from_utf8(path), std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
 
     const int channels = 2;
@@ -114,7 +125,7 @@ bool write_calibrated_sine_wav(const std::string& path,
                                int duration_ms,
                                double freq_hz,
                                double peak_amp) {
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    std::ofstream ofs(fs_from_utf8(path), std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
     const uint32_t num_frames = static_cast<uint32_t>((static_cast<uint64_t>(sample_rate) * duration_ms) / 1000ULL);
     const uint16_t channels = 2;
@@ -162,7 +173,7 @@ bool write_test_png_2x2(const std::string& path) {
         0x14, 0x63, 0x32, 0x9D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
         0xAE, 0x42, 0x60, 0x82
     };
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    std::ofstream ofs(fs_from_utf8(path), std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
     ofs.write(reinterpret_cast<const char*>(kPng2x2), sizeof(kPng2x2));
     return ofs.good();
@@ -254,7 +265,7 @@ bool write_test_checkerboard_png(const std::string& path, int width, int height)
     append_chunk(png, "IDAT", zstream);
     append_chunk(png, "IEND", {});
 
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    std::ofstream ofs(fs_from_utf8(path), std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
     ofs.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
     return ofs.good();

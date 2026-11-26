@@ -3,6 +3,7 @@
 #include "core/version.hpp"
 #include "db/database.hpp"
 #include "mpris/mpris_service.h"
+#include "platform/platform_fs.hpp"
 #include "ui/app_window.hpp"
 #include "ui/theme_loader.hpp"
 
@@ -12,34 +13,75 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WINVER
+#define WINVER 0x0601
+#endif
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 namespace {
 
+#ifdef _WIN32
+void attach_parent_console_if_needed() {
+    // Only attach to interactive parent console when stdout is not already redirected
+    // (preserves pipe/file redirection in automated test runners while avoiding console popup)
+    HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h_out == nullptr || h_out == INVALID_HANDLE_VALUE) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            std::FILE* dummy = nullptr;
+            dummy = std::freopen("CONOUT$", "w", stdout);
+            dummy = std::freopen("CONOUT$", "w", stderr);
+            (void)dummy;
+        }
+    }
+}
+#endif
+
 void print_help(const char* argv0) {
+#ifdef _WIN32
+    attach_parent_console_if_needed();
+    const char* data_dir_label = "%LOCALAPPDATA%\\xcMusic";
+    const char* platform_desc  = "Native Windows 7+ / Linux High-Density Music Player + Classical DSP AutoDJ";
+#else
+    const char* data_dir_label = "XDG_DATA_HOME";
+    const char* platform_desc  = "Native Linux/Wayland High-Density Music Player + Classical DSP AutoDJ";
+#endif
     std::printf(
-        "xcMusic %s — Native Linux/Wayland High-Density Music Player + Classical DSP AutoDJ\n"
+        "xcMusic %s — %s\n"
         "Usage: %s [options] [audio_file_or_folder ...]\n\n"
         "Options:\n"
         "  -h, --help            Show this help message and exit\n"
         "  -v, --version         Print version information and exit\n"
-        "  --portable            Store xcmusic.db alongside the executable instead of XDG_DATA_HOME\n"
+        "  --portable            Store xcmusic.db alongside the executable instead of %s\n"
         "  --db-path <path>      Use an explicit SQLite database file path\n"
         "  --print-paths         Print resolved runtime paths (DB, bundled/user themes, license) and exit\n",
-        XCMUSIC_VERSION_STRING, argv0);
+        XCMUSIC_VERSION_STRING, platform_desc, argv0, data_dir_label);
+    std::fflush(stdout);
 }
 
 std::string find_license_path() {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path exe_dir(xcm::executable_directory());
+    const fs::path exe_dir = xcm::fs_from_utf8(xcm::executable_directory());
     const fs::path candidates[] = {
         exe_dir / "LICENSE.md",
         exe_dir.parent_path() / "LICENSE.md",
-        fs::absolute("LICENSE.md", ec)
+        fs::absolute(xcm::fs_from_utf8("LICENSE.md"), ec)
     };
     for (const auto& cand : candidates) {
         std::error_code cec;
         if (!cand.empty() && fs::is_regular_file(cand, cec)) {
-            return fs::weakly_canonical(cand, cec).string();
+            fs::path canon = fs::weakly_canonical(cand, cec);
+            return xcm::fs_to_utf8(cec ? cand : canon);
         }
     }
     return {};
@@ -48,45 +90,75 @@ std::string find_license_path() {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    std::vector<std::string> utf8_args;
+#ifdef _WIN32
+    int wargc = 0;
+    if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+        utf8_args.reserve(static_cast<size_t>(wargc));
+        for (int i = 0; i < wargc; ++i) {
+            utf8_args.push_back(xcm::wide_to_utf8(wargv[i]));
+        }
+        LocalFree(wargv);
+    }
+#endif
+    if (utf8_args.empty()) {
+        utf8_args.reserve(static_cast<size_t>(std::max(0, argc)));
+        for (int i = 0; i < argc; ++i) {
+            utf8_args.emplace_back(argv[i] ? argv[i] : "");
+        }
+    }
+
+    const char* prog_name = !utf8_args.empty() ? utf8_args[0].c_str() : "xcMusic";
     xcm::DbPathOptions db_opts{};
     bool print_paths_only = false;
     std::vector<std::string> launch_paths;
 
-    for (int i = 1; i < argc; ++i) {
-        const char* arg = argv[i];
-        if (std::strcmp(arg, "-h") == 0 || std::strcmp(arg, "--help") == 0) {
-            print_help(argv[0]);
+    for (size_t i = 1; i < utf8_args.size(); ++i) {
+        const std::string& arg_str = utf8_args[i];
+        const char* arg = arg_str.c_str();
+        if (arg_str == "-h" || arg_str == "--help") {
+            print_help(prog_name);
             return 0;
         }
-        if (std::strcmp(arg, "-v") == 0 || std::strcmp(arg, "--version") == 0) {
+        if (arg_str == "-v" || arg_str == "--version") {
+#ifdef _WIN32
+            attach_parent_console_if_needed();
+#endif
             std::printf("xcMusic %s (%s)\n", XCMUSIC_VERSION_STRING, XCMUSIC_BUILD_DATE);
+            std::fflush(stdout);
             return 0;
         }
-        if (std::strcmp(arg, "--portable") == 0) {
+        if (arg_str == "--portable") {
             db_opts.portable_mode = true;
             continue;
         }
-        if (std::strcmp(arg, "--print-paths") == 0) {
+        if (arg_str == "--print-paths") {
             print_paths_only = true;
             continue;
         }
-        if (std::strcmp(arg, "--db-path") == 0) {
-            if (i + 1 >= argc) {
+        if (arg_str == "--db-path") {
+            if (i + 1 >= utf8_args.size()) {
+#ifdef _WIN32
+                attach_parent_console_if_needed();
+#endif
                 std::fprintf(stderr, "[xcMusic] --db-path requires a file path argument.\n");
                 return 2;
             }
-            db_opts.explicit_db_path = argv[++i];
+            db_opts.explicit_db_path = utf8_args[++i];
             continue;
         }
         if (std::strncmp(arg, "--db-path=", 10) == 0) {
             db_opts.explicit_db_path = arg + 10;
             continue;
         }
-        if (arg[0] == '-') {
+        if (!arg_str.empty() && arg[0] == '-') {
+#ifdef _WIN32
+            attach_parent_console_if_needed();
+#endif
             std::fprintf(stderr, "[xcMusic] Unknown option: %s (try --help)\n", arg);
             return 2;
         }
-        launch_paths.emplace_back(arg);
+        launch_paths.push_back(arg_str);
     }
 
     const xcm::ResolvedDbPath db_res = xcm::resolve_database_path(db_opts);
@@ -96,6 +168,12 @@ int main(int argc, char* argv[]) {
     }
 
     if (print_paths_only) {
+#ifdef _WIN32
+        attach_parent_console_if_needed();
+        const char* default_mode_tag = "appdata";
+#else
+        const char* default_mode_tag = "xdg";
+#endif
         auto& themes = xcm::ThemeRegistry::instance();
         themes.reload();
         size_t bundled_loaded = 0;
@@ -110,13 +188,14 @@ int main(int argc, char* argv[]) {
         std::printf("  Database path  : %s (%s)\n",
                     db_res.db_path.c_str(),
                     !db_opts.explicit_db_path.empty() ? "explicit"
-                                                      : (db_opts.portable_mode ? "portable" : "xdg"));
+                                                      : (db_opts.portable_mode ? "portable" : default_mode_tag));
         std::printf("  Bundled themes : %s (%zu file(s) loaded, %zu total)\n",
                     xcm::ThemeRegistry::bundled_themes_dir().c_str(),
                     bundled_loaded,
                     themes.themes().size());
         std::printf("  User themes    : %s\n", xcm::ThemeRegistry::user_themes_dir().c_str());
         std::printf("  License file   : %s\n", lic_path.empty() ? "(not found)" : lic_path.c_str());
+        std::fflush(stdout);
         return 0;
     }
     if (db_res.migrated_legacy && !db_res.migration_note.empty()) {
@@ -150,7 +229,9 @@ int main(int argc, char* argv[]) {
 
     xcm::AppWindow window;
     if (!window.init("xcMusic", 1360, 820, &audio, &db, mpris)) {
+        window.shutdown();
         xcm_mpris_destroy(mpris);
+        audio.shutdown();
         return 1;
     }
 
@@ -160,13 +241,14 @@ int main(int argc, char* argv[]) {
         std::error_code ec;
         bool played_first = false;
         for (const std::string& p : launch_paths) {
-            if (fs::is_directory(p, ec)) {
+            const fs::path fp = xcm::fs_from_utf8(p);
+            if (fs::is_directory(fp, ec)) {
                 const size_t before_sz = window.state().queue_track_indices.size();
                 if (window.state().add_directory_to_queue(p) > 0 && !played_first) {
                     window.state().queue_jump_to(static_cast<int>(before_sz));
                     played_first = true;
                 }
-            } else if (fs::is_regular_file(p, ec)) {
+            } else if (fs::is_regular_file(fp, ec)) {
                 if (window.state().enqueue_external_file(p, !played_first) >= 0) {
                     played_first = true;
                 }
@@ -175,6 +257,8 @@ int main(int argc, char* argv[]) {
     }
 
     const int rc = window.run_loop();
+    window.shutdown();
     xcm_mpris_destroy(mpris);
+    audio.shutdown();
     return rc;
 }

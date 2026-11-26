@@ -465,7 +465,11 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
     } else {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(5.0f * s, std::round(2.0f * s)));
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * s, std::round(1.0f * s)));
+#ifdef _WIN32
+        static const char* kBackends[] = {"Out: WASAPI", "Out: DirectSound", "Out: WinMM"};
+#else
         static const char* kBackends[] = {"Out: PipeWire", "Out: PulseAudio", "Out: ALSA Direct"};
+#endif
         ImGui::SetCursorPosX(7.0f * s);
         ImGui::SetNextItemWidth(width - 14.0f * s);
         if (ImGui::Combo("##Backend", &state_.audio_backend_idx, kBackends, 3)) {
@@ -546,7 +550,11 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
             state_.mark_session_dirty();
         }
         if (ImGui::IsItemHovered()) {
+#ifdef _WIN32
+            ImGui::SetTooltip("When enabled, pressing [X] hides the window to the Windows system tray\nand keeps playback & media keys running (use Ctrl+Q or Tray menu to quit).");
+#else
             ImGui::SetTooltip("When enabled, pressing [X] hides the window to the system tray\nand keeps playback & MPRIS2 running (use Ctrl+Q or Tray menu to quit).");
+#endif
         }
         ImGui::PopStyleVar(2);
     }

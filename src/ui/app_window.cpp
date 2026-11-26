@@ -2,11 +2,15 @@
 #include "audio/audio_engine.hpp"
 #include "core/app_paths.hpp"
 #include "core/version.hpp"
+#include "platform/platform_desktop.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <SDL3/SDL_opengl.h>
+#include <SDL3/SDL_opengl_glext.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <imgui.h>
@@ -18,25 +22,6 @@ namespace xcm {
 
 namespace {
 
-std::string build_percent_encoded_file_uri(const std::string& path) {
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string out = (!path.empty() && path[0] == '/') ? "file://" : "file:///";
-    out.reserve(path.size() + 16);
-    for (unsigned char c : path) {
-        const bool unreserved =
-            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-            c == '/' || c == '-' || c == '.' || c == '_' || c == '~';
-        if (unreserved) {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back('%');
-            out.push_back(kHex[(c >> 4) & 0x0F]);
-            out.push_back(kHex[c & 0x0F]);
-        }
-    }
-    return out;
-}
-
 void apply_window_icon_from_assets(SDL_Window* window) {
     if (!window) return;
     namespace fs = std::filesystem;
@@ -45,10 +30,11 @@ void apply_window_icon_from_assets(SDL_Window* window) {
     std::vector<fs::path> candidates;
     const std::string exe_dir = executable_directory();
     if (!exe_dir.empty()) {
-        candidates.push_back(fs::path(exe_dir) / "assets" / "icons" / "xcmusic.png");
-        candidates.push_back(fs::path(exe_dir) / ".." / "assets" / "icons" / "xcmusic.png");
+        const fs::path ed = fs_from_utf8(exe_dir);
+        candidates.push_back(ed / "assets" / "icons" / "xcmusic.png");
+        candidates.push_back(ed / ".." / "assets" / "icons" / "xcmusic.png");
     }
-    candidates.push_back(fs::path("assets") / "icons" / "xcmusic.png");
+    candidates.push_back(fs_from_utf8("assets") / "icons" / "xcmusic.png");
 
     for (const auto& candidate : candidates) {
         if (!fs::is_regular_file(candidate, ec) || ec) {
@@ -56,7 +42,11 @@ void apply_window_icon_from_assets(SDL_Window* window) {
             continue;
         }
         int w = 0, h = 0, ch = 0;
-        unsigned char* pixels = stbi_load(candidate.string().c_str(), &w, &h, &ch, 4);
+        unsigned char* pixels = nullptr;
+        if (std::FILE* fp = fopen_utf8(fs_to_utf8(candidate), "rb")) {
+            pixels = stbi_load_from_file(fp, &w, &h, &ch, 4);
+            std::fclose(fp);
+        }
         if (!pixels || w <= 0 || h <= 0) {
             if (pixels) stbi_image_free(pixels);
             continue;
@@ -132,9 +122,9 @@ void AppWindow::open_change_path_browse_dialog() {
     std::string init_dir = state_.browser_current_dir;
     if (state_.change_path_modal.new_path[0] != '\0') {
         std::error_code ec;
-        std::filesystem::path p(state_.change_path_modal.new_path);
+        std::filesystem::path p = fs_from_utf8(state_.change_path_modal.new_path);
         if (p.has_parent_path() && std::filesystem::is_directory(p.parent_path(), ec)) {
-            init_dir = p.parent_path().string();
+            init_dir = fs_to_utf8(p.parent_path());
         }
     }
     const char* default_loc = !init_dir.empty() ? init_dir.c_str() : nullptr;
@@ -148,7 +138,7 @@ void AppWindow::open_user_themes_folder() {
         state_.library_status_msg = "Unable to resolve user themes directory";
         return;
     }
-    const std::string uri = build_percent_encoded_file_uri(dir);
+    const std::string uri = path_to_file_uri(dir);
     SDL_OpenURL(uri.c_str());
     state_.library_status_msg = "Opened themes folder: " + dir;
 }
@@ -187,21 +177,22 @@ void AppWindow::explore_item_folder(const std::string& filepath) {
     if (filepath.empty()) return;
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path p(filepath);
-    std::string abs_path = fs::weakly_canonical(p, ec).string();
-    if (ec || abs_path.empty()) abs_path = filepath;
+    fs::path p = fs_from_utf8(filepath);
+    fs::path canon = fs::weakly_canonical(p, ec);
+    std::string abs_path = (ec || canon.empty()) ? filepath : fs_to_utf8(canon);
 
-    // 1. Prefer Freedesktop FileManager1 D-Bus ShowItems (selects/highlights exact file)
+    // 1. Prefer native desktop file manager selection (Freedesktop FileManager1 on Linux,
+    //    SHOpenFolderAndSelectItems / explorer.exe /select on Windows)
     if (xcm_mpris_show_item_in_file_manager(mpris_, abs_path.c_str())) {
         return;
     }
 
     // 2. Fallback: open parent directory via SDL_OpenURL(file://...)
-    fs::path dir_path = fs::path(abs_path);
+    fs::path dir_path = fs_from_utf8(abs_path);
     if (!fs::is_directory(dir_path, ec) && dir_path.has_parent_path()) {
         dir_path = dir_path.parent_path();
     }
-    std::string uri = build_percent_encoded_file_uri(dir_path.string());
+    std::string uri = path_to_file_uri(fs_to_utf8(dir_path));
     SDL_OpenURL(uri.c_str());
 }
 
@@ -276,7 +267,13 @@ bool AppWindow::init(const char* title, int width, int height,
 
     SDL_SetAppMetadata("xcMusic", XCMUSIC_VERSION_STRING, "xcmusic");
     SDL_SetHint(SDL_HINT_APP_ID, "xcmusic");
-    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
+    if (!SDL_getenv("SDL_VIDEODRIVER")) {
+#ifdef _WIN32
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "windows");
+#else
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
+#endif
+    }
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -284,48 +281,105 @@ bool AppWindow::init(const char* title, int width, int height,
         return false;
     }
 
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
-    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
-    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
-    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+    const SDL_WindowFlags win_flags = SDL_WINDOW_OPENGL |
+                                      SDL_WINDOW_RESIZABLE |
+                                      SDL_WINDOW_HIGH_PIXEL_DENSITY |
+                                      SDL_WINDOW_BORDERLESS;
 
-    SDL_WindowFlags win_flags = SDL_WINDOW_OPENGL |
-                                SDL_WINDOW_RESIZABLE |
-                                SDL_WINDOW_HIGH_PIXEL_DENSITY |
-                                SDL_WINDOW_BORDERLESS;
+    auto try_create_gl_window = [&](bool legacy_gl21) -> bool {
+        SDL_GL_ResetAttributes();
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
+        if (legacy_gl21) {
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, 0);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+        } else {
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        }
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+        SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+        SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+        SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+        SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
-    // Request translucent framebuffer for Aero / custom glass themes; fall back gracefully if unsupported
-    window_ = SDL_CreateWindow(title, width, height, win_flags | SDL_WINDOW_TRANSPARENT);
-    if (window_) {
-        window_transparent_ = true;
-    } else {
-        window_transparent_ = false;
-        window_ = SDL_CreateWindow(title, width, height, win_flags);
+        window_ = SDL_CreateWindow(title, width, height, win_flags | SDL_WINDOW_TRANSPARENT);
+        if (window_) {
+            window_transparent_ = true;
+        } else {
+            window_transparent_ = false;
+            window_ = SDL_CreateWindow(title, width, height, win_flags);
+        }
+        if (!window_) {
+            return false;
+        }
+
+        gl_context_ = SDL_GL_CreateContext(window_);
+        if (!gl_context_) {
+            SDL_DestroyWindow(window_);
+            window_ = nullptr;
+            return false;
+        }
+        SDL_GL_MakeCurrent(window_, gl_context_);
+
+        const char* ver_str = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+        int parsed_major = 0, parsed_minor = 0;
+        if (ver_str) {
+            // Skip optional "OpenGL ES " prefix if any driver reports it
+            const char* p = ver_str;
+            while (*p && (*p < '0' || *p > '9')) ++p;
+            std::sscanf(p, "%d.%d", &parsed_major, &parsed_minor);
+        }
+        // Reject unaccelerated OpenGL 1.1 GDI Generic if GL 2.1+ shaders are absent
+        if (parsed_major < 2) {
+            SDL_GL_DestroyContext(gl_context_);
+            gl_context_ = nullptr;
+            SDL_DestroyWindow(window_);
+            window_ = nullptr;
+            return false;
+        }
+        if (!legacy_gl21 && (parsed_major < 3 || (parsed_major == 3 && parsed_minor < 3))) {
+            // Driver returned a pre-3.3 context; switch cleanly to GL 2.1 (#version 120) mode
+            gl21_fallback_active_ = true;
+        } else {
+            gl21_fallback_active_ = legacy_gl21;
+        }
+        return true;
+    };
+
+    const char* force_gl21_env = std::getenv("XCMUSIC_FORCE_GL21");
+    const bool  force_gl21     = (force_gl21_env && force_gl21_env[0] == '1');
+
+    bool gl_ok = false;
+    if (!force_gl21) {
+        gl_ok = try_create_gl_window(false);
     }
-    if (!window_) {
-        std::fprintf(stderr, "[AppWindow] SDL_CreateWindow failed: %s\n", SDL_GetError());
+    if (!gl_ok) {
+        gl_ok = try_create_gl_window(true);
+    }
+    if (!gl_ok || !window_ || !gl_context_) {
+        std::fprintf(stderr, "[AppWindow] Failed to create OpenGL 3.3 Core or OpenGL 2.1 context: %s\n",
+                     SDL_GetError());
         return false;
     }
 
     SDL_SetWindowMinimumSize(window_, 980, 600);
     SDL_SetWindowHitTest(window_, &AppWindow::hit_test_callback, this);
     apply_window_icon_from_assets(window_);
+    desktop_attach_main_window(mpris_, window_);
 
-    gl_context_ = SDL_GL_CreateContext(window_);
-    if (!gl_context_) {
-        std::fprintf(stderr, "[AppWindow] SDL_GL_CreateContext failed: %s\n", SDL_GetError());
-        return false;
-    }
-
-    SDL_GL_MakeCurrent(window_, gl_context_);
     SDL_GL_SetSwapInterval(1);
+
+    const char* glsl_version = gl21_fallback_active_ ? "#version 120" : "#version 330 core";
+    const char* gl_ver_str   = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    const char* gl_ren_str   = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    std::fprintf(stderr, "[AppWindow] OpenGL active: %s (%s) [GLSL %s]\n",
+                 gl_ver_str ? gl_ver_str : "unknown",
+                 gl_ren_str ? gl_ren_str : "unknown",
+                 glsl_version);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -337,10 +391,14 @@ bool AppWindow::init(const char* title, int width, int height,
                       state_.aero_tint_preset, state_.aero_glass_opacity);
 
     ImGui_ImplSDL3_InitForOpenGL(window_, gl_context_);
-    ImGui_ImplOpenGL3_Init("#version 330 core");
+    if (!ImGui_ImplOpenGL3_Init(glsl_version)) {
+        std::fprintf(stderr, "[AppWindow] ImGui_ImplOpenGL3_Init(%s) failed.\n", glsl_version);
+        shutdown();
+        return false;
+    }
 
     wayland_blur_.init(window_);
-    aero_glass_.init();
+    aero_glass_.init(gl21_fallback_active_);
 
     last_ticks_ = SDL_GetTicksNS();
     running_ = true;
@@ -856,6 +914,10 @@ void AppWindow::render_frame(double /*dt_sec*/) {
 }
 
 void AppWindow::shutdown() {
+    desktop_detach_main_window(mpris_);
+    mpris_ = nullptr;
+    state_.mpris_service = nullptr;
+
     state_.stop_background_workers();
     if (window_ || gl_context_) {
         state_.save_session_to_db(true);

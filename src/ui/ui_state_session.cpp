@@ -356,7 +356,7 @@ void UiState::load_session_from_db() {
     }
 
     std::error_code ec;
-    if (!s.browser_current_dir.empty() && std::filesystem::is_directory(s.browser_current_dir, ec)) {
+    if (!s.browser_current_dir.empty() && std::filesystem::is_directory(fs_from_utf8(s.browser_current_dir), ec)) {
         refresh_browser_dir(s.browser_current_dir);
     }
 

@@ -478,6 +478,23 @@ int run_suite_audio_dsp() {
             std::fprintf(stderr, "[FAIL] Phase 14 AudioEngine::reconfigure_output offline config check failed.\n");
             return 1;
         }
+
+        // Live hardware backend cycling smoke test (WASAPI / DirectSound / WinMM on Win7; PipeWire / Pulse / ALSA on Linux)
+        {
+            xcm::AudioEngine hw_audio;
+            if (!hw_audio.init_dsp_buffers(44100.0f) || !hw_audio.start_device(0, 12)) {
+                std::fprintf(stderr, "[FAIL] Track W live AudioEngine::start_device(0, 12) failed.\n");
+                return 1;
+            }
+            const std::string be0 = hw_audio.active_backend_name();
+            hw_audio.reconfigure_output(1, 16);
+            const std::string be1 = hw_audio.active_backend_name();
+            hw_audio.reconfigure_output(2, 20);
+            const std::string be2 = hw_audio.active_backend_name();
+            hw_audio.shutdown();
+            std::printf("  [OK] Live Audio Output Backends Verified (%s | %s | %s)\n",
+                        be0.c_str(), be1.c_str(), be2.c_str());
+        }
     }
     std::printf("  [OK] Phase 14 RT Hardening (SPSC Consumer-Safe Flush Stress, Lock-Free Atomic EQ Stress, Backend/Latency Scaling)\n");
 

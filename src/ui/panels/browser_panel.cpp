@@ -1,4 +1,5 @@
 #include "ui/app_window.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,14 @@ void AppWindow::render_browser_tab(float width, float height, const ThemePalette
         if (ImGui::SmallButton("[+ Add Current Folder to Library & Scan]")) {
             state_.add_watched_folder(state_.browser_current_dir, true);
         }
+        const auto win_drives = list_logical_drives();
+        for (const auto& drv : win_drives) {
+            ImGui::SameLine();
+            std::string btn_lbl = "[" + drv + "]";
+            if (ImGui::SmallButton(btn_lbl.c_str())) {
+                state_.refresh_browser_dir(drv);
+            }
+        }
         ImGui::PopStyleVar();
         ImGui::Separator();
 
@@ -36,7 +45,7 @@ void AppWindow::render_browser_tab(float width, float height, const ThemePalette
             if (ImGui::Selectable(label.c_str(), state_.browser_selected_idx == i, ImGuiSelectableFlags_AllowDoubleClick)) {
                 state_.browser_selected_idx = i;
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    std::string next_path = state_.browser_current_dir + "/" + entry.first;
+                    std::string next_path = fs_to_utf8(fs_from_utf8(state_.browser_current_dir) / fs_from_utf8(entry.first));
                     if (entry.second) {
                         state_.refresh_browser_dir(next_path);
                         break;

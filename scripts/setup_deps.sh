@@ -30,6 +30,7 @@ sudo dnf install -y \
 
 mkdir -p "${THIRD_PARTY_DIR}/miniaudio"
 mkdir -p "${THIRD_PARTY_DIR}/stb"
+mkdir -p "${THIRD_PARTY_DIR}/xxhash"
 
 if [ ! -d "${THIRD_PARTY_DIR}/imgui/.git" ]; then
     echo "[xcMusic] Cloning Dear ImGui (docking branch)..."
@@ -52,6 +53,26 @@ if [ ! -f "${THIRD_PARTY_DIR}/stb/stb_image.h" ]; then
         -o "${THIRD_PARTY_DIR}/stb/stb_image.h"
 else
     echo "[xcMusic] stb_image.h already present."
+fi
+
+if [ ! -f "${THIRD_PARTY_DIR}/xxhash/xxhash.h" ]; then
+    if [ -f "/usr/include/xxhash.h" ]; then
+        echo "[xcMusic] Copying system xxhash.h into third_party/xxhash..."
+        cp /usr/include/xxhash.h "${THIRD_PARTY_DIR}/xxhash/xxhash.h"
+    else
+        echo "[xcMusic] Downloading xxhash.h..."
+        curl -fsSL https://raw.githubusercontent.com/Cyan4973/xxHash/dev/xxhash.h \
+            -o "${THIRD_PARTY_DIR}/xxhash/xxhash.h"
+    fi
+else
+    echo "[xcMusic] xxhash.h already present."
+fi
+
+if [ ! -f "${THIRD_PARTY_DIR}/rubberband/single/RubberBandSingle.cpp" ]; then
+    echo "[xcMusic] Cloning RubberBand into third_party/rubberband (used for MinGW cross-builds)..."
+    git clone --depth 1 https://github.com/breakfastquay/rubberband.git "${THIRD_PARTY_DIR}/rubberband"
+else
+    echo "[xcMusic] RubberBand already present in third_party/rubberband."
 fi
 
 echo "[xcMusic] Environment and dependencies are ready."

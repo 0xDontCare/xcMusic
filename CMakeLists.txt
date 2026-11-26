@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(xcMusic
     VERSION 1.0.0
-    DESCRIPTION "High-density Linux/Wayland music player with Classical DSP AutoDJ Engine"
+    DESCRIPTION "High-density cross-platform (Linux/Wayland & Windows 7+) music player with Classical DSP AutoDJ Engine"
     LANGUAGES C CXX
 )
 
@@ -27,20 +27,40 @@ option(XCMUSIC_BUILD_TESTS "Build standalone xcMusic_tests verification executab
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 
-# System dependencies via pkg-config
+# Shared cross-platform dependencies via pkg-config
 # Note: FLAC decoding is provided directly by miniaudio's built-in dr_flac; libFLAC is not needed.
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
-pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client wayland-egl)
-pkg_check_modules(OPENGL REQUIRED IMPORTED_TARGET opengl egl)
 pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
-pkg_check_modules(CODECS REQUIRED IMPORTED_TARGET vorbis vorbisfile opus opusfile)
+pkg_check_modules(CODECS REQUIRED IMPORTED_TARGET vorbis vorbisfile opus opusfile ogg)
 pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
-pkg_check_modules(FONTCONFIG IMPORTED_TARGET fontconfig)
-pkg_check_modules(RUBBERBAND REQUIRED IMPORTED_TARGET rubberband)
 pkg_check_modules(FFTW3F REQUIRED IMPORTED_TARGET fftw3f)
-pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
-pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
+
+if(WIN32)
+    enable_language(RC)
+
+    set(RUBBERBAND_SINGLE_CPP "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rubberband/single/RubberBandSingle.cpp")
+    if(NOT EXISTS "${RUBBERBAND_SINGLE_CPP}")
+        message(FATAL_ERROR "RubberBand source not found in third_party/rubberband. Run ./scripts/setup_deps.sh first.")
+    endif()
+    set(XXHASH_HDR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xxhash/xxhash.h")
+    if(NOT EXISTS "${XXHASH_HDR}")
+        message(FATAL_ERROR "xxhash.h not found in third_party/xxhash. Run ./scripts/setup_deps.sh first.")
+    endif()
+
+    add_library(rubberband_win STATIC "${RUBBERBAND_SINGLE_CPP}")
+    target_include_directories(rubberband_win SYSTEM PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rubberband"
+    )
+    target_compile_options(rubberband_win PRIVATE -O3 -w)
+else()
+    pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client wayland-egl)
+    pkg_check_modules(OPENGL REQUIRED IMPORTED_TARGET opengl egl)
+    pkg_check_modules(FONTCONFIG IMPORTED_TARGET fontconfig)
+    pkg_check_modules(RUBBERBAND REQUIRED IMPORTED_TARGET rubberband)
+    pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
+    pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
+endif()
 
 # -----------------------------------------------------------------------------
 # Third-Party Static Target: Dear ImGui (with SDL3, OpenGL3, FreeType)
@@ -71,16 +91,47 @@ target_compile_definitions(imgui PUBLIC
     IMGUI_USE_WCHAR32
 )
 
-target_link_libraries(imgui PUBLIC
-    PkgConfig::SDL3
-    PkgConfig::OPENGL
-    PkgConfig::FREETYPE
-)
+if(WIN32)
+    target_compile_definitions(imgui PUBLIC
+        _WIN32_WINNT=0x0601
+        WINVER=0x0601
+        NOMINMAX
+    )
+    target_link_libraries(imgui PUBLIC
+        PkgConfig::SDL3
+        PkgConfig::FREETYPE
+        opengl32
+        imm32
+        dwmapi
+    )
+else()
+    target_link_libraries(imgui PUBLIC
+        PkgConfig::SDL3
+        PkgConfig::OPENGL
+        PkgConfig::FREETYPE
+    )
+endif()
 
 # -----------------------------------------------------------------------------
 # Core Static Library: xcmusic_core (shared by xcMusic and xcMusic_tests)
 # -----------------------------------------------------------------------------
+set(_XCMUSIC_PLATFORM_SRCS
+    src/platform/platform_fs.cpp
+)
+if(WIN32)
+    list(APPEND _XCMUSIC_PLATFORM_SRCS
+        src/platform/win32_dwm_glass.cpp
+        src/platform/win32_desktop_service.cpp
+    )
+else()
+    list(APPEND _XCMUSIC_PLATFORM_SRCS
+        src/mpris/mpris_service.c
+        src/ui/wayland_blur.cpp
+    )
+endif()
+
 add_library(xcmusic_core STATIC
+    ${_XCMUSIC_PLATFORM_SRCS}
     src/core/app_paths.cpp
     src/dsp/dsp_primitives.c
     src/dsp/fft_analyzer.cpp
@@ -92,7 +143,6 @@ add_library(xcmusic_core STATIC
     src/autodj/mixer.cpp
     src/db/database.cpp
     src/db/library_scanner.cpp
-    src/mpris/mpris_service.c
     src/ui/ui_async_worker.cpp
     src/ui/ui_state_core.cpp
     src/ui/ui_state_search.cpp
@@ -102,7 +152,6 @@ add_library(xcmusic_core STATIC
     src/ui/ui_state_session.cpp
     src/ui/theme_loader.cpp
     src/ui/theme.cpp
-    src/ui/wayland_blur.cpp
     src/ui/aero_glass.cpp
     src/ui/widgets/popup_helpers.cpp
     src/ui/widgets/table_helpers.cpp
@@ -137,31 +186,65 @@ target_link_libraries(xcmusic_core PUBLIC
     imgui
     Threads::Threads
     PkgConfig::SDL3
-    PkgConfig::WAYLAND
-    PkgConfig::OPENGL
     PkgConfig::SQLITE3
     PkgConfig::TAGLIB
     PkgConfig::CODECS
     PkgConfig::FREETYPE
-    PkgConfig::RUBBERBAND
     PkgConfig::FFTW3F
-    PkgConfig::XXHASH
-    PkgConfig::SYSTEMD
-    m
-    dl
 )
 
-if(FONTCONFIG_FOUND)
-    target_compile_definitions(xcmusic_core PUBLIC XCMUSIC_HAS_FONTCONFIG=1)
-    target_link_libraries(xcmusic_core PUBLIC PkgConfig::FONTCONFIG)
+if(WIN32)
+    target_compile_definitions(xcmusic_core PUBLIC
+        _WIN32_WINNT=0x0601
+        WINVER=0x0601
+        NOMINMAX
+        XXH_INLINE_ALL
+    )
+    target_include_directories(xcmusic_core SYSTEM PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xxhash"
+    )
+    target_link_libraries(xcmusic_core PUBLIC
+        rubberband_win
+        opengl32
+        gdi32
+        user32
+        shell32
+        ole32
+        oleaut32
+        uuid
+        dwmapi
+        winmm
+        comctl32
+        shlwapi
+        imm32
+        version
+        setupapi
+    )
+else()
+    target_link_libraries(xcmusic_core PUBLIC
+        PkgConfig::WAYLAND
+        PkgConfig::OPENGL
+        PkgConfig::RUBBERBAND
+        PkgConfig::XXHASH
+        PkgConfig::SYSTEMD
+        m
+        dl
+    )
+    if(FONTCONFIG_FOUND)
+        target_compile_definitions(xcmusic_core PUBLIC XCMUSIC_HAS_FONTCONFIG=1)
+        target_link_libraries(xcmusic_core PUBLIC PkgConfig::FONTCONFIG)
+    endif()
 endif()
 
 # -----------------------------------------------------------------------------
 # Production Application Executable: xcMusic
 # -----------------------------------------------------------------------------
-add_executable(xcMusic
-    src/main.cpp
-)
+set(_XCMUSIC_APP_SRCS src/main.cpp)
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/win7/xcmusic.rc")
+    list(APPEND _XCMUSIC_APP_SRCS packaging/win7/xcmusic.rc)
+endif()
+
+add_executable(xcMusic ${_XCMUSIC_APP_SRCS})
 
 target_compile_options(xcMusic PRIVATE
     -Wall
@@ -174,19 +257,26 @@ target_link_libraries(xcMusic PRIVATE
     xcmusic_core
 )
 
-# Portable $ORIGIN/lib RPATH on Linux ELF (DT_RPATH via --disable-new-dtags so
-# bundled runtime libraries and their transitive dependencies resolve from ./lib)
-set_target_properties(xcMusic PROPERTIES
-    BUILD_RPATH "$ORIGIN/lib"
-    INSTALL_RPATH "$ORIGIN/lib"
-    INSTALL_RPATH_USE_LINK_PATH FALSE
-)
-if(UNIX AND NOT APPLE)
-    target_link_options(xcMusic PRIVATE "-Wl,--disable-new-dtags")
+if(WIN32)
+    set_target_properties(xcMusic PROPERTIES WIN32_EXECUTABLE TRUE)
+    if(MINGW)
+        target_link_options(xcMusic PRIVATE "-mwindows")
+    endif()
+else()
+    # Portable $ORIGIN/lib RPATH on Linux ELF (DT_RPATH via --disable-new-dtags so
+    # bundled runtime libraries and their transitive dependencies resolve from ./lib)
+    set_target_properties(xcMusic PROPERTIES
+        BUILD_RPATH "$ORIGIN/lib"
+        INSTALL_RPATH "$ORIGIN/lib"
+        INSTALL_RPATH_USE_LINK_PATH FALSE
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_options(xcMusic PRIVATE "-Wl,--disable-new-dtags")
+    endif()
 endif()
 
 # -----------------------------------------------------------------------------
-# Portable Linux Install Rules (used by scripts/package_linux.sh)
+# Portable Install Rules (used by scripts/package_linux.sh & package_win7.sh)
 # -----------------------------------------------------------------------------
 install(TARGETS xcMusic
     RUNTIME DESTINATION .
@@ -203,18 +293,20 @@ endif()
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE.md"
     DESTINATION .
 )
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcMusic.desktop")
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcMusic.desktop"
-        DESTINATION .
-    )
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/run_xcmusic.sh" AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/install_desktop.sh")
-    install(PROGRAMS
-        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/run_xcmusic.sh"
-        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/install_desktop.sh"
-        DESTINATION .
-    )
+if(NOT WIN32)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcMusic.desktop")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcMusic.desktop"
+            DESTINATION .
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/run_xcmusic.sh" AND
+       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/install_desktop.sh")
+        install(PROGRAMS
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/run_xcmusic.sh"
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/install_desktop.sh"
+            DESTINATION .
+        )
+    endif()
 endif()
 
 # -----------------------------------------------------------------------------
@@ -248,6 +340,11 @@ if(XCMUSIC_BUILD_TESTS)
     target_link_libraries(xcMusic_tests PRIVATE
         xcmusic_core
     )
+
+    if(MINGW)
+        # Override -mwindows inherited from sdl3.pc so test output flows to console/pipes
+        target_link_options(xcMusic_tests PRIVATE "-mconsole")
+    endif()
 
     set(_XCMUSIC_SUITES db_library audio_dsp autodj replaygain ui_themes mpris)
     foreach(_suite IN LISTS _XCMUSIC_SUITES)

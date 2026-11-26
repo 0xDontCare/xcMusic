@@ -5,13 +5,57 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 17 (`v1.0.0`: Linux Portable Client Packaging & Production Release) Released** — All mainline Linux milestones (Phases 0–17) are complete, verified, merged to `main`, and tagged `v1.0.0`. Ready to branch parallel long-term tracks (`Track W: feat/win7-port`, `Track N1: feat/lan-mesh`, `Track N2: feat/wan-gateway`) off `develop`.
-- **Active Branch**: `develop` (synced with `v1.0.0` on `main`).
-- **Build Status**: Compiles cleanly with zero warnings in both `Debug` (`XCMUSIC_BUILD_TESTS=ON`) and `Release` (`XCMUSIC_BUILD_TESTS=OFF`, zero test/demo symbols, no `libFLAC`) modes via `./scripts/build.sh`; `ctest --test-dir build --output-on-failure -j6` passes all 6 modular verification suites (`db_library`, `audio_dsp`, `autodj`, `replaygain`, `ui_themes`, `mpris`); `./scripts/package_linux.sh` produces and verifies `dist/xcMusic-v1.0.0-linux-x86_64.tar.gz` + `.sha256` outside the repository tree.
+- **Current Phase**: **Track W (`feat/win7-port`: Windows 7 SP1 x64 Native Port) — Milestones W1, W2 & W3 Completed & Verified** (isolated on `feat/win7-port` branched off `develop` at `v1.0.0`).
+- **Active Branch**: `feat/win7-port` (`develop` and `main` remain untouched at `v1.0.0`).
+- **Build Status**:
+  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, 6/6 CTest suites passing) and `Release` (`./scripts/package_linux.sh`, `dist/xcMusic-v1.0.0-linux-x86_64.tar.gz` verified outside repo tree).
+  - **Windows 7 SP1 (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, 6/6 `xcMusic_tests.exe` suites passing natively inside the live Windows 7 SP1 x64 QEMU/KVM VM) and `Release` (`./scripts/package_win7.sh`, `dist/xcMusic-v1.0.0-win7-x64.zip` verified with 0 Win8+/UCRT PE imports, 0 unresolved DLLs, and live desktop OpenGL 3.3 Core + OpenGL 2.1 Aero Glass sessions).
 
 ---
 
 ## Session Log
+
+### Session 26 — 2026-11-26: Track W (`feat/win7-port`) — Full Windows 7 SP1 x64 Port Implementation, Live VM Verification & Portable Packaging
+- **Completed**:
+  1. **Live Windows 7 SP1 x64 Automation Bridge & Toolchain Bootstrap (`tools/`, `scripts/`, `third_party/`)**:
+     - Updated `scripts/setup_deps.sh` and `.gitignore` to vendor header-only `third_party/xxhash/xxhash.h` (`XXH_INLINE_ALL`) and static `third_party/rubberband/single/RubberBandSingle.cpp` (`rubberband_win` CMake target).
+     - Implemented `tools/xcm_win7_agent.cpp` (installed into `%LOCALAPPDATA%\xcMusicAgent\xcm_win7_agent.exe` + `Startup` in the Windows 7 SP1 x64 QEMU VM `win7-sp1`), `tools/win7_set_res.cpp` (`1440×900×32` desktop mode), and host job/screenshot driver `scripts/win7_vm_run.py` over `<repo>/vm_share` (`Z:\`).
+  2. **Milestone W1 — Platform Abstraction Layer, OpenGL 2.1 Fallback & Win32 Desktop Service (`src/platform/`, `src/core/`, `src/ui/`)**:
+     - Added `src/platform/platform_fs.{hpp,cpp}` providing UTF-8 $\leftrightarrow$ UTF-16 conversion (`MultiByteToWideChar` / `WideCharToMultiByte`), `fs_from_utf8`, `fs_to_utf8`, `fopen_utf8` (`_wfopen`), `is_file_writable_utf8` (`_waccess`), case-insensitive Win32 `path_is_within_directory`, RFC-compliant Windows `file:///C:/...` URI formatting, logical drive & removable drive enumeration (`GetLogicalDrives` / `GetDriveTypeW`), `FOLDERID_Music` discovery, and temp cover-art cache path resolution.
+     - Updated `src/core/app_paths.cpp` and `src/ui/theme_loader.cpp` for Windows (`GetModuleFileNameW`, `%LOCALAPPDATA%\xcMusic\xcmusic.db` via `SHGetKnownFolderPath(FOLDERID_LocalAppData)`, `%APPDATA%\xcMusic\themes` via `FOLDERID_RoamingAppData`, and `--portable` beside `xcMusic.exe`).
+     - Implemented `src/platform/win32_desktop_service.cpp` + `src/platform/platform_desktop.hpp` fulfilling the `mpris_service.h` interface natively on Windows 7: `Shell_NotifyIconW` system tray icon + UTF-16 track tooltip + right-click context menu, `WM_APPCOMMAND` + `RegisterHotKey` (`VK_MEDIA_*`) media key dispatch, Windows 7 `ITaskbarList3` taskbar progress bar (`TBPF_NORMAL` / `TBPF_PAUSED`) + 3 Aero Peek thumbnail buttons (`Prev`, `Play/Pause`, `Next`), `SHOpenFolderAndSelectItems` (`Explore Item Folder`), and real Win32 message-loop verification (`xcm_mpris_verify_loopback`).
+     - Upgraded `src/ui/app_window.{hpp,cpp}` and `src/ui/aero_glass.{hpp,cpp}` to support **OpenGL 3.3 Core (`#version 330 core`)** primary context creation with automatic **OpenGL 2.1 (`#version 120` + VBO quad + `GL_EXT_framebuffer_object`)** fallback (`XCMUSIC_FORCE_GL21=1` or drivers reporting `< 3.3`), and fixed `main.cpp` / `AppWindow::shutdown()` teardown ordering so `window.shutdown()` detaches Win32 subclassing prior to `xcm_mpris_destroy()`.
+  3. **Milestone W2 — End-to-End UTF-16 Audio/TagLib/DB I/O, Windows Audio Backends & DWM Aero Glass (`src/audio/`, `src/db/`, `src/ui/`, `src/platform/win32_dwm_glass.cpp`)**:
+     - Wired `miniaudio` Windows backend priorities (`WASAPI`, `DirectSound`, `WinMM`) in `src/audio/audio_engine.cpp` and `src/ui/panels/top_deck.cpp`.
+     - Converted all file opens across `src/audio/decoder.cpp` (`ma_decoder_init_file_w`, `ov_open_callbacks`, `op_open_callbacks` with 64-bit `_fseeki64`/`_ftelli64` over `_wfopen`), `src/db/library_scanner.cpp` (`TagLib::FileRef(const wchar_t*)` + UTF-16 cover art reading), `src/db/database.cpp`, `src/ui/ui_state_*.cpp` (`.m3u8` import/export & directory walks), `src/ui/panels/{browser_panel,modals}.cpp` (including Windows `[C:\]` / `[Z:\]` drive buttons), and `src/main.cpp` (`CommandLineToArgvW` + `AttachConsole`).
+     - Added Windows 7 font discovery in `src/ui/theme.cpp` (`%WINDIR%\Fonts`: `Consolas`, `Segoe UI` Latin/Cyrillic/Greek, `Meiryo` Japanese `.ttc`, `Microsoft YaHei` CJK `.ttc`, `Malgun Gothic` Korean, `Tahoma`).
+     - Implemented `src/platform/win32_dwm_glass.cpp` (`PlatformBackdropBlur`) dynamically loading `dwmapi.dll` (`DwmIsCompositionEnabled` / `DwmEnableBlurBehindWindow`) for native Windows 7 DWM Aero Glass with automatic Kawase OpenGL fallback when DWM composition is disabled.
+  4. **Milestone W3 — Windows Resources, Cross-Platform CMake, Portable Zip Packaging & Full Verification (`CMakeLists.txt`, `packaging/win7/`, `scripts/`, `tests/`)**:
+     - Added `scripts/gen_win_icon.py`, multi-resolution `assets/icons/xcmusic.ico` (`16/32/48/256`), `packaging/win7/xcmusic.manifest` (Win7–Win11 `supportedOS` + `dpiAware`), and `packaging/win7/xcmusic.rc` (`IDI_ICON1` + `VS_VERSION_INFO`), compiled via `windres` (`-mwindows` GUI subsystem for `xcMusic.exe`, console subsystem for `xcMusic_tests.exe`).
+     - Added Track W multi-script UTF-8/UTF-16 round-trip verification (Cyrillic, Japanese, Korean, Latin-Extended paths across TagLib, `TrackDecoder`, cover art, SQLite WAL, and `.m3u8`) in `tests/test_db_library.cpp` and live `WASAPI | DirectSound | WinMM` hardware backend cycling in `tests/test_audio_dsp.cpp`.
+     - Implemented `scripts/build_win7.sh` and `scripts/package_win7.sh` assembling `dist/xcMusic-v1.0.0-win7-x64.zip` (`7.1 MB`) + `.sha256` with automated PE import auditing (17 PE binaries verified: 0 Win8+/UCRT imports, 0 unresolved DLLs, 0 test/demo symbols, 5 themes).
+     - Verified all 4 build targets (`Linux Debug + CTest 6/6`, `Linux Portable Release .tar.gz`, `Win7 Debug + native Win7 VM CTest 6/6`, and `Win7 Portable Release .zip` including live `1440×900` Windows 7 desktop runs in both OpenGL 3.3 Core and OpenGL 2.1 `windows7_aero` modes with clean `WM_CLOSE` exit `0x00000000`).
+- **Immediate Next Steps for Next Session**:
+  1. Keep `feat/win7-port` available for user hands-on testing on Windows 7 SP1 x64 (`dist/xcMusic-v1.0.0-win7-x64.zip` or `C:\Users\xcmdev\xcMusic_portable\` inside `win7-sp1`); once the user signs off on stability, merge `feat/win7-port` $\rightarrow$ `develop` (and optionally tag a dual-platform `v1.1.0` release on `main`).
+  2. Or begin one of the remaining parallel feature tracks off `develop` (`Track N1: feat/lan-mesh` or `Track N2: feat/wan-gateway`).
+
+### Session 25 — 2026-11-26: Track W (`feat/win7-port`) — Readiness Audit, Toolchain & QEMU/KVM VM Specification
+- **Completed**:
+  1. **Branch Initialization & Workspace Staging (`.gitignore`, `vm_share/`)**:
+     - Created dedicated feature branch `feat/win7-port` off `develop` (`v1.0.0`) so mainline `develop` and `main` remain untouched until the Windows 7 port is fully verified.
+     - Created git-ignored `vm_share/{agent,jobs,results,stage,mesa}` inside the repository root for zero-copy QEMU SMB sharing (`\\10.0.2.4\qemu` $\rightarrow$ `Z:\`) with the Windows 7 SP1 x64 VM.
+  2. **Host Toolchain & PE Import Audit (`/usr/x86_64-w64-mingw32/sys-root/mingw/`)**:
+     - Verified installed Fedora 44 `mingw64-SDL3-3.4.20`, `mingw64-crt-13.0.0`, `mingw64-winpthreads-13.0.0`, `mingw64-libstdc++-16.2.1`, and `mingw64-libgcc-16.2.1` via `objdump -p`: all link `msvcrt.dll` (not UCRT) and contain zero Windows 8+/10+ static PE imports (`WaitOnAddress`, `GetSystemTimePreciseAsFileTime`, `CreateFile2`, etc.).
+     - Specified missing Fedora host packages (`mingw64-gcc`, `mingw64-gcc-c++`, `mingw64-headers`, `mingw64-sqlite`, `mingw64-taglib`, `mingw64-libogg`, `mingw64-libvorbis`, `mingw64-opus`, `mingw64-opusfile`, `mingw64-freetype`, `mingw64-fftw`, plus QEMU/KVM `@virtualization` & `samba`).
+  3. **Finalized Track W Design & Testing Decisions**:
+     - **Hypervisor**: **QEMU / KVM (`virt-manager` on `qemu:///session`)** stored at `/home/extreme/_Data/VMs/win7-sp1-x64/`, paired with **Mesa3D `opengl32.dll` (`llvmpipe` x64)** to test both OpenGL 3.3 Core and OpenGL 2.1 (`MESA_GL_VERSION_OVERRIDE=2.1`) rendering paths.
+     - **VM Automation**: Workspace shared folder (`<repo>/vm_share` $\rightarrow$ `Z:\`) + self-compiled Win32 Session-1 Startup Agent (`xcm_win7_agent.exe`) + `virsh -c qemu:///session` CLI for automated CTest runs, live GUI/audio/tray testing, and desktop screenshot capture inside Session 1.
+     - **OpenGL Rendering**: OpenGL 3.3 Core (`#version 330 core`) primary with automatic OpenGL 2.1 (`#version 120`) fallback for older Win7 GPUs and VMs, plus runtime-loaded Win7 DWM Aero Glass (`DwmIsCompositionEnabled` / `DwmEnableBlurBehindWindow` with Kawase GL fallback).
+     - **Dependencies**: Vendor header-only `xxhash.h` and static `RubberBand` in `third_party/`, link remaining libraries via Fedora `mingw64-*` packages, and bundle runtime `.dll`s cleanly in `scripts/package_win7.sh`.
+- **Immediate Next Steps for Next Session** (once host `dnf` packages and Win7 QEMU VM are provisioned):
+  1. Extend `scripts/setup_deps.sh` (or `scripts/setup_deps_win7.sh`) to fetch `third_party/xxhash/xxhash.h` and `third_party/rubberband/`, and add `scripts/build_win7.sh` (`mingw64-cmake` targeting `_WIN32_WINNT=0x0601` into `build-win64/`).
+  2. Build and install `tools/xcm_win7_agent.cpp` (`Z:\agent\xcm_win7_agent.exe`) into the Windows 7 VM Startup folder and verify end-to-end automated execution + screenshot capture.
+  3. Begin **Milestone W1**: extract `src/platform/` (`platform_paths`, `platform_fs` UTF-8 $\leftrightarrow$ UTF-16, `platform_desktop`, `platform_glass`, `platform_fonts`), add OpenGL 2.1 fallback support, and verify `SDL3` + OpenGL + `miniaudio` WASAPI startup inside the Windows 7 SP1 x64 VM.
 
 ### Session 24 — 2026-11-25: Phase 17 (`v1.0.0`) — Linux Portable Client Packaging & Production Release
 - **Completed**:

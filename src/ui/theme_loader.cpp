@@ -1,4 +1,6 @@
 #include "ui/theme_loader.hpp"
+#include "core/app_paths.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -7,7 +9,21 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <unistd.h>
+
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WINVER
+#define WINVER 0x0601
+#endif
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shlobj.h>
+#endif
 
 namespace xcm {
 
@@ -69,7 +85,7 @@ int hex_nibble(char ch) noexcept {
 }
 
 std::string slug_from_filename(const std::filesystem::path& p) {
-    std::string stem = lower_copy(p.stem().string());
+    std::string stem = lower_copy(fs_to_utf8(p.stem()));
     std::string out;
     out.reserve(stem.size());
     for (char ch : stem) {
@@ -106,6 +122,18 @@ ThemeId ThemeRegistry::key_to_legacy_enum(const std::string& id) noexcept {
 
 std::string ThemeRegistry::user_themes_dir() {
     namespace fs = std::filesystem;
+#ifdef _WIN32
+    PWSTR known = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &known)) && known) {
+        fs::path p = fs::path(known) / L"xcMusic" / L"themes";
+        CoTaskMemFree(known);
+        return fs_to_utf8(p);
+    }
+    if (const wchar_t* appdata = _wgetenv(L"APPDATA"); appdata && appdata[0] != L'\0') {
+        return fs_to_utf8(fs::path(appdata) / L"xcMusic" / L"themes");
+    }
+    return fs_to_utf8(fs::path("themes"));
+#else
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0] != '\0') {
         return (fs::path(xdg) / "xcMusic" / "themes").string();
     }
@@ -113,12 +141,13 @@ std::string ThemeRegistry::user_themes_dir() {
         return (fs::path(home) / ".config" / "xcMusic" / "themes").string();
     }
     return "./themes";
+#endif
 }
 
 bool ThemeRegistry::ensure_user_themes_dir() {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const std::string dir = user_themes_dir();
+    const fs::path dir = fs_from_utf8(user_themes_dir());
     if (fs::exists(dir, ec)) {
         return fs::is_directory(dir, ec);
     }
@@ -131,25 +160,20 @@ std::string ThemeRegistry::bundled_themes_dir() {
 
     // 1. Prioritize executable-relative themes/ first (portable/installed bundle layout,
     //    then dev build tree build/xcMusic -> ../themes) so CWD never shadows bundled themes.
-    char exe_buf[4096] = {0};
-    ssize_t len = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
-    if (len > 0) {
-        exe_buf[len] = '\0';
-        fs::path exe_path = fs::weakly_canonical(fs::path(exe_buf), ec);
-        fs::path exe_dir  = (!ec && exe_path.has_parent_path())
-                                ? exe_path.parent_path()
-                                : fs::path(exe_buf).parent_path();
+    const std::string exe_dir_str = executable_directory();
+    if (!exe_dir_str.empty()) {
+        const fs::path exe_dir = fs_from_utf8(exe_dir_str);
         if (fs::is_directory(exe_dir / "themes", ec)) {
-            return (exe_dir / "themes").string();
+            return fs_to_utf8(exe_dir / "themes");
         }
         if (exe_dir.has_parent_path() && fs::is_directory(exe_dir.parent_path() / "themes", ec)) {
-            return (exe_dir.parent_path() / "themes").string();
+            return fs_to_utf8(exe_dir.parent_path() / "themes");
         }
     }
 
     // 2. Fallback to current working directory themes/
-    if (fs::is_directory("themes", ec)) {
-        return fs::weakly_canonical("themes", ec).string();
+    if (fs::is_directory(fs_from_utf8("themes"), ec)) {
+        return fs_to_utf8(fs::weakly_canonical(fs_from_utf8("themes"), ec));
     }
     return "themes";
 }
@@ -502,7 +526,8 @@ bool ThemeRegistry::parse_theme_ini(const std::string& ini_text,
 bool ThemeRegistry::load_theme_file(const std::string& filepath,
                                     ThemeDefinition& out_def,
                                     std::string* out_error) {
-    std::ifstream ifs(filepath);
+    const std::filesystem::path fpath = fs_from_utf8(filepath);
+    std::ifstream ifs(fpath);
     if (!ifs.is_open()) {
         if (out_error) *out_error = "Unable to open theme file: " + filepath;
         return false;
@@ -513,14 +538,14 @@ bool ThemeRegistry::load_theme_file(const std::string& filepath,
     out_def = make_builtin_default(ThemeId::ClassicDark);
     out_def.is_builtin  = false;
     out_def.source_path = filepath;
-    out_def.id          = slug_from_filename(std::filesystem::path(filepath));
-    out_def.name        = std::filesystem::path(filepath).stem().string();
+    out_def.id          = slug_from_filename(fpath);
+    out_def.name        = fs_to_utf8(fpath.stem());
 
     if (!parse_theme_ini(oss.str(), out_def, out_error)) {
         return false;
     }
     if (out_def.id.empty()) {
-        out_def.id = slug_from_filename(std::filesystem::path(filepath));
+        out_def.id = slug_from_filename(fpath);
     }
     if (out_def.name.empty()) {
         out_def.name = out_def.id;
@@ -542,18 +567,19 @@ void ThemeRegistry::ensure_loaded() {
 void ThemeRegistry::scan_directory(const std::string& dir_path, bool mark_builtin) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (dir_path.empty() || !fs::exists(dir_path, ec) || !fs::is_directory(dir_path, ec)) {
+    const fs::path dp = fs_from_utf8(dir_path);
+    if (dir_path.empty() || !fs::exists(dp, ec) || !fs::is_directory(dp, ec)) {
         return;
     }
 
     std::vector<fs::path> files;
-    for (const auto& entry : fs::directory_iterator(dir_path, fs::directory_options::skip_permission_denied, ec)) {
+    for (const auto& entry : fs::directory_iterator(dp, fs::directory_options::skip_permission_denied, ec)) {
         if (ec) {
             ec.clear();
             continue;
         }
         if (!entry.is_regular_file(ec)) continue;
-        if (lower_copy(entry.path().extension().string()) == ".theme") {
+        if (lower_copy(fs_to_utf8(entry.path().extension())) == ".theme") {
             files.push_back(entry.path());
         }
     }
@@ -561,7 +587,7 @@ void ThemeRegistry::scan_directory(const std::string& dir_path, bool mark_builti
 
     for (const auto& fp : files) {
         ThemeDefinition def;
-        if (!load_theme_file(fp.string(), def)) {
+        if (!load_theme_file(fs_to_utf8(fp), def)) {
             continue;
         }
 

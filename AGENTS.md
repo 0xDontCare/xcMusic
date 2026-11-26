@@ -19,12 +19,14 @@ At the start of any new session or subagent task:
 
 ## 2. Project Summary & Tech Stack
 
-- **Target Platform**: `x86_64` Linux with **Wayland** display server (`SDL3` native Wayland backend + OpenGL 3.3 Core / EGL).
-- **Languages**: **C17** (low-level audio callbacks, lock-free ring buffers, biquad filters, DSP primitives, `sd-bus` MPRIS2) and **C++20** (application state, SQLite3 database layer, TagLib scanner, AutoDJ Beam Search planner, Dear ImGui UI).
+- **Target Platforms**:
+  - **Primary (`main` / `develop`)**: `x86_64` Linux with **Wayland** display server (`SDL3` native Wayland backend + OpenGL 3.3 Core / EGL, with OpenGL 2.1 fallback).
+  - **Parallel Port (`feat/win7-port`)**: **Windows 7 SP1 x64** (and newer x64 Windows) cross-compiled from Fedora Linux via `MinGW-w64` (`_WIN32_WINNT=0x0601`, `SDL3` Win32/WGL, OpenGL 3.3 Core + automatic OpenGL 2.1 fallback, `WASAPI`/`DirectSound`/`WinMM`, runtime-loaded DWM Aero Glass, Win32 Tray/`ITaskbarList3`, UTF-16 file I/O).
+- **Languages**: **C17** (low-level audio callbacks, lock-free ring buffers, biquad filters, DSP primitives, `sd-bus` MPRIS2) and **C++20** (application state, SQLite3 database layer, TagLib scanner, AutoDJ Beam Search planner, platform abstraction layer, Dear ImGui UI).
 - **Build System**: **CMake** ($\ge 3.25$) + **Ninja**, assisted by helper scripts in `scripts/`.
 - **Key Dependencies**:
-  - **System (`pkg-config`)**: `sdl3`, `wayland-client`, `opengl`, `egl`, `libpipewire-0.3`, `libpulse`, `alsa`, `sqlite3`, `taglib`, `vorbisfile`, `opusfile`, `freetype2`, `fontconfig`, `rubberband`, `fftw3f`, `libxxhash`, `libsystemd` (`sd-bus`).
-  - **Vendored (`third_party/`, fetched via `scripts/setup_deps.sh`)**: `Dear ImGui` (docking branch + `imgui_freetype`, without `imgui_demo.cpp`), `miniaudio.h` (including `dr_flac`/`dr_mp3`/`dr_wav`), `stb_image.h`.
+  - **System (`pkg-config` / `mingw64-pkg-config`)**: `sdl3`, `wayland-client` *(Linux)*, `opengl`, `egl` *(Linux)*, `libpipewire-0.3`/`libpulse`/`alsa` *(Linux)*, `sqlite3`, `taglib`, `vorbisfile`, `opusfile`, `freetype2`, `fontconfig` *(Linux)*, `rubberband` *(system on Linux, vendored static on Win64)*, `fftw3f`, `libxxhash` *(system on Linux, vendored header-only on Win64)*, `libsystemd` (`sd-bus`, *Linux*).
+  - **Vendored (`third_party/`, fetched via `scripts/setup_deps.sh`)**: `Dear ImGui` (docking branch + `imgui_freetype`, without `imgui_demo.cpp`), `miniaudio.h` (including `dr_flac`/`dr_mp3`/`dr_wav`), `stb_image.h`, `xxhash.h` *(used on Win64)*, `rubberband` *(used on Win64)*.
 
 ---
 
@@ -41,31 +43,36 @@ xcMusic/
 │   ├── ARCHITECTURE.md       # Threading model, SQLite WAL schema, DSP & UI architecture
 │   ├── ROADMAP.md            # Phased milestones and verification checklist
 │   └── PROGRESS.md           # Session-by-session log and active task tracker
-├── packaging/                # Linux desktop template (xcMusic.desktop), run_xcmusic.sh, install_desktop.sh
+├── packaging/                # Linux desktop template + win7/ icon/manifest resource (.rc, .manifest)
 ├── scripts/
 │   ├── setup_deps.sh         # Installs Fedora -devel packages & fetches third_party libs
-│   ├── build.sh              # Configures CMake + Ninja and builds xcMusic (+ tests in Debug)
-│   └── package_linux.sh      # Builds & verifies self-contained dist/xcMusic-<ver>-linux-x86_64.tar.gz
+│   ├── build.sh              # Configures CMake + Ninja and builds native Linux xcMusic (+ tests in Debug)
+│   ├── build_win7.sh         # Cross-compiles Windows 7 SP1 x64 xcMusic.exe (+ tests in Debug) via MinGW-w64
+│   ├── package_linux.sh      # Builds & verifies self-contained dist/xcMusic-<ver>-linux-x86_64.tar.gz
+│   ├── package_win7.sh       # Builds & verifies self-contained dist/xcMusic-<ver>-win7-x64.zip
+│   └── win7_vm_run.py        # Submits automated CLI/GUI/screenshot jobs to the Windows 7 SP1 QEMU VM
+├── tools/                    # Windows 7 VM Session-1 test agent (xcm_win7_agent.cpp, win7_set_res.cpp)
 ├── third_party/              # Downloaded header/source libs (ignored by git)
 ├── themes/                   # Built-in INI .theme files (Classic Dark, Winamp, CRT, Wireframe, Win7 Aero)
 ├── tests/                    # Standalone verification test runner (xcMusic_tests, CTest suites)
 │   ├── test_main.cpp         # Suite dispatcher + --diagnose-library <folder>
 │   ├── test_helpers.{hpp,cpp}# Synthetic WAV/PNG generators & TempDirGuard
-│   ├── test_db_library.cpp   # SQLite WAL, TagLib, Metadata/Search, Queue, Dirty Session, XDG Paths
+│   ├── test_db_library.cpp   # SQLite WAL, TagLib, Metadata/Search, Queue, Dirty Session, XDG/UTF-16 Paths
 │   ├── test_audio_dsp.cpp    # AudioEngine, Gapless/Crossfade, FFT, SPSC Flush & Atomic EQ Stress
 │   ├── test_autodj.cpp       # MIR Indexer v5, Beam Search, T1-T10 DSP/Planner, Arousal/FX Gating
 │   ├── test_replaygain.cpp   # BS.1770-4 / EBU R128, 4x True-Peak, Per-Album Pooling, Opus R128
-│   ├── test_ui_themes.cpp    # Popup Alignment, Auto-Fit, INI Themes, Fontconfig, Async UI Offload
-│   └── test_mpris.cpp        # MPRIS2 D-Bus, StatusNotifierItem/DBusMenu & Close-to-Tray
+│   ├── test_ui_themes.cpp    # Popup Alignment, Auto-Fit, INI Themes, Fontconfig/WinFonts, Async UI Offload
+│   └── test_mpris.cpp        # MPRIS2 D-Bus / Win32 Tray+Taskbar+Hotkeys & Close-to-Tray
 └── src/
     ├── main.cpp              # Slim CLI & application entry point (--portable, --db-path, --print-paths)
-    ├── core/                 # App version metadata & XDG/portable database path resolution
+    ├── core/                 # App version metadata & XDG/AppData/portable database path resolution
+    ├── platform/             # Cross-platform UTF-8/UTF-16 FS, Win32 Tray/ITaskbarList3, Win7 DWM Glass
     ├── audio/                # miniaudio device I/O, multi-format decoder, Dual-Deck engine, ReplayGain 2.0
     ├── dsp/                  # C17 lock-free SPSC ring buffer, 10-band EQ, LR4 crossover, FFT tap, T5-T10 DSP
     ├── autodj/               # Offline MIR indexer v5 (STFT/ODF/SSM/Key), Beam Search planner, T1-T10 mixer
     ├── db/                   # Unified SQLite3 WAL database, TagLib scanner, playlists, history
-    ├── mpris/                # MPRIS2 D-Bus integration via libsystemd (sd-bus)
-    └── ui/                   # SDL3 Wayland window, modular UiState (ui_state_*.cpp), UiAsyncWorker, panels
+    ├── mpris/                # MPRIS2 D-Bus integration via libsystemd (sd-bus, Linux)
+    └── ui/                   # SDL3 Wayland/Win32 window, GL 3.3 + GL 2.1 fallback, modular UiState, panels
 ```
 
 ---
@@ -92,6 +99,12 @@ xcMusic/
 - **Build & verify self-contained portable Linux tarball (`dist/xcMusic-<version>-linux-x86_64.tar.gz`)**:
   ```bash
   ./scripts/package_linux.sh
+  ```
+- **Cross-compile & package Windows 7 SP1 x64 build (`feat/win7-port`)**:
+  ```bash
+  ./scripts/build_win7.sh Debug
+  python3 scripts/win7_vm_run.py --cmd 'Z:\stage\xcMusic_tests.exe' --workdir 'Z:\stage'
+  ./scripts/package_win7.sh
   ```
 - **Direct CMake / Ninja commands**:
   ```bash

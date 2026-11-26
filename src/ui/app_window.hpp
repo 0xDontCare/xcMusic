@@ -98,6 +98,7 @@ private:
     unsigned int             spectrogram_gl_tex_         = 0;
     std::string              spectrogram_last_theme_key_ = "classic_dark";
     bool                     window_transparent_         = false;
+    bool                     gl21_fallback_active_       = false;
     bool                     running_                    = false;
     bool                     window_hidden_to_tray_      = false;
     bool                     queue_pane_focused_         = false;
