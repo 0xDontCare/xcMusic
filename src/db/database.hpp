@@ -226,6 +226,7 @@ public:
     bool open(const std::string& db_path);
     void close();
     bool initialize_schema();
+    void release_cache_memory() noexcept;
 
     sqlite3* handle() const noexcept { return db_; }
 

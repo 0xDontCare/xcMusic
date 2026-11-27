@@ -1,4 +1,5 @@
 #include "audio/decoder.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -103,8 +104,48 @@ MpegHeaderInfo parse_mpeg_frame_header(const uint8_t* h) {
 }
 
 // =============================================================================
-// Modular Codec Backend 1: Ogg Opus (opusfile)
+// Modular Codec Backend 1: Ogg Opus (opusfile via UTF-8/UTF-16 FILE* callbacks)
 // =============================================================================
+namespace opus_io {
+
+int read_cb(void* stream, unsigned char* ptr, int nbytes) {
+    if (!stream || nbytes <= 0) return 0;
+    size_t got = std::fread(ptr, 1, static_cast<size_t>(nbytes), static_cast<std::FILE*>(stream));
+    return static_cast<int>(got);
+}
+
+int seek_cb(void* stream, opus_int64 offset, int whence) {
+    if (!stream) return -1;
+#ifdef _WIN32
+    return _fseeki64(static_cast<std::FILE*>(stream), static_cast<__int64>(offset), whence);
+#else
+    return fseeko(static_cast<std::FILE*>(stream), static_cast<off_t>(offset), whence);
+#endif
+}
+
+opus_int64 tell_cb(void* stream) {
+    if (!stream) return -1;
+#ifdef _WIN32
+    return static_cast<opus_int64>(_ftelli64(static_cast<std::FILE*>(stream)));
+#else
+    return static_cast<opus_int64>(ftello(static_cast<std::FILE*>(stream)));
+#endif
+}
+
+int close_cb(void* stream) {
+    if (!stream) return 0;
+    return std::fclose(static_cast<std::FILE*>(stream));
+}
+
+const OpusFileCallbacks kCallbacks = {
+    &read_cb,
+    &seek_cb,
+    &tell_cb,
+    &close_cb
+};
+
+} // namespace opus_io
+
 class OpusCodecBackend final : public ICodecBackend {
 public:
     ~OpusCodecBackend() override { close(); }
@@ -121,9 +162,16 @@ public:
         close();
         target_sr_ = (target_sample_rate > 0) ? target_sample_rate : 48000;
 
+        std::FILE* fp = fopen_utf8(filepath, "rb");
+        if (!fp) {
+            return false;
+        }
         int err = 0;
-        opus_file_ = op_open_file(filepath.c_str(), &err);
+        opus_file_ = op_open_callbacks(fp, &opus_io::kCallbacks, nullptr, 0, &err);
         if (!opus_file_ || err != 0) {
+            if (!opus_file_) {
+                std::fclose(fp);
+            }
             close();
             return false;
         }
@@ -200,8 +248,13 @@ public:
         close();
         target_sr_ = (target_sample_rate > 0) ? target_sample_rate : 44100;
 
+        std::FILE* fp = fopen_utf8(filepath, "rb");
+        if (!fp) {
+            return false;
+        }
         vorbis_file_ = new OggVorbis_File{};
-        if (ov_fopen(filepath.c_str(), vorbis_file_) != 0) {
+        if (ov_open_callbacks(fp, vorbis_file_, nullptr, 0, OV_CALLBACKS_DEFAULT) != 0) {
+            std::fclose(fp);
             delete vorbis_file_;
             vorbis_file_ = nullptr;
             return false;
@@ -293,7 +346,15 @@ public:
         ma_dec_ = new ma_decoder{};
         // target_sample_rate == 0 preserves native stream sample rate (used by ReplayGain 2.0 scanner)
         ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, target_sample_rate);
-        if (ma_decoder_init_file(filepath.c_str(), &cfg, ma_dec_) != MA_SUCCESS) {
+#ifdef _WIN32
+        const std::wstring wpath = utf8_to_wide(filepath);
+        const ma_result init_rc = wpath.empty()
+                                      ? MA_INVALID_ARGS
+                                      : ma_decoder_init_file_w(wpath.c_str(), &cfg, ma_dec_);
+#else
+        const ma_result init_rc = ma_decoder_init_file(filepath.c_str(), &cfg, ma_dec_);
+#endif
+        if (init_rc != MA_SUCCESS) {
             delete ma_dec_;
             ma_dec_ = nullptr;
             return false;
@@ -316,7 +377,7 @@ public:
         }
 
         std::error_code ec;
-        uint64_t fsize = std::filesystem::file_size(filepath, ec);
+        uint64_t fsize = std::filesystem::file_size(fs_from_utf8(filepath), ec);
         double dur = (len_frames > 0)
                          ? (static_cast<double>(len_frames) / static_cast<double>(target_sr_))
                          : 0.0;
@@ -388,13 +449,14 @@ TrackDecoder::~TrackDecoder() {
 AudioFormatProbe TrackDecoder::probe_magic_signature(const std::string& filepath) {
     AudioFormatProbe probe{};
     std::error_code ec;
+    const std::filesystem::path fpath = fs_from_utf8(filepath);
     if (filepath.empty() ||
-        !std::filesystem::exists(filepath, ec) ||
-        !std::filesystem::is_regular_file(filepath, ec)) {
+        !std::filesystem::exists(fpath, ec) ||
+        !std::filesystem::is_regular_file(fpath, ec)) {
         return probe;
     }
 
-    std::ifstream ifs(filepath, std::ios::binary);
+    std::ifstream ifs(fpath, std::ios::binary);
     if (!ifs.is_open()) {
         return probe;
     }
@@ -562,9 +624,10 @@ bool TrackDecoder::open(const std::string& filepath, uint32_t target_sample_rate
     last_error_.clear();
 
     std::error_code ec;
+    const std::filesystem::path fpath = fs_from_utf8(filepath);
     if (filepath.empty() ||
-        !std::filesystem::exists(filepath, ec) ||
-        !std::filesystem::is_regular_file(filepath, ec)) {
+        !std::filesystem::exists(fpath, ec) ||
+        !std::filesystem::is_regular_file(fpath, ec)) {
         last_error_ = "File does not exist or is not a regular file: " + filepath;
         return false;
     }
@@ -573,7 +636,7 @@ bool TrackDecoder::open(const std::string& filepath, uint32_t target_sample_rate
     AudioFormatProbe probe = probe_magic_signature(filepath);
     if (!probe.signature_valid || probe.format == AudioCodecFormat::Unknown) {
         last_error_ = "Incompatible or unrecognized audio file signature: " +
-                      std::filesystem::path(filepath).filename().string();
+                      fs_to_utf8(fpath.filename());
         return false;
     }
 
@@ -598,7 +661,7 @@ bool TrackDecoder::open(const std::string& filepath, uint32_t target_sample_rate
     }
 
     last_error_ = std::string("Failed to decode ") + probe.codec_name + " stream in: " +
-                  std::filesystem::path(filepath).filename().string();
+                  fs_to_utf8(fpath.filename());
     return false;
 }
 

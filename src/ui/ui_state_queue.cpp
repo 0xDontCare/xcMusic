@@ -651,20 +651,21 @@ size_t UiState::add_directory_to_queue(const std::string& dir_path) {
     if (dir_path.empty()) return 0;
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!fs::exists(dir_path, ec) || !fs::is_directory(dir_path, ec)) {
+    const fs::path dp = fs_from_utf8(dir_path);
+    if (!fs::exists(dp, ec) || !fs::is_directory(dp, ec)) {
         library_status_msg = "Directory does not exist: " + dir_path;
         return 0;
     }
 
     std::vector<std::string> candidate_files;
     for (const auto& entry : fs::recursive_directory_iterator(
-             dir_path, fs::directory_options::skip_permission_denied, ec)) {
+             dp, fs::directory_options::skip_permission_denied, ec)) {
         if (ec) {
             ec.clear();
             continue;
         }
         if (!entry.is_regular_file(ec)) continue;
-        std::string p = entry.path().string();
+        std::string p = fs_to_utf8(entry.path());
         if (LibraryScanner::is_supported_audio_file(p)) {
             candidate_files.push_back(std::move(p));
         }
@@ -939,7 +940,7 @@ int UiState::queue_remove_missing_items() {
             continue;
         }
         const std::string& fp = all_tracks[tidx].filepath;
-        if (fp.empty() || !std::filesystem::exists(fp, ec)) {
+        if (fp.empty() || !std::filesystem::exists(fs_from_utf8(fp), ec)) {
             missing_pos.push_back(i);
         }
     }
@@ -1143,10 +1144,11 @@ bool UiState::queue_change_entry_path(int qpos, const std::string& new_path, std
     namespace fs = std::filesystem;
     std::error_code ec;
     std::string resolved = trimmed;
-    bool file_exists = fs::exists(trimmed, ec) && fs::is_regular_file(trimmed, ec);
+    const fs::path trimmed_p = fs_from_utf8(trimmed);
+    bool file_exists = fs::exists(trimmed_p, ec) && fs::is_regular_file(trimmed_p, ec);
     if (file_exists) {
-        fs::path canon = fs::weakly_canonical(trimmed, ec);
-        if (!ec) resolved = canon.string();
+        fs::path canon = fs::weakly_canonical(trimmed_p, ec);
+        if (!ec) resolved = fs_to_utf8(canon);
     }
 
     // Updates ONLY the local active queue entry — NEVER writes to xcmusic.db!

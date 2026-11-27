@@ -2,143 +2,20 @@
 #include "audio/audio_engine.hpp"
 #include "core/app_paths.hpp"
 #include "core/version.hpp"
+#include "platform/platform_desktop.hpp"
+#include "platform/platform_fs.hpp"
 
-#include <SDL3/SDL_opengl.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <imgui.h>
-#include <imgui_impl_opengl3.h>
-#include <imgui_impl_sdl3.h>
-#include <stb_image.h>
 
 namespace xcm {
 
-namespace {
-
-std::string build_percent_encoded_file_uri(const std::string& path) {
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string out = (!path.empty() && path[0] == '/') ? "file://" : "file:///";
-    out.reserve(path.size() + 16);
-    for (unsigned char c : path) {
-        const bool unreserved =
-            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-            c == '/' || c == '-' || c == '.' || c == '_' || c == '~';
-        if (unreserved) {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back('%');
-            out.push_back(kHex[(c >> 4) & 0x0F]);
-            out.push_back(kHex[c & 0x0F]);
-        }
-    }
-    return out;
-}
-
-void apply_window_icon_from_assets(SDL_Window* window) {
-    if (!window) return;
-    namespace fs = std::filesystem;
-    std::error_code ec;
-
-    std::vector<fs::path> candidates;
-    const std::string exe_dir = executable_directory();
-    if (!exe_dir.empty()) {
-        candidates.push_back(fs::path(exe_dir) / "assets" / "icons" / "xcmusic.png");
-        candidates.push_back(fs::path(exe_dir) / ".." / "assets" / "icons" / "xcmusic.png");
-    }
-    candidates.push_back(fs::path("assets") / "icons" / "xcmusic.png");
-
-    for (const auto& candidate : candidates) {
-        if (!fs::is_regular_file(candidate, ec) || ec) {
-            ec.clear();
-            continue;
-        }
-        int w = 0, h = 0, ch = 0;
-        unsigned char* pixels = stbi_load(candidate.string().c_str(), &w, &h, &ch, 4);
-        if (!pixels || w <= 0 || h <= 0) {
-            if (pixels) stbi_image_free(pixels);
-            continue;
-        }
-        SDL_Surface* surf = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, pixels, w * 4);
-        if (surf) {
-            SDL_SetWindowIcon(window, surf);
-            SDL_DestroySurface(surf);
-        }
-        stbi_image_free(pixels);
-        return;
-    }
-}
-
-} // namespace
-
 AppWindow::~AppWindow() {
     shutdown();
-}
-
-void SDLCALL AppWindow::on_add_files_dialog(void* userdata, const char* const* filelist, int /*filter*/) {
-    auto* self = static_cast<AppWindow*>(userdata);
-    if (!self || !filelist) return;
-    std::lock_guard<std::mutex> lock(self->pending_dialog_mutex_);
-    for (size_t i = 0; filelist[i] != nullptr; ++i) {
-        if (filelist[i][0] != '\0') {
-            self->pending_add_files_.emplace_back(filelist[i]);
-        }
-    }
-}
-
-void SDLCALL AppWindow::on_add_folder_dialog(void* userdata, const char* const* filelist, int /*filter*/) {
-    auto* self = static_cast<AppWindow*>(userdata);
-    if (!self || !filelist) return;
-    std::lock_guard<std::mutex> lock(self->pending_dialog_mutex_);
-    for (size_t i = 0; filelist[i] != nullptr; ++i) {
-        if (filelist[i][0] != '\0') {
-            self->pending_add_dirs_.emplace_back(filelist[i]);
-        }
-    }
-}
-
-void SDLCALL AppWindow::on_change_path_dialog(void* userdata, const char* const* filelist, int /*filter*/) {
-    auto* self = static_cast<AppWindow*>(userdata);
-    if (!self || !filelist || !filelist[0] || filelist[0][0] == '\0') return;
-    std::lock_guard<std::mutex> lock(self->pending_dialog_mutex_);
-    self->pending_change_path_file_ = filelist[0];
-}
-
-void AppWindow::open_add_files_dialog() {
-    static const SDL_DialogFileFilter kFilters[] = {
-        {"Audio Files", "flac;mp3;ogg;opus;wav;m4a;aac;wv;aiff;aif;mp4;oga"},
-        {"All Files",   "*"}
-    };
-    const char* default_loc = !state_.browser_current_dir.empty()
-                                  ? state_.browser_current_dir.c_str()
-                                  : nullptr;
-    SDL_ShowOpenFileDialog(on_add_files_dialog, this, window_, kFilters, 2, default_loc, true);
-}
-
-void AppWindow::open_add_folder_dialog() {
-    const char* default_loc = !state_.browser_current_dir.empty()
-                                  ? state_.browser_current_dir.c_str()
-                                  : nullptr;
-    SDL_ShowOpenFolderDialog(on_add_folder_dialog, this, window_, default_loc, true);
-}
-
-void AppWindow::open_change_path_browse_dialog() {
-    static const SDL_DialogFileFilter kFilters[] = {
-        {"Audio Files", "flac;mp3;ogg;opus;wav;m4a;aac;wv;aiff;aif;mp4;oga"},
-        {"All Files",   "*"}
-    };
-    std::string init_dir = state_.browser_current_dir;
-    if (state_.change_path_modal.new_path[0] != '\0') {
-        std::error_code ec;
-        std::filesystem::path p(state_.change_path_modal.new_path);
-        if (p.has_parent_path() && std::filesystem::is_directory(p.parent_path(), ec)) {
-            init_dir = p.parent_path().string();
-        }
-    }
-    const char* default_loc = !init_dir.empty() ? init_dir.c_str() : nullptr;
-    SDL_ShowOpenFileDialog(on_change_path_dialog, this, window_, kFilters, 2, default_loc, false);
 }
 
 void AppWindow::open_user_themes_folder() {
@@ -148,8 +25,11 @@ void AppWindow::open_user_themes_folder() {
         state_.library_status_msg = "Unable to resolve user themes directory";
         return;
     }
-    const std::string uri = build_percent_encoded_file_uri(dir);
-    SDL_OpenURL(uri.c_str());
+#ifdef _WIN32
+    open_url_or_path_utf8(dir);
+#else
+    open_url_or_path_utf8(path_to_file_uri(dir));
+#endif
     state_.library_status_msg = "Opened themes folder: " + dir;
 }
 
@@ -187,64 +67,33 @@ void AppWindow::explore_item_folder(const std::string& filepath) {
     if (filepath.empty()) return;
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path p(filepath);
-    std::string abs_path = fs::weakly_canonical(p, ec).string();
-    if (ec || abs_path.empty()) abs_path = filepath;
+    fs::path p = fs_from_utf8(filepath);
+    fs::path canon = fs::weakly_canonical(p, ec);
+    std::string abs_path = (ec || canon.empty()) ? filepath : fs_to_utf8(canon);
 
-    // 1. Prefer Freedesktop FileManager1 D-Bus ShowItems (selects/highlights exact file)
+    // 1. Prefer native desktop file manager selection (Freedesktop FileManager1 on Linux,
+    //    SHOpenFolderAndSelectItems / explorer.exe /select on Windows)
     if (xcm_mpris_show_item_in_file_manager(mpris_, abs_path.c_str())) {
         return;
     }
 
-    // 2. Fallback: open parent directory via SDL_OpenURL(file://...)
-    fs::path dir_path = fs::path(abs_path);
+    // 2. Fallback: open parent directory in OS file manager
+    fs::path dir_path = fs_from_utf8(abs_path);
     if (!fs::is_directory(dir_path, ec) && dir_path.has_parent_path()) {
         dir_path = dir_path.parent_path();
     }
-    std::string uri = build_percent_encoded_file_uri(dir_path.string());
-    SDL_OpenURL(uri.c_str());
-}
-
-SDL_HitTestResult SDLCALL AppWindow::hit_test_callback(SDL_Window* win, const SDL_Point* area, void* data) {
-    int w = 0, h = 0;
-    SDL_GetWindowSize(win, &w, &h);
-
-    const AppWindow* self = static_cast<const AppWindow*>(data);
-    const float s = self ? std::clamp(self->state_.ui_scale, 1.0f, 2.5f) : 1.0f;
-
-    const SDL_WindowFlags flags = SDL_GetWindowFlags(win);
-    const bool is_maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
-
-    if (!is_maximized) {
-        constexpr int kBorder = 5;
-        const bool left   = area->x < kBorder;
-        const bool right  = area->x >= (w - kBorder);
-        const bool top    = area->y < kBorder;
-        const bool bottom = area->y >= (h - kBorder);
-
-        if (top && left)     return SDL_HITTEST_RESIZE_TOPLEFT;
-        if (top && right)    return SDL_HITTEST_RESIZE_TOPRIGHT;
-        if (bottom && left)  return SDL_HITTEST_RESIZE_BOTTOMLEFT;
-        if (bottom && right) return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
-        if (top)             return SDL_HITTEST_RESIZE_TOP;
-        if (bottom)          return SDL_HITTEST_RESIZE_BOTTOM;
-        if (left)            return SDL_HITTEST_RESIZE_LEFT;
-        if (right)           return SDL_HITTEST_RESIZE_RIGHT;
-    }
-
-    // Top title bar: allow dragging in the center region between menu items and window controls
-    const int tb_h = static_cast<int>(std::round(26.0f * s));
-    if (area->y >= 0 && area->y < tb_h) {
-        if (area->x > static_cast<int>(290.0f * s) && area->x < (w - static_cast<int>(110.0f * s))) {
-            return SDL_HITTEST_DRAGGABLE;
-        }
-    }
-
-    return SDL_HITTEST_NORMAL;
+#ifdef _WIN32
+    open_url_or_path_utf8(fs_to_utf8(dir_path));
+#else
+    open_url_or_path_utf8(path_to_file_uri(fs_to_utf8(dir_path)));
+#endif
 }
 
 float AppWindow::compute_effective_ui_scale(float vp_w, float vp_h) const {
     switch (state_.ui_scale_mode) {
+        case 6: return 0.75f;
+        case 7: return 0.85f;
+        case 8: return 0.90f;
         case 1: return 1.00f;
         case 2: return 1.25f;
         case 3: return 1.50f;
@@ -252,211 +101,125 @@ float AppWindow::compute_effective_ui_scale(float vp_w, float vp_h) const {
         case 5: return 2.00f;
         case 0:
         default: {
-            float dpi_scale = window_ ? SDL_GetWindowDisplayScale(window_) : 1.0f;
+            float dpi_scale = backend_display_dpi_scale();
             if (dpi_scale <= 0.1f) dpi_scale = 1.0f;
-            // Also adapt when window is maximized or resized onto a high-res (1440p/4K) viewport
-            float res_scale = 1.0f;
-            if (vp_h >= 1150.0f || vp_w >= 2000.0f) {
-                res_scale = std::min(vp_w / 1480.0f, vp_h / 900.0f);
-                res_scale = std::round(res_scale * 20.0f) / 20.0f; // 5% steps
+
+            // High-DPI / High-Resolution upscale (1440p / 4K)
+            if (dpi_scale > 1.05f || vp_h >= 1150.0f || vp_w >= 2000.0f) {
+                float res_scale = 1.0f;
+                if (vp_h >= 1150.0f || vp_w >= 2000.0f) {
+                    res_scale = std::min(vp_w / 1480.0f, vp_h / 900.0f);
+                    res_scale = std::round(res_scale * 20.0f) / 20.0f;
+                }
+                return std::clamp(std::max(dpi_scale, res_scale), 1.0f, 2.25f);
             }
-            return std::clamp(std::max(dpi_scale, res_scale), 1.0f, 2.25f);
+
+            // Compact / Legacy Low-Resolution downscale (e.g. 1280x800 WXGA -> 0.85..0.90x, 1024x768 XGA -> 0.75..0.80x)
+            if (vp_w > 100.0f && vp_h > 100.0f && (vp_w < 1340.0f || vp_h < 810.0f)) {
+                float compact = std::min(vp_w / 1310.0f, vp_h / 880.0f);
+                compact = std::round(compact * 20.0f) / 20.0f; // Clean 5% steps (0.75, 0.80, 0.85, 0.90, 0.95)
+                return std::clamp(compact, 0.75f, 1.0f);
+            }
+            return 1.0f;
         }
     }
 }
 
 bool AppWindow::init(const char* title, int width, int height,
                      AudioEngine* audio_ptr,
-                     DatabaseManager* db_ptr, xcm_mpris_service_t* mpris_ptr) {
+                     DatabaseManager* db_ptr,
+                     xcm_mpris_service_t* mpris_ptr) {
     ThemeRegistry::instance().ensure_loaded();
 
     mpris_ = mpris_ptr;
     state_.init_defaults(audio_ptr, db_ptr);
     state_.mpris_service = mpris_ptr;
 
-    SDL_SetAppMetadata("xcMusic", XCMUSIC_VERSION_STRING, "xcmusic");
-    SDL_SetHint(SDL_HINT_APP_ID, "xcmusic");
-    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
-    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
-
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
-        std::fprintf(stderr, "[AppWindow] SDL_Init failed: %s\n", SDL_GetError());
+    if (!backend_init(title, width, height)) {
         return false;
     }
 
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
-    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
-    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
-    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
-
-    SDL_WindowFlags win_flags = SDL_WINDOW_OPENGL |
-                                SDL_WINDOW_RESIZABLE |
-                                SDL_WINDOW_HIGH_PIXEL_DENSITY |
-                                SDL_WINDOW_BORDERLESS;
-
-    // Request translucent framebuffer for Aero / custom glass themes; fall back gracefully if unsupported
-    window_ = SDL_CreateWindow(title, width, height, win_flags | SDL_WINDOW_TRANSPARENT);
-    if (window_) {
-        window_transparent_ = true;
-    } else {
-        window_transparent_ = false;
-        window_ = SDL_CreateWindow(title, width, height, win_flags);
-    }
-    if (!window_) {
-        std::fprintf(stderr, "[AppWindow] SDL_CreateWindow failed: %s\n", SDL_GetError());
-        return false;
-    }
-
-    SDL_SetWindowMinimumSize(window_, 980, 600);
-    SDL_SetWindowHitTest(window_, &AppWindow::hit_test_callback, this);
-    apply_window_icon_from_assets(window_);
-
-    gl_context_ = SDL_GL_CreateContext(window_);
-    if (!gl_context_) {
-        std::fprintf(stderr, "[AppWindow] SDL_GL_CreateContext failed: %s\n", SDL_GetError());
-        return false;
-    }
-
-    SDL_GL_MakeCurrent(window_, gl_context_);
-    SDL_GL_SetSwapInterval(1);
-
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = nullptr; // Keep deterministic fixed layout matching prototype
-
-    configure_multilingual_fonts(13.0f);
-    apply_imgui_theme(state_.active_theme_key, state_.theme_id, 1.0f,
-                      state_.aero_tint_preset, state_.aero_glass_opacity);
-
-    ImGui_ImplSDL3_InitForOpenGL(window_, gl_context_);
-    ImGui_ImplOpenGL3_Init("#version 330 core");
-
-    wayland_blur_.init(window_);
-    aero_glass_.init();
-
-    last_ticks_ = SDL_GetTicksNS();
     running_ = true;
     return true;
 }
 
-void AppWindow::update_cover_art_texture() {
-    if (!gl_context_ || !state_.cover_art_dirty) {
-        return;
-    }
-    state_.cover_art_dirty = false;
-
-    if (state_.cover_art_rgba.empty() || state_.cover_art_width <= 0 || state_.cover_art_height <= 0) {
-        if (cover_art_gl_tex_ != 0) {
-            GLuint tex = cover_art_gl_tex_;
-            glDeleteTextures(1, &tex);
-            cover_art_gl_tex_ = 0;
-        }
-        return;
-    }
-
-    if (cover_art_gl_tex_ == 0) {
-        GLuint tex = 0;
-        glGenTextures(1, &tex);
-        cover_art_gl_tex_ = tex;
-    }
-
-    glBindTexture(GL_TEXTURE_2D, cover_art_gl_tex_);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                 state_.cover_art_width, state_.cover_art_height,
-                 0, GL_RGBA, GL_UNSIGNED_BYTE, state_.cover_art_rgba.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
+int AppWindow::run_loop() {
+    return backend_run_loop();
 }
 
-void AppWindow::update_editor_art_texture() {
+void AppWindow::destroy_all_gpu_textures() {
+    backend_destroy_texture(cover_art_tex_);
+    backend_destroy_texture(editor_art_tex_);
+    backend_destroy_texture(viewer_art_tex_);
+    backend_destroy_texture(spectrogram_tex_);
+    spectrogram_tex_w_ = 0;
+    spectrogram_tex_h_ = 0;
+}
+
+void AppWindow::sync_gpu_textures_and_hibernation() {
+    if (!backend_) return;
+
+    // 1. Playing Track Cover Art
+    if (state_.cover_art_dirty) {
+        state_.cover_art_dirty = false;
+        if (state_.cover_art_rgba.empty() || state_.cover_art_width <= 0 || state_.cover_art_height <= 0) {
+            backend_destroy_texture(cover_art_tex_);
+        } else {
+            cover_art_tex_ = backend_upload_rgba_texture(
+                cover_art_tex_, state_.cover_art_width, state_.cover_art_height,
+                state_.cover_art_rgba.data(), false);
+            // Release CPU RGBA copy once uploaded to GPU texture (width/height stay valid for aspect ratio)
+            std::vector<uint8_t>().swap(state_.cover_art_rgba);
+        }
+    }
+
+    // 2. Metadata Editor Artwork (hibernate GPU texture immediately when modal closes)
     auto& ed = state_.metadata_editor;
-    if (!gl_context_ || !ed.art_dirty) {
-        return;
-    }
-    ed.art_dirty = false;
-
-    if (ed.art_rgba.empty() || ed.art_width <= 0 || ed.art_height <= 0) {
-        if (editor_art_gl_tex_ != 0) {
-            GLuint tex = editor_art_gl_tex_;
-            glDeleteTextures(1, &tex);
-            editor_art_gl_tex_ = 0;
+    if (!ed.is_open && editor_art_tex_ != ImTextureID_Invalid) {
+        backend_destroy_texture(editor_art_tex_);
+        std::vector<uint8_t>().swap(ed.art_rgba);
+    } else if (ed.art_dirty) {
+        ed.art_dirty = false;
+        if (ed.art_rgba.empty() || ed.art_width <= 0 || ed.art_height <= 0) {
+            backend_destroy_texture(editor_art_tex_);
+        } else {
+            editor_art_tex_ = backend_upload_rgba_texture(
+                editor_art_tex_, ed.art_width, ed.art_height, ed.art_rgba.data(), false);
+            std::vector<uint8_t>().swap(ed.art_rgba);
         }
-        return;
     }
 
-    if (editor_art_gl_tex_ == 0) {
-        GLuint tex = 0;
-        glGenTextures(1, &tex);
-        editor_art_gl_tex_ = tex;
-    }
-
-    glBindTexture(GL_TEXTURE_2D, editor_art_gl_tex_);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                 ed.art_width, ed.art_height,
-                 0, GL_RGBA, GL_UNSIGNED_BYTE, ed.art_rgba.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
-}
-
-void AppWindow::update_viewer_art_texture() {
+    // 3. Full-Resolution Album Art Viewer (hibernate GPU texture immediately when viewer closes)
     auto& vw = state_.album_art_viewer;
-    if (!gl_context_ || !vw.art_dirty) {
-        return;
+    if (!vw.is_open && viewer_art_tex_ != ImTextureID_Invalid) {
+        backend_destroy_texture(viewer_art_tex_);
+    } else if (vw.art_dirty) {
+        vw.art_dirty = false;
+        if (vw.rgba.empty() || vw.width <= 0 || vw.height <= 0) {
+            backend_destroy_texture(viewer_art_tex_);
+        } else {
+            viewer_art_tex_ = backend_upload_rgba_texture(
+                viewer_art_tex_, vw.width, vw.height, vw.rgba.data(), false);
+            // Free up to 10 MB (1600x1600x4) of CPU RAM immediately after GPU texture upload
+            std::vector<uint8_t>().swap(vw.rgba);
+        }
     }
-    vw.art_dirty = false;
 
-    if (vw.rgba.empty() || vw.width <= 0 || vw.height <= 0) {
-        if (viewer_art_gl_tex_ != 0) {
-            GLuint tex = viewer_art_gl_tex_;
-            glDeleteTextures(1, &tex);
-            viewer_art_gl_tex_ = 0;
+    // 4. Scrolling Waterfall Spectrogram (hibernate GPU texture whenever Spectrogram mode is inactive)
+    const bool spec_active = (state_.workspace_tab == WorkspaceTab::Visualizations &&
+                              state_.full_vis_mode == FullVisMode::Spectrogram);
+    if (!spec_active) {
+        if (spectrogram_tex_ != ImTextureID_Invalid) {
+            backend_destroy_texture(spectrogram_tex_);
+            spectrogram_tex_w_ = 0;
+            spectrogram_tex_h_ = 0;
         }
         return;
     }
 
-    if (viewer_art_gl_tex_ == 0) {
-        GLuint tex = 0;
-        glGenTextures(1, &tex);
-        viewer_art_gl_tex_ = tex;
-    }
-
-    glBindTexture(GL_TEXTURE_2D, viewer_art_gl_tex_);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                 vw.width, vw.height,
-                 0, GL_RGBA, GL_UNSIGNED_BYTE, vw.rgba.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
-}
-
-void AppWindow::update_spectrogram_texture() {
-    if (!gl_context_) return;
-    if (state_.workspace_tab != WorkspaceTab::Visualizations ||
-        state_.full_vis_mode != FullVisMode::Spectrogram) {
-        return;
-    }
     if (!state_.spectrogram_dirty &&
         spectrogram_last_theme_key_ == state_.active_theme_key &&
-        spectrogram_gl_tex_ != 0) {
+        spectrogram_tex_ != ImTextureID_Invalid) {
         return;
     }
     if (state_.spectrogram_history.size() != static_cast<size_t>(UiState::kSpectrogramCols * 64)) {
@@ -471,44 +234,35 @@ void AppWindow::update_spectrogram_texture() {
 
     constexpr int kW = UiState::kSpectrogramCols;
     constexpr int kH = 64;
-    static std::vector<uint32_t> rgba_buf(static_cast<size_t>(kW * kH), 0u);
+    std::vector<uint32_t> rgba_buf(static_cast<size_t>(kW * kH), 0u);
 
     for (int x = 0; x < kW; ++x) {
         const int hist_col = (state_.spectrogram_write_col + x) % kW;
         const float* col_ptr = &state_.spectrogram_history[static_cast<size_t>(hist_col) * kH];
         for (int y = 0; y < kH; ++y) {
-            const int band = (kH - 1) - y; // Row 0 = highest frequency (top), row 63 = lowest (bottom)
+            const int band = (kH - 1) - y;
             rgba_buf[static_cast<size_t>(y * kW + x)] =
                 spectrogram_heatmap_color(col_ptr[band], pal);
         }
     }
 
-    if (spectrogram_gl_tex_ == 0) {
-        GLuint tex = 0;
-        glGenTextures(1, &tex);
-        spectrogram_gl_tex_ = tex;
-        glBindTexture(GL_TEXTURE_2D, spectrogram_gl_tex_);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kW, kH, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba_buf.data());
-    } else {
-        glBindTexture(GL_TEXTURE_2D, spectrogram_gl_tex_);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, rgba_buf.data());
-    }
-    glBindTexture(GL_TEXTURE_2D, 0);
+    const bool can_sub_update = (spectrogram_tex_ != ImTextureID_Invalid &&
+                                 spectrogram_tex_w_ == kW && spectrogram_tex_h_ == kH);
+    spectrogram_tex_ = backend_upload_rgba_texture(
+        spectrogram_tex_, kW, kH, reinterpret_cast<const uint8_t*>(rgba_buf.data()), can_sub_update);
+    spectrogram_tex_w_ = kW;
+    spectrogram_tex_h_ = kH;
 }
 
 void AppWindow::request_window_close_or_tray() {
     if (state_.close_to_tray) {
         window_hidden_to_tray_ = true;
-        if (window_) {
-            SDL_HideWindow(window_);
+        backend_set_window_visible(false);
+        if (state_.audio_engine) {
+            state_.audio_engine->set_visualizer_active(false);
         }
         state_.save_session_to_db();
+        release_unused_process_memory();
     } else {
         running_ = false;
     }
@@ -516,10 +270,10 @@ void AppWindow::request_window_close_or_tray() {
 
 void AppWindow::restore_from_tray() {
     window_hidden_to_tray_ = false;
-    if (window_) {
-        SDL_ShowWindow(window_);
-        SDL_RaiseWindow(window_);
+    if (state_.audio_engine) {
+        state_.audio_engine->set_visualizer_active(true);
     }
+    backend_set_window_visible(true);
 }
 
 void AppWindow::process_mpris_and_tray() {
@@ -614,45 +368,6 @@ void AppWindow::process_mpris_and_tray() {
     }
 
     xcm_mpris_update_state(mpris_, &mstate);
-}
-
-int AppWindow::run_loop() {
-    while (running_) {
-        SDL_Event event{};
-        while (SDL_PollEvent(&event)) {
-            if (!window_hidden_to_tray_) {
-                ImGui_ImplSDL3_ProcessEvent(&event);
-            }
-            if (event.type == SDL_EVENT_QUIT) {
-                running_ = false;
-            } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                       event.window.windowID == SDL_GetWindowID(window_)) {
-                request_window_close_or_tray();
-            }
-        }
-
-        uint64_t now_ns = SDL_GetTicksNS();
-        double dt_sec = static_cast<double>(now_ns - last_ticks_) / 1e9;
-        last_ticks_ = now_ns;
-        if (dt_sec <= 0.0 || dt_sec > 0.25) {
-            dt_sec = 1.0 / 60.0;
-        }
-
-        drain_pending_dialogs();
-        state_.tick(dt_sec);
-        process_mpris_and_tray();
-
-        if (!window_hidden_to_tray_) {
-            update_cover_art_texture();
-            update_editor_art_texture();
-            update_viewer_art_texture();
-            update_spectrogram_texture();
-            render_frame(dt_sec);
-        } else {
-            SDL_Delay(16);
-        }
-    }
-    return 0;
 }
 
 void AppWindow::handle_keyboard_shortcuts() {
@@ -753,28 +468,38 @@ void AppWindow::handle_keyboard_shortcuts() {
     }
 }
 
-void AppWindow::render_frame(double /*dt_sec*/) {
-    int win_w = 1360, win_h = 820;
-    if (window_) {
-        SDL_GetWindowSize(window_, &win_w, &win_h);
-    }
-    state_.ui_scale = compute_effective_ui_scale(static_cast<float>(win_w), static_cast<float>(win_h));
-
-    const ThemeDefinition& theme_def = ThemeRegistry::instance().resolve(state_.active_theme_key, state_.theme_id);
-    apply_imgui_theme(theme_def, state_.ui_scale, state_.aero_tint_preset, state_.aero_glass_opacity);
-    ThemePalette pal = resolve_theme_palette(theme_def, state_.aero_tint_preset, state_.aero_glass_opacity);
-
-    // Toggle Wayland compositor backdrop blur (ext_background_effect_v1 / org_kde_kwin_blur)
-    // and opaque region seamlessly whenever switching to/from translucent glass themes
-    wayland_blur_.update(pal.translucent_window && pal.compositor_blur, win_w, win_h);
-
-    ImGui_ImplOpenGL3_NewFrame();
-    ImGui_ImplSDL3_NewFrame();
-    ImGui::NewFrame();
-
+void AppWindow::build_ui_frame(const ThemePalette& pal) {
     handle_keyboard_shortcuts();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
+
+#ifdef _WIN32
+    // When running Windows 7 Aero Glass without OS DWM blur (e.g. Classic/Basic theme or VM),
+    // render a lightweight zero-FBO frosted Aero gradient + optional subtle cover-art wash.
+    if (pal.translucent_window && !wayland_blur_.has_compositor_blur()) {
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        const float op = std::clamp(pal.glass_opacity, 0.25f, 0.90f);
+        auto col_u32 = [](float r, float g, float b, float a) -> ImU32 {
+            return ImGui::ColorConvertFloat4ToU32(ImVec4(
+                std::clamp(r, 0.0f, 1.0f),
+                std::clamp(g, 0.0f, 1.0f),
+                std::clamp(b, 0.0f, 1.0f),
+                std::clamp(a, 0.0f, 1.0f)));
+        };
+        const ImU32 c_top = col_u32(pal.tint_r * 0.58f + 0.14f, pal.tint_g * 0.66f + 0.18f, pal.tint_b * 0.76f + 0.22f, 1.0f);
+        const ImU32 c_bot = col_u32(pal.tint_r * 0.34f + 0.06f, pal.tint_g * 0.42f + 0.09f, pal.tint_b * 0.52f + 0.14f, 1.0f);
+        bg->AddRectFilledMultiColor(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y),
+                                    c_top, c_top, c_bot, c_bot);
+        if (pal.ambient_cover_refraction && cover_art_tex_ != ImTextureID_Invalid) {
+            bg->AddImage(cover_art_tex_,
+                         vp->Pos,
+                         ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y),
+                         ImVec2(0.15f, 0.15f), ImVec2(0.85f, 0.85f),
+                         IM_COL32(255, 255, 255, static_cast<int>(std::round(op * 42.0f))));
+        }
+    }
+#endif
+
     ImGui::SetNextWindowPos(vp->Pos);
     ImGui::SetNextWindowSize(vp->Size);
 
@@ -795,19 +520,13 @@ void AppWindow::render_frame(double /*dt_sec*/) {
         const float tb_h    = std::round(26.0f * s);
         const float deck_h  = std::round(155.0f * s);
 
-        // 1. WINDOW TITLE & MENU BAR
         render_title_bar(total_w, pal);
-
-        // 2. TOP DECK: MAIN PLAYER & MONITORING SHELL
         render_top_deck(total_w, pal);
 
-        // 3. MAIN WORKSPACE: LEFT WORKSPACE + RIGHT DOCKED PLAYLIST EDITOR
         const float workspace_h = std::max(100.0f, total_h - tb_h - deck_h);
         render_workspace(total_w, workspace_h, pal);
-
         render_modals(pal);
 
-        // Outer window frame border: Aero double-bevel glass rim vs 2px solid pro-audio frame
         ImDrawList* fg = ImGui::GetForegroundDrawList();
         if (pal.double_bevel) {
             draw_aero_glass_bevel(fg, vp->Pos, ImVec2(vp->Pos.x + total_w, vp->Pos.y + total_h),
@@ -818,82 +537,21 @@ void AppWindow::render_frame(double /*dt_sec*/) {
         }
     }
     ImGui::End();
-
     ImGui::PopStyleVar(2);
 
-    ImGui::Render();
-    int fb_w = 0, fb_h = 0;
-    SDL_GetWindowSizeInPixels(window_, &fb_w, &fb_h);
-    glViewport(0, 0, fb_w, fb_h);
-
-    if (pal.translucent_window) {
-        // Translucent Wayland/OpenGL premultiplied-alpha composite + optional Kawase frosted glass sheen
-        if (pal.kawase_blur && aero_glass_.is_ready()) {
-            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-            aero_glass_.render_backdrop_rgb(
-                fb_w, fb_h,
-                pal.tint_r, pal.tint_g, pal.tint_b,
-                pal.glass_opacity,
-                wayland_blur_.has_compositor_blur(),
-                cover_art_gl_tex_,
-                pal.ambient_cover_refraction,
-                static_cast<float>(state_.anim_time_sec));
-        } else {
-            const float a = std::clamp(pal.glass_opacity * 0.65f, 0.18f, 0.85f);
-            glClearColor(pal.tint_r * a, pal.tint_g * a, pal.tint_b * a, a);
-            glClear(GL_COLOR_BUFFER_BIT);
-        }
-    } else {
-        // Solid opaque framebuffer clear for non-glass themes (zero desktop bleed-through)
-        ImVec4 clear_col = ImGui::ColorConvertU32ToFloat4(pal.bg_main);
-        glClearColor(clear_col.x, clear_col.y, clear_col.z, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-    }
-
-    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-    SDL_GL_SwapWindow(window_);
+    any_popup_open_ = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
 }
 
 void AppWindow::shutdown() {
+    desktop_detach_main_window(mpris_);
+    mpris_ = nullptr;
+    state_.mpris_service = nullptr;
+
     state_.stop_background_workers();
-    if (window_ || gl_context_) {
+    if (backend_) {
         state_.save_session_to_db(true);
     }
-    if (gl_context_) {
-        if (cover_art_gl_tex_ != 0) {
-            GLuint tex = cover_art_gl_tex_;
-            glDeleteTextures(1, &tex);
-            cover_art_gl_tex_ = 0;
-        }
-        if (editor_art_gl_tex_ != 0) {
-            GLuint tex = editor_art_gl_tex_;
-            glDeleteTextures(1, &tex);
-            editor_art_gl_tex_ = 0;
-        }
-        if (viewer_art_gl_tex_ != 0) {
-            GLuint tex = viewer_art_gl_tex_;
-            glDeleteTextures(1, &tex);
-            viewer_art_gl_tex_ = 0;
-        }
-        if (spectrogram_gl_tex_ != 0) {
-            GLuint tex = spectrogram_gl_tex_;
-            glDeleteTextures(1, &tex);
-            spectrogram_gl_tex_ = 0;
-        }
-        aero_glass_.shutdown();
-        ImGui_ImplOpenGL3_Shutdown();
-        ImGui_ImplSDL3_Shutdown();
-        ImGui::DestroyContext();
-        SDL_GL_DestroyContext(gl_context_);
-        gl_context_ = nullptr;
-    }
-    wayland_blur_.shutdown();
-    if (window_) {
-        SDL_DestroyWindow(window_);
-        window_ = nullptr;
-        SDL_Quit();
-    }
+    backend_shutdown();
 }
 
 } // namespace xcm

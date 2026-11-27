@@ -1134,6 +1134,28 @@ int run_suite_autodj() {
                 std::fprintf(stderr, "[FAIL] Phase 16 autodj_allow_fx_transitions persistence failed.\n");
                 return 1;
             }
+
+            // Verify lazy AutoDjMixer heavy DSP allocation & automatic hibernation
+            xcm::AutoDjMixer lazy_mix;
+            if (!lazy_mix.init(44100.0f) || lazy_mix.is_heavy_dsp_allocated()) {
+                std::fprintf(stderr, "[FAIL] AutoDjMixer allocated heavy DSP eagerly during init().\n");
+                return 1;
+            }
+            xcm::TrackDecoder dec_dummy;
+            TransitionCommand hib_cmd{};
+            hib_cmd.template_id  = TRANS_T1_PHRASE_BLEND_BASS_SWAP;
+            hib_cmd.overlap_bars = 4;
+            lazy_mix.schedule_transition(hib_cmd, dec_dummy, false);
+            if (!lazy_mix.is_heavy_dsp_allocated()) {
+                std::fprintf(stderr, "[FAIL] AutoDjMixer failed to allocate heavy DSP on schedule_transition().\n");
+                return 1;
+            }
+            lazy_mix.hibernate_heavy_dsp();
+            if (lazy_mix.is_heavy_dsp_allocated()) {
+                std::fprintf(stderr, "[FAIL] AutoDjMixer failed to hibernate heavy DSP.\n");
+                return 1;
+            }
+            lazy_mix.shutdown();
         }
     }
     std::printf("  [OK] Phase 16 AutoDJ (MIR v5, v4 Compat, M/S Carve, Freeverb, Brake/Backspin, Riser, Chop, T1-T10 Matrix & FX Gating)\n");

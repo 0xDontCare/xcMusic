@@ -1,16 +1,40 @@
 #include "ui/theme.hpp"
 #include "ui/aero_glass.hpp"
 #include "core/app_paths.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <imgui_freetype.h>
+#include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WINVER
+#define WINVER 0x0601
+#endif
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shlobj.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #ifdef XCMUSIC_HAS_FONTCONFIG
 #include <fontconfig/fontconfig.h>
@@ -265,7 +289,7 @@ bool is_supported_font_file(const std::filesystem::path& p) {
     if (!std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) {
         return false;
     }
-    std::string ext = p.extension().string();
+    std::string ext = fs_to_utf8(p.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return (ext == ".ttf" || ext == ".otf" || ext == ".ttc");
@@ -273,8 +297,8 @@ bool is_supported_font_file(const std::filesystem::path& p) {
 
 std::string font_dedup_key(const std::string& path, int index) {
     std::error_code ec;
-    auto canon = std::filesystem::weakly_canonical(path, ec);
-    const std::string base = ec ? path : canon.string();
+    auto canon = std::filesystem::weakly_canonical(fs_from_utf8(path), ec);
+    const std::string base = ec ? path : fs_to_utf8(canon);
     return base + "#" + std::to_string(std::max(0, index));
 }
 
@@ -364,7 +388,7 @@ const DiscoveredFontPlan& get_discovered_font_plan() {
         std::unordered_set<std::string> seen_keys;
 
         auto try_set_primary = [&](const std::string& p, int idx = 0) -> bool {
-            if (plan.has_primary || !is_supported_font_file(p)) return false;
+            if (plan.has_primary || !is_supported_font_file(fs_from_utf8(p))) return false;
             plan.has_primary        = true;
             plan.primary.path       = p;
             plan.primary.font_index = std::max(0, idx);
@@ -373,33 +397,85 @@ const DiscoveredFontPlan& get_discovered_font_plan() {
         };
 
         auto try_add_fallback = [&](const std::string& p, int idx = 0) {
-            if (!is_supported_font_file(p)) return;
+            if (!is_supported_font_file(fs_from_utf8(p))) return;
             const std::string key = font_dedup_key(p, idx);
             if (!seen_keys.insert(key).second) return;
             plan.fallbacks.push_back(DiscoveredFontEntry{p, std::max(0, idx)});
         };
 
         // 1. Check bundled assets/fonts/ in CWD and executable directory first
-        const std::filesystem::path exe_dir = executable_directory();
+        const std::filesystem::path exe_dir = fs_from_utf8(executable_directory());
         const std::filesystem::path bundled_primaries[] = {
-            std::filesystem::path("assets/fonts/primary.ttf"),
-            std::filesystem::path("assets/fonts/primary.otf"),
+            fs_from_utf8("assets/fonts/primary.ttf"),
+            fs_from_utf8("assets/fonts/primary.otf"),
             exe_dir / "assets/fonts/primary.ttf",
             exe_dir / "assets/fonts/primary.otf"
         };
         for (const auto& bp : bundled_primaries) {
-            if (try_set_primary(bp.string(), 0)) break;
+            if (try_set_primary(fs_to_utf8(bp), 0)) break;
         }
 
         const std::filesystem::path bundled_fallbacks[] = {
-            std::filesystem::path("assets/fonts/fallback.ttf"),
-            std::filesystem::path("assets/fonts/fallback.ttc"),
+            fs_from_utf8("assets/fonts/fallback.ttf"),
+            fs_from_utf8("assets/fonts/fallback.ttc"),
             exe_dir / "assets/fonts/fallback.ttf",
             exe_dir / "assets/fonts/fallback.ttc"
         };
         for (const auto& bf : bundled_fallbacks) {
-            try_add_fallback(bf.string(), 0);
+            try_add_fallback(fs_to_utf8(bf), 0);
         }
+
+#ifdef _WIN32
+        // 2a. Windows 7+ native system font discovery (%WINDIR%\Fonts)
+        std::filesystem::path win_fonts;
+        PWSTR known_fonts = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Fonts, 0, nullptr, &known_fonts)) && known_fonts) {
+            win_fonts = std::filesystem::path(known_fonts);
+            CoTaskMemFree(known_fonts);
+        } else if (const wchar_t* windir = _wgetenv(L"WINDIR"); windir && windir[0] != L'\0') {
+            win_fonts = std::filesystem::path(windir) / L"Fonts";
+        } else {
+            win_fonts = std::filesystem::path(L"C:\\Windows\\Fonts");
+        }
+
+        if (!plan.has_primary) {
+            static const char* kWinPrimaryMono[] = {
+                "consola.ttf", // Consolas (Latin, Latin-Ext, Cyrillic, Greek)
+                "lucon.ttf",   // Lucida Console
+                "cour.ttf"     // Courier New
+            };
+            for (const char* fn : kWinPrimaryMono) {
+                if (try_set_primary(fs_to_utf8(win_fonts / fn), 0)) break;
+            }
+        }
+
+        struct WinFallbackGroup {
+            const char* candidates[3];
+            int         face_index;
+        };
+        // Pick strictly the FIRST available font per script group so redundant multi-megabyte
+        // CJK collections (e.g. meiryo.ttc + msgothic.ttc, msyh.ttf + simsun.ttc, malgun.ttf + gulim.ttc)
+        // are never opened simultaneously.
+        static const WinFallbackGroup kWinScriptGroups[] = {
+            {{"segoeui.ttf",  "arial.ttf",    nullptr}, 0}, // Latin-Ext, Cyrillic, Greek, Arabic, Hebrew
+            {{"seguisym.ttf", nullptr,        nullptr}, 0}, // Musical / UI symbols
+            {{"meiryo.ttc",   "msgothic.ttc", nullptr}, 0}, // Japanese (Katakana, Hiragana, Kanji)
+            {{"msyh.ttc",     "msyh.ttf",     "simsun.ttc"}, 0}, // Chinese / CJK Unified Ideographs
+            {{"malgun.ttf",   "gulim.ttc",    nullptr}, 0}, // Korean Hangul
+            {{"tahoma.ttf",   nullptr,        nullptr}, 0}, // Thai / RTL fallback
+            {{"mangal.ttf",   nullptr,        nullptr}, 0}  // Devanagari
+        };
+        for (const auto& grp : kWinScriptGroups) {
+            for (const char* fn : grp.candidates) {
+                if (!fn) break;
+                const std::filesystem::path cand = win_fonts / fn;
+                if (is_supported_font_file(cand)) {
+                    try_add_fallback(fs_to_utf8(cand), grp.face_index);
+                    break;
+                }
+            }
+        }
+#endif
 
 #ifdef XCMUSIC_HAS_FONTCONFIG
         // 2. Distro-agnostic system font discovery via Fontconfig
@@ -494,6 +570,101 @@ const DiscoveredFontPlan& get_discovered_font_plan() {
     return kPlan;
 }
 
+struct MappedFontView {
+    const void* data = nullptr;
+    size_t      size = 0;
+};
+
+// Maps system TTF/OTF/TTC files into read-only OS file-backed virtual memory instead of
+// malloc-copying 40-80 MB of CJK font collections into private heap (FontDataOwnedByAtlas=false).
+class MappedFontCache {
+public:
+    static MappedFontCache& instance() {
+        static MappedFontCache cache;
+        return cache;
+    }
+
+    MappedFontView get_or_map(const std::string& utf8_path) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        auto it = views_.find(utf8_path);
+        if (it != views_.end()) {
+            return it->second;
+        }
+
+        MappedFontView out{};
+#ifdef _WIN32
+        const std::wstring wpath = utf8_to_wide(utf8_path);
+        if (!wpath.empty()) {
+            HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER fsz{};
+                if (GetFileSizeEx(hf, &fsz) && fsz.QuadPart > 64 && fsz.QuadPart < 256LL * 1024 * 1024) {
+                    HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                    if (hm) {
+                        const void* ptr = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+                        if (ptr) {
+                            out.data = ptr;
+                            out.size = static_cast<size_t>(fsz.QuadPart);
+                        }
+                        CloseHandle(hm);
+                    }
+                }
+                CloseHandle(hf);
+            }
+        }
+#else
+        int fd = ::open(utf8_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) == 0 && st.st_size > 64 && st.st_size < 256LL * 1024 * 1024) {
+                void* ptr = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+                if (ptr != MAP_FAILED && ptr != nullptr) {
+                    out.data = ptr;
+                    out.size = static_cast<size_t>(st.st_size);
+                }
+            }
+            ::close(fd);
+        }
+#endif
+        if (out.data && out.size > 0) {
+            views_[utf8_path] = out;
+        }
+        return out;
+    }
+
+    ~MappedFontCache() {
+        for (const auto& kv : views_) {
+            if (!kv.second.data) continue;
+#ifdef _WIN32
+            UnmapViewOfFile(kv.second.data);
+#else
+            ::munmap(const_cast<void*>(kv.second.data), kv.second.size);
+#endif
+        }
+    }
+
+private:
+    std::mutex                                      mtx_;
+    std::unordered_map<std::string, MappedFontView> views_;
+};
+
+ImFont* add_mapped_or_file_font(ImFontAtlas* atlas,
+                                const std::string& utf8_path,
+                                float size_px,
+                                ImFontConfig& cfg) {
+    MappedFontView mv = MappedFontCache::instance().get_or_map(utf8_path);
+    if (mv.data && mv.size > 0 && mv.size <= static_cast<size_t>(INT32_MAX)) {
+        cfg.FontDataOwnedByAtlas = false;
+        return atlas->AddFontFromMemoryTTF(const_cast<void*>(mv.data),
+                                           static_cast<int>(mv.size),
+                                           size_px,
+                                           &cfg);
+    }
+    return atlas->AddFontFromFileTTF(utf8_path.c_str(), size_px, &cfg);
+}
+
 } // namespace
 
 bool configure_multilingual_fonts(float base_size_px) {
@@ -508,7 +679,7 @@ bool configure_multilingual_fonts(float base_size_px) {
         cfg.FontNo      = static_cast<ImU32>(plan.primary.font_index);
         cfg.OversampleH = 2;
         cfg.OversampleV = 1;
-        base_font = io.Fonts->AddFontFromFileTTF(plan.primary.path.c_str(), base_size_px, &cfg);
+        base_font = add_mapped_or_file_font(io.Fonts, plan.primary.path, base_size_px, cfg);
     }
 
     if (!base_font) {
@@ -521,7 +692,7 @@ bool configure_multilingual_fonts(float base_size_px) {
         merge_cfg.FontNo      = static_cast<ImU32>(fb.font_index);
         merge_cfg.OversampleH = 1;
         merge_cfg.OversampleV = 1;
-        io.Fonts->AddFontFromFileTTF(fb.path.c_str(), base_size_px, &merge_cfg);
+        add_mapped_or_file_font(io.Fonts, fb.path, base_size_px, merge_cfg);
     }
 
     return base_font != nullptr;
@@ -1223,14 +1394,38 @@ void draw_full_visualizer_studio(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
 void draw_album_art_box(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
                         const UiTrack* track, const ThemePalette& pal,
                         double anim_time, bool is_playing,
-                        ImTextureID cover_tex) {
+                        ImTextureID cover_tex,
+                        int tex_width,
+                        int tex_height) {
     dl->AddRectFilled(p_min, p_max, pal.bg_recessed);
     draw_dashed_rect(dl, p_min, p_max, pal.border_dashed);
 
     if (cover_tex != ImTextureID_Invalid) {
-        dl->AddImage(cover_tex,
-                     ImVec2(p_min.x + 2.0f, p_min.y + 2.0f),
-                     ImVec2(p_max.x - 2.0f, p_max.y - 2.0f));
+        const ImVec2 dst_min(p_min.x + 2.0f, p_min.y + 2.0f);
+        const ImVec2 dst_max(p_max.x - 2.0f, p_max.y - 2.0f);
+        const float box_w = std::max(1.0f, dst_max.x - dst_min.x);
+        const float box_h = std::max(1.0f, dst_max.y - dst_min.y);
+
+        // Center-crop excess on non-square artwork so wide (16:9 / 4:3) or tall covers
+        // fill the square preview without stretching (clicking still opens full uncropped viewer).
+        ImVec2 uv0(0.0f, 0.0f);
+        ImVec2 uv1(1.0f, 1.0f);
+        if (tex_width > 0 && tex_height > 0) {
+            const float img_aspect = static_cast<float>(tex_width) / static_cast<float>(tex_height);
+            const float box_aspect = box_w / box_h;
+            if (img_aspect > box_aspect * 1.01f) {
+                const float keep_u = box_aspect / img_aspect;
+                const float margin = 0.5f * (1.0f - keep_u);
+                uv0.x = margin;
+                uv1.x = 1.0f - margin;
+            } else if (box_aspect > img_aspect * 1.01f) {
+                const float keep_v = img_aspect / box_aspect;
+                const float margin = 0.5f * (1.0f - keep_v);
+                uv0.y = margin;
+                uv1.y = 1.0f - margin;
+            }
+        }
+        dl->AddImage(cover_tex, dst_min, dst_max, uv0, uv1);
         return;
     }
 

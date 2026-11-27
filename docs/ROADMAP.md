@@ -325,16 +325,16 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 The following tracks run on **independent parallel branches** branched off `develop` (post-Phase 14) so mainline Linux stability is never disrupted.
 
 ### Track W (`feat/win7-port`): Windows 7 SP1 x64 Native Port
-- [ ] **Milestone W1 — Platform Abstraction Layer & Win7 Feasibility Spike (`src/platform/`)**:
-  - [ ] Extract Linux/POSIX specifics (~6 files) behind clean `src/platform/` interfaces: `platform_paths` (XDG vs `%APPDATA%`/`%LOCALAPPDATA%`, executable path), `platform_desktop` (MPRIS2/SNI/FileManager1 vs Win32 `Shell_NotifyIconW` tray, `WM_APPCOMMAND`/global media hotkeys, `ITaskbarList3` thumbnail buttons, `explorer.exe /select,`), `platform_glass` (Wayland blur vs Win7 native DWM `DwmEnableBlurBehindWindow`), and `platform_fonts` (`%WINDIR%\Fonts` vs Linux).
-  - [ ] Validate cross-compilation toolchain (`MinGW-w64` / `LLVM-MinGW` targeting `_WIN32_WINNT=0x0601`, avoiding Win8+/10+ `WaitOnAddress`/UCRT regressions) and OpenGL 3.3 Core function loading (`glad`) inside a real **Windows 7 SP1 x64 VM** (plus Wine `win7` prefix for automated smoke tests).
-  - [ ] Explicitly verify **SDL3** runtime compatibility on Windows 7 SP1 (upstream SDL3 targets Windows 10+); if Win8+/10+ imports block Win7 startup, introduce a thin window/input backend adapter (Win7-patched SDL3 or SDL2/native Win32+WGL backend) isolating UI/DSP from windowing.
-- [ ] **Milestone W2 — UTF-16 File I/O, Windows Audio/DSP & Native DWM Aero Glass**:
-  - [ ] Build/vendor x64 Windows dependencies (`SQLite3`, `TagLib`, `libvorbis`/`opusfile`, `FreeType2`, `RubberBand`, `FFTW3f`, `xxHash`, `glad`) and wire `miniaudio` WASAPI / DirectSound / WinMM backend selector.
-  - [ ] Wrap all file opens in UTF-8 $\leftrightarrow$ UTF-16 (`_wfopen` / `TagLib::FileName(const wchar_t*)` / `ov_open_callbacks` / `op_open_callbacks`) since Windows 7 does not support UTF-8 process manifests.
-  - [ ] Connect `windows7_aero.theme` to authentic Win7 DWM Aero Glass (`DwmEnableBlurBehindWindow` / `DwmExtendFrameIntoClientArea`).
-- [ ] **Milestone W3 — Windows 7 Portable Packaging (`scripts/package_win7.sh`)**:
-  - [ ] Produce a self-contained `xcMusic-<version>-win7-x64.zip` release verified on Windows 7 SP1 x64 across audio playback, ReplayGain 2.0, AutoDJ `T1`–`T10`, and Aero Glass.
+- [x] **Milestone W1 — Platform Abstraction Layer & Native Win32 / Direct3D 9 Windowing (`src/platform/`, `src/ui/`)**:
+  - [x] Extract Linux/POSIX specifics behind clean `SDL3`-free `src/platform/` interfaces: `platform_paths` (XDG vs `%APPDATA%`/`%LOCALAPPDATA%`, executable path), `platform_desktop` (MPRIS2/SNI/FileManager1 vs Win32 `Shell_NotifyIconW` tray, `WM_APPCOMMAND`/global media hotkeys, `ITaskbarList3` thumbnail buttons, `SHOpenFolderAndSelectItems`), `platform_glass` (Wayland blur vs Win7 native DWM `DwmEnableBlurBehindWindow`), and `platform_fs` (UTF-8 $\leftrightarrow$ UTF-16, logical drives, OS heap compaction).
+  - [x] Implement dedicated dual-OS windowing/rendering backends (`app_window_sdl_gl.cpp` on Linux/Wayland with `SDL3` + OpenGL 3.3 Core / 2.1 fallback; `app_window_win32.cpp` + `imgui_dx11_win7.cpp` on Windows 7+ with native Win32 `HWND`, **Direct3D 9 HAL** primary hardware renderer, runtime-loaded Windows 7 **Direct3D 11 WARP** fallback for driverless VMs, native Win32 file/folder dialogs, and zero `SDL3` / OpenGL dependency on Windows).
+  - [x] Support legacy compact resolutions (`1024×768` XGA / `1280×800` WXGA) via sub-100% UI scale modes (`75%`, `85%`, `90%` + automatic compact scaling), dynamic titlebar drag-exclusion hit-testing, center-cropped `1:1` album art previews, OS memory-mapped font loading (`0 MB` private font heap), streaming MIR Mid/Side decoding, and dynamic subsystem/GPU texture hibernation.
+- [x] **Milestone W2 — UTF-16 File I/O, Windows Audio/DSP & Native DWM Aero Glass**:
+  - [x] Build/vendor x64 Windows dependencies (`SQLite3`, `TagLib`, `libvorbis`/`opusfile`, `FreeType2`, static `RubberBand`, `FFTW3f`, header-only `xxHash`) and wire `miniaudio` WASAPI / DirectSound / WinMM backend selector.
+  - [x] Wrap all file opens in UTF-8 $\leftrightarrow$ UTF-16 (`_wfopen` / `TagLib::FileRef(const wchar_t*)` / `ov_open_callbacks` / `op_open_callbacks` / `ma_decoder_init_file_w`) since Windows 7 does not support UTF-8 process manifests.
+  - [x] Connect `windows7_aero.theme` to authentic Win7 DWM Aero Glass (`DwmIsCompositionEnabled` / `DwmEnableBlurBehindWindow` via runtime-loaded `dwmapi.dll` with zero-FBO Aero gradient fallback when DWM composition is disabled).
+- [x] **Milestone W3 — Windows 7 Portable Packaging (`scripts/package_win7.sh`)**:
+  - [x] Produce a self-contained `xcMusic-<version>-win7-x64.zip` release verified on Windows 7 SP1 x64 across audio playback (`WASAPI`/`DirectSound`/`WinMM`), ReplayGain 2.0, AutoDJ `T1`–`T10`, multi-script UTF-16 I/O, Win32 tray/`ITaskbarList3`, compact `1024×768` XGA layout, and native Win32 + Direct3D rendering.
 
 ### Track N1 (`feat/lan-mesh`): LAN Library Federation & Hybrid Local/Streamed Mixing
 - [ ] **Milestone N1.1 — Peer Discovery, Pairing & Catalog/MIR Sync (`src/net/`)**:
@@ -364,6 +364,6 @@ The following tracks run on **independent parallel branches** branched off `deve
 | **`v0.8.1`** *(Released)* | Phase 15 | Relational Numeric Search (`<`, `<=`, `>`, `>=` across all numeric fields) & Click-to-Enlarge High-Res Album Art Viewer | `main` |
 | **`v0.9.0`** *(Released)* | Phase 16 | AutoDJ MIR `v5` (`side_mid_ratio`, `onset_density`) & Expanded Classical DSP Strategies (`T5`–`T10`) + Mood/FX Gating | `main` |
 | **`v1.0.0`** *(Released)* | Phase 17 | Self-Contained Portable Linux `.tar.gz` Packaging Script (`$ORIGIN/lib`, `themes/`, Desktop Launcher) & Production Release | `main` |
-| **Track W** | Parallel | Windows 7 SP1 x64 Port (`src/platform/` Abstraction, Win7 DWM Aero Glass, UTF-16 I/O, MinGW-w64 Portable Zip) | `feat/win7-port` |
+| **Track W** *(Completed on branch)* | Parallel | Windows 7 SP1 x64 Port (`src/platform/` Abstraction, Native Win32 + Direct3D 9 / D3D11 WARP, Win7 DWM Aero Glass, Compact XGA Scaling, UTF-16 I/O, Portable Zip) | `feat/win7-port` |
 | **Track N1** | Parallel | LAN Library Federation, Peer MIR Sync & RT-Safe Hybrid Local/Streamed AutoDJ Mixing | `feat/lan-mesh` |
 | **Track N2** | Parallel | Self-Hosted WAN Gateway (`/xcmusic/v1/*` + OpenSubsonic Compat + Opus Transcoding) & Android Companion App | `feat/wan-gateway` |

@@ -150,9 +150,9 @@ int compare_tracks_by_col(const UiTrack& a, const UiTrack& b, int col_id) {
 }
 
 void populate_derived_path_fields(UiTrack& t) {
-    std::filesystem::path p(t.filepath);
-    t.filename = p.filename().string();
-    std::string ext = p.extension().string();
+    const std::filesystem::path p = fs_from_utf8(t.filepath);
+    t.filename = fs_to_utf8(p.filename());
+    std::string ext = fs_to_utf8(p.extension());
     for (char& c : ext) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
@@ -177,8 +177,8 @@ UiTrack make_placeholder_ephemeral_track(const std::string& filepath) {
     t.in_library = false;
     t.filepath   = filepath;
     populate_derived_path_fields(t);
-    std::filesystem::path p(filepath);
-    t.title  = p.stem().string();
+    const std::filesystem::path p = fs_from_utf8(filepath);
+    t.title  = fs_to_utf8(p.stem());
     if (t.title.empty()) t.title = t.filename.empty() ? filepath : t.filename;
     t.artist = "(Missing File)";
     t.album  = "";
@@ -561,11 +561,10 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
         }
     }
 
-    const char* home_env = std::getenv("HOME");
-    std::string default_music_dir = home_env ? (std::string(home_env) + "/Music") : ".";
+    std::string default_music_dir = default_user_music_directory();
     std::error_code ec;
-    if (!std::filesystem::exists(default_music_dir, ec)) {
-        default_music_dir = std::filesystem::current_path(ec).string();
+    if (!std::filesystem::exists(fs_from_utf8(default_music_dir), ec)) {
+        default_music_dir = fs_to_utf8(std::filesystem::current_path(ec));
     }
     std::snprintf(new_folder_input, sizeof(new_folder_input), "%s", default_music_dir.c_str());
 
@@ -651,7 +650,7 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
         }
 
         // If no watched folders exist yet and ~/Music exists, register it automatically
-        if (watched_folders.empty() && std::filesystem::is_directory(default_music_dir, ec)) {
+        if (watched_folders.empty() && std::filesystem::is_directory(fs_from_utf8(default_music_dir), ec)) {
             db_manager->add_library_folder(default_music_dir);
             watched_folders.push_back(default_music_dir);
         }
@@ -685,17 +684,8 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
 
 bool UiState::is_path_in_watched_folders(const std::string& filepath) const {
     if (filepath.empty() || watched_folders.empty()) return false;
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    fs::path canon_file = fs::weakly_canonical(filepath, ec);
-    std::string f_str = ec ? filepath : canon_file.string();
-
     for (const auto& folder : watched_folders) {
-        fs::path canon_dir = fs::weakly_canonical(folder, ec);
-        std::string d_str = ec ? folder : canon_dir.string();
-        if (d_str.empty()) continue;
-        if (d_str.back() != '/') d_str.push_back('/');
-        if (f_str.rfind(d_str, 0) == 0) {
+        if (path_is_within_directory(filepath, folder)) {
             return true;
         }
     }
@@ -875,10 +865,12 @@ void UiState::reload_from_database() {
 void UiState::add_watched_folder(const std::string& folder_path, bool trigger_scan) {
     if (folder_path.empty()) return;
     std::error_code ec;
-    std::filesystem::path p = std::filesystem::weakly_canonical(folder_path, ec);
-    std::string canon = ec ? folder_path : p.string();
+    const std::filesystem::path fp = fs_from_utf8(folder_path);
+    std::filesystem::path p = std::filesystem::weakly_canonical(fp, ec);
+    const std::filesystem::path& eff = ec ? fp : p;
+    std::string canon = fs_to_utf8(eff);
 
-    if (!std::filesystem::is_directory(canon, ec)) {
+    if (!std::filesystem::is_directory(eff, ec)) {
         library_status_msg = "Folder does not exist: " + canon;
         return;
     }
@@ -1212,27 +1204,7 @@ bool UiState::import_m3u8_to_queue(const std::string& m3u_path, bool auto_play) 
 }
 
 void UiState::refresh_portable_devices() {
-    portable_mounts.clear();
-    namespace fs = std::filesystem;
-    std::error_code ec;
-
-    std::vector<std::string> roots = {"/run/media", "/media", "/mnt"};
-    const char* user_env = std::getenv("USER");
-    if (user_env && user_env[0] != '\0') {
-        roots.insert(roots.begin(), std::string("/run/media/") + user_env);
-    }
-
-    for (const auto& r : roots) {
-        if (!fs::exists(r, ec) || !fs::is_directory(r, ec)) continue;
-        for (const auto& entry : fs::directory_iterator(r, fs::directory_options::skip_permission_denied, ec)) {
-            if (entry.is_directory(ec)) {
-                std::string p = entry.path().string();
-                if (std::find(portable_mounts.begin(), portable_mounts.end(), p) == portable_mounts.end()) {
-                    portable_mounts.push_back(p);
-                }
-            }
-        }
-    }
+    portable_mounts = list_portable_device_roots();
 }
 
 void UiState::apply_eq_preset(int preset_idx) {
@@ -1657,11 +1629,14 @@ void UiState::tick(double dt_sec) {
 void UiState::refresh_browser_dir(const std::string& path) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path p = fs::canonical(path, ec);
+    fs::path p = fs::canonical(fs_from_utf8(path), ec);
     if (ec) {
-        p = fs::current_path(ec);
+        p = fs::weakly_canonical(fs_from_utf8(path), ec);
+        if (ec || !fs::is_directory(p, ec)) {
+            p = fs::current_path(ec);
+        }
     }
-    browser_current_dir = p.string();
+    browser_current_dir = fs_to_utf8(p);
     browser_entries.clear();
 
     if (p.has_parent_path() && p.parent_path() != p) {
@@ -1670,7 +1645,7 @@ void UiState::refresh_browser_dir(const std::string& path) {
 
     for (const auto& entry : fs::directory_iterator(p, fs::directory_options::skip_permission_denied, ec)) {
         if (ec) break;
-        std::string name = entry.path().filename().string();
+        std::string name = fs_to_utf8(entry.path().filename());
         if (name.empty()) continue;
         bool is_dir = entry.is_directory(ec);
         browser_entries.emplace_back(name, is_dir);
@@ -1746,7 +1721,11 @@ std::string UiState::format_timestamp(int64_t unix_sec) {
     if (unix_sec <= 0) return "---";
     std::time_t tt = static_cast<std::time_t>(unix_sec);
     std::tm tm_buf{};
+#ifdef _WIN32
+    if (localtime_s(&tm_buf, &tt) != 0) return "---";
+#else
     if (!localtime_r(&tt, &tm_buf)) return "---";
+#endif
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d",
                   tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,

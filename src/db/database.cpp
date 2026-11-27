@@ -1,4 +1,5 @@
 #include "db/database.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -267,11 +268,20 @@ bool DatabaseManager::open(const std::string& db_path) {
 
     if (!execute_sql_unlocked("PRAGMA journal_mode = WAL;") ||
         !execute_sql_unlocked("PRAGMA synchronous = NORMAL;") ||
-        !execute_sql_unlocked("PRAGMA foreign_keys = ON;")) {
+        !execute_sql_unlocked("PRAGMA foreign_keys = ON;") ||
+        !execute_sql_unlocked("PRAGMA cache_size = -4096;") ||
+        !execute_sql_unlocked("PRAGMA temp_store = MEMORY;")) {
         return false;
     }
 
     return initialize_schema();
+}
+
+void DatabaseManager::release_cache_memory() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (db_) {
+        sqlite3_db_release_memory(db_);
+    }
 }
 
 void DatabaseManager::close() {
@@ -1217,7 +1227,7 @@ int DatabaseManager::prune_missing_tracks() {
             uint64_t tid = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
             std::string fp = safe_column_text(stmt, 1);
             std::error_code ec;
-            if (fp.empty() || !std::filesystem::exists(fp, ec)) {
+            if (fp.empty() || !std::filesystem::exists(fs_from_utf8(fp), ec)) {
                 missing_ids.push_back(tid);
             }
         }
@@ -1811,7 +1821,7 @@ std::vector<uint64_t> DatabaseManager::load_playlist_tracks(int64_t playlist_id)
 // External .m3u / .m3u8 Import & Export
 // =============================================================================
 bool DatabaseManager::export_m3u8(const std::string& m3u_path, const std::vector<DbTrackRecord>& tracks) {
-    std::ofstream ofs(m3u_path, std::ios::out | std::ios::trunc);
+    std::ofstream ofs(fs_from_utf8(m3u_path), std::ios::out | std::ios::trunc);
     if (!ofs.is_open()) return false;
 
     ofs << "#EXTM3U\n";
@@ -1825,14 +1835,22 @@ bool DatabaseManager::export_m3u8(const std::string& m3u_path, const std::vector
 
 std::vector<std::string> DatabaseManager::import_m3u8(const std::string& m3u_path) {
     std::vector<std::string> paths;
-    std::ifstream ifs(m3u_path);
+    const std::filesystem::path m3u_fp = fs_from_utf8(m3u_path);
+    std::ifstream ifs(m3u_fp);
     if (!ifs.is_open()) return paths;
 
     std::error_code ec;
-    std::filesystem::path base_dir = std::filesystem::path(m3u_path).parent_path();
+    std::filesystem::path base_dir = m3u_fp.parent_path();
 
     std::string line;
     while (std::getline(ifs, line)) {
+        // Strip UTF-8 BOM on first line if present
+        if (line.size() >= 3 &&
+            static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB &&
+            static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.erase(0, 3);
+        }
         // Trim CR/LF and whitespace
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
             line.pop_back();
@@ -1845,17 +1863,23 @@ std::vector<std::string> DatabaseManager::import_m3u8(const std::string& m3u_pat
             continue;
         }
         std::string raw_path = line.substr(start);
-        // Strip file:// URI prefix if present
+        // Strip file:// URI prefix if present (handling file:///C:/... on Windows)
         if (raw_path.rfind("file://", 0) == 0) {
             raw_path = raw_path.substr(7);
+#ifdef _WIN32
+            if (raw_path.size() >= 3 && raw_path[0] == '/' &&
+                std::isalpha(static_cast<unsigned char>(raw_path[1])) && raw_path[2] == ':') {
+                raw_path.erase(0, 1);
+            }
+#endif
         }
 
-        std::filesystem::path p(raw_path);
+        std::filesystem::path p = fs_from_utf8(raw_path);
         if (p.is_relative()) {
             p = base_dir / p;
         }
         std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
-        paths.push_back(ec ? p.string() : canon.string());
+        paths.push_back(fs_to_utf8(ec ? p : canon));
     }
     return paths;
 }

@@ -197,6 +197,29 @@ bool AudioEngine::open_hw_device_unlocked(int backend_idx, int buffer_latency_ms
     configured_period_frames_.store(period_frames, std::memory_order_relaxed);
     target_queued_frames_.store(queued_target, std::memory_order_relaxed);
 
+#ifdef _WIN32
+    // Backend priority order mapping Top Deck [Options] -> miniaudio Windows 7+ backends:
+    //  0: WASAPI (wasapi -> dsound -> winmm)
+    //  1: DirectSound (dsound -> wasapi -> winmm)
+    //  2: WinMM (winmm -> dsound)
+    ma_backend backend_list[3];
+    ma_uint32  backend_count = 0;
+    if (clamped_backend == 2) {
+        backend_list[0] = ma_backend_winmm;
+        backend_list[1] = ma_backend_dsound;
+        backend_count   = 2;
+    } else if (clamped_backend == 1) {
+        backend_list[0] = ma_backend_dsound;
+        backend_list[1] = ma_backend_wasapi;
+        backend_list[2] = ma_backend_winmm;
+        backend_count   = 3;
+    } else {
+        backend_list[0] = ma_backend_wasapi;
+        backend_list[1] = ma_backend_dsound;
+        backend_list[2] = ma_backend_winmm;
+        backend_count   = 3;
+    }
+#else
     // Backend priority order mapping Top Deck [Options] -> miniaudio Linux backends:
     //  0: PipeWire (via pipewire-pulse / pulseaudio -> alsa -> jack)
     //  1: PulseAudio (pulseaudio -> alsa)
@@ -217,6 +240,7 @@ bool AudioEngine::open_hw_device_unlocked(int backend_idx, int buffer_latency_ms
         backend_list[2] = ma_backend_jack;
         backend_count   = 3;
     }
+#endif
 
     ma_context_config ctx_cfg = ma_context_config_init();
     ctx_cfg.pulse.pApplicationName = "xcMusic";
@@ -831,6 +855,10 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
             }
         } else {
             // Standard Queue Playback Continuity Path (non-AutoDJ):
+            // Hibernate heavy AutoDJ phase-vocoders / reverbs / delay lines when completely inactive
+            if (autodj_mixer_.is_heavy_dsp_allocated()) {
+                autodj_mixer_.hibernate_heavy_dsp();
+            }
             //  1) Equal-power Standard Queue Crossfade (0.05..12.0 s)
             //  2) Sample-Accurate Gapless Playback (zero-sample splice across Deck A EOF)
             //  3) Clean non-gapless EOF with hardware buffer drain
@@ -968,8 +996,10 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
     sync_master_eq_on_dsp_thread();
     xcm_eq10_process_stereo(&master_eq_, buf_a, got_a);
 
-    // Push post-EQ signal to Visualizer SPSC Ring Buffer (pre-master-fader so spectrum works at low vol)
-    xcm_spsc_push(&visualizer_ring_, buf_a, got_a);
+    // Push post-EQ signal to Visualizer SPSC Ring Buffer only when a visualizer consumer is active
+    if (visualizer_active_.load(std::memory_order_relaxed)) {
+        xcm_spsc_push(&visualizer_ring_, buf_a, got_a);
+    }
 
     // Master Bus 2: Logarithmic Volume & Constant-Power Stereo Pan/Balance
     float vol = volume_pct_.load(std::memory_order_relaxed);
@@ -1079,6 +1109,15 @@ bool AudioEngine::update_visualizer(float out_bars_64[64],
                                     float out_scope_left_256[256],
                                     float out_scope_right_256[256],
                                     VisAudioTelemetry* out_telemetry) {
+    if (!visualizer_active_.load(std::memory_order_relaxed)) {
+        if (xcm_spsc_available_read(&visualizer_ring_) > 0) {
+            xcm_spsc_request_flush(&visualizer_ring_);
+            float discard_buf[512];
+            while (xcm_spsc_pop(&visualizer_ring_, discard_buf, 256) > 0) {}
+        }
+        return false;
+    }
+
     size_t consumed = fft_analyzer_.consume_and_compute(&visualizer_ring_);
     const float* raw_bands   = fft_analyzer_.bands_64();
     const float* raw_scope   = fft_analyzer_.scope_samples();

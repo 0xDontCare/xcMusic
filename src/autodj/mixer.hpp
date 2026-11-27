@@ -244,6 +244,9 @@ public:
     bool init(float sample_rate = 44100.0f);
     void shutdown();
     void reset();
+    bool ensure_heavy_dsp_allocated();
+    void hibernate_heavy_dsp();
+    bool is_heavy_dsp_allocated() const noexcept { return heavy_dsp_allocated_; }
 
     void set_deck_a_grid(float nominal_bpm,
                          const std::vector<double>& beats,
@@ -370,6 +373,7 @@ private:
                                  size_t desired_frames);
 
     bool                                                 initialized_          = false;
+    bool                                                 heavy_dsp_allocated_  = false;
     float                                                sample_rate_          = 44100.0f;
 
     xcm_lr4_crossover_t                                  deck_a_xo_{};

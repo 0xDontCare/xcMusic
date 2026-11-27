@@ -225,8 +225,8 @@ void UiState::metadata_editor_calculate_replaygain(ReplayGainScanMode mode) {
         }
         // Fallback for Various Artists compilations missing ALBUMARTIST: same album tag inside the same directory
         if (aa_a.empty() && aa_b.empty() && !a.filepath.empty() && !b.filepath.empty()) {
-            const auto dir_a = std::filesystem::path(a.filepath).parent_path();
-            const auto dir_b = std::filesystem::path(b.filepath).parent_path();
+            const auto dir_a = fs_from_utf8(a.filepath).parent_path();
+            const auto dir_b = fs_from_utf8(b.filepath).parent_path();
             if (!dir_a.empty() && dir_a == dir_b) {
                 return true;
             }

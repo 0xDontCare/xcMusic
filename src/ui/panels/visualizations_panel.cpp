@@ -53,10 +53,7 @@ void AppWindow::render_visualizations_tab(float width, float height, const Theme
 
     ImVec2 canvas_min(p0.x + pad, p0.y + bar_h + std::round(2.0f * s));
     ImVec2 canvas_max(p0.x + width - pad, p0.y + height - pad);
-    ImTextureID spec_tex = (spectrogram_gl_tex_ != 0)
-                               ? static_cast<ImTextureID>(spectrogram_gl_tex_)
-                               : ImTextureID_Invalid;
-    draw_full_visualizer_studio(dl, canvas_min, canvas_max, state_, pal, spec_tex);
+    draw_full_visualizer_studio(dl, canvas_min, canvas_max, state_, pal, spectrogram_tex_);
 
     ImGui::EndChild();
 }

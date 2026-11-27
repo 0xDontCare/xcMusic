@@ -26,7 +26,12 @@ Makefile
 *.a
 *.so
 *.so.*
+*.exe
+*.dll
 xcMusic
+
+# Windows 7 VM shared workspace directory (Track W)
+vm_share/
 
 # Runtime / Local databases & logs
 *.db
@@ -39,6 +44,8 @@ imgui.ini
 third_party/imgui/
 third_party/miniaudio/
 third_party/stb/
+third_party/xxhash/
+third_party/rubberband/
 
 # OS / Temp files
 .DS_Store

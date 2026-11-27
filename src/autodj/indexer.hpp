@@ -107,6 +107,12 @@ public:
     }
 
 private:
+    static bool analyze_mid_side_pcm_44k1(uint64_t track_id,
+                                          std::vector<float>& mid_pcm,
+                                          std::vector<float>& side_pcm,
+                                          double global_rms_accum,
+                                          MirTrackAnalysis& out_analysis,
+                                          float bpm_hint);
     size_t run_indexing_batch(DatabaseManager& db, const std::vector<DbTrackRecord>& pending);
 
     std::atomic<bool>   indexing_{false};

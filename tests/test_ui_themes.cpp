@@ -40,6 +40,34 @@ struct AppWindowTestAccessor {
             return false;
         }
 
+        // Verify sub-100% UI scale modes (75%, 85%, 90%) & Auto compact XGA (1024x768) / WXGA (1280x800) downscaling
+        {
+            win.state_.ui_scale_mode = 6; // 75%
+            if (std::fabs(win.compute_effective_ui_scale(1360.0f, 820.0f) - 0.75f) > 0.01f) {
+                ImGui::DestroyContext(ctx);
+                return false;
+            }
+            win.state_.ui_scale_mode = 7; // 85%
+            if (std::fabs(win.compute_effective_ui_scale(1360.0f, 820.0f) - 0.85f) > 0.01f) {
+                ImGui::DestroyContext(ctx);
+                return false;
+            }
+            win.state_.ui_scale_mode = 8; // 90%
+            if (std::fabs(win.compute_effective_ui_scale(1360.0f, 820.0f) - 0.90f) > 0.01f) {
+                ImGui::DestroyContext(ctx);
+                return false;
+            }
+            win.state_.ui_scale_mode = 0; // Auto (DPI / Resolution)
+            const float xga_scale  = win.compute_effective_ui_scale(1024.0f, 768.0f);
+            const float wxga_scale = win.compute_effective_ui_scale(1280.0f, 800.0f);
+            if (xga_scale < 0.75f || xga_scale > 0.84f || wxga_scale < 0.86f || wxga_scale > 0.94f) {
+                std::fprintf(stderr, "[FAIL] Compact Auto UI scale out of bounds (xga=%.2f wxga=%.2f).\n",
+                             xga_scale, wxga_scale);
+                ImGui::DestroyContext(ctx);
+                return false;
+            }
+        }
+
         const WorkspaceTab ws_tabs[] = {
             WorkspaceTab::MediaLibrary,
             WorkspaceTab::AutoDJ,
@@ -103,6 +131,7 @@ struct AppWindowTestAccessor {
             win.state_.repeat_mode = static_cast<RepeatMode>(i % 3);
             win.state_.shuffle_enabled = (i % 2 == 1);
             win.state_.playlist_collapsed = (i == 5);
+            io.DisplaySize = (i == 9) ? ImVec2(1024.0f, 768.0f) : ImVec2(1360.0f, 820.0f);
             win.state_.ui_scale_mode = (i == 2) ? 2 : 0;
             win.state_.ui_scale = win.compute_effective_ui_scale(io.DisplaySize.x, io.DisplaySize.y);
             if (i == 0) {
@@ -159,6 +188,15 @@ struct AppWindowTestAccessor {
             if (ImGui::Begin("##xcMusicMainRoot", nullptr, root_flags)) {
                 const float s = win.state_.ui_scale;
                 win.render_title_bar(vp->Size.x, pal);
+                if (win.titlebar_drag_min_x_ < 180.0f * s ||
+                    win.titlebar_drag_min_x_ >= win.titlebar_drag_max_x_) {
+                    std::fprintf(stderr, "[FAIL] Invalid titlebar drag bounds (min=%.1f max=%.1f scale=%.2f).\n",
+                                 win.titlebar_drag_min_x_, win.titlebar_drag_max_x_, s);
+                    ImGui::End();
+                    ImGui::PopStyleVar(2);
+                    ImGui::DestroyContext(ctx);
+                    return false;
+                }
                 win.render_top_deck(vp->Size.x, pal);
                 win.render_workspace(vp->Size.x, vp->Size.y - std::round(26.0f * s) - std::round(155.0f * s), pal);
                 win.render_modals(pal);
@@ -657,10 +695,46 @@ int run_suite_ui_themes() {
             std::fprintf(stderr, "[FAIL] Populated headless UI layout + Fontconfig Unicode glyph pass failed.\n");
             return 1;
         }
+        // Verify 1024x768 XGA layout pass, "Help" titlebar drag exclusion, & center-cropped non-square cover art UVs
         xcm::DatabaseManager empty_db;
         if (!empty_db.open(":memory:") || !AppWindowTestAccessor::run_headless_ui_pass(test_win, &ui_audio, &empty_db)) {
             std::fprintf(stderr, "[FAIL] Empty-library headless UI layout pass failed.\n");
             return 1;
+        }
+        {
+            IMGUI_CHECKVERSION();
+            ImGuiContext* crop_ctx = ImGui::CreateContext();
+            ImGuiIO& crop_io = ImGui::GetIO();
+            crop_io.DisplaySize = ImVec2(1024.0f, 768.0f);
+            crop_io.DeltaTime   = 1.0f / 60.0f;
+            crop_io.IniFilename = nullptr;
+            crop_io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+            if (!xcm::configure_multilingual_fonts(13.0f)) {
+                ImGui::DestroyContext(crop_ctx);
+                return 1;
+            }
+            ImGui::NewFrame();
+            ImDrawList* dl = ImGui::GetBackgroundDrawList();
+            const int vtx_before = dl->VtxBuffer.Size;
+            const xcm::ThemePalette def_pal = xcm::get_theme_palette("classic_dark", xcm::ThemeId::ClassicDark);
+            // 2:1 landscape texture (400x200) inside a square 100x100 box must center-crop U in [0.25, 0.75]
+            xcm::draw_album_art_box(dl, ImVec2(10.0f, 10.0f), ImVec2(110.0f, 110.0f),
+                                    nullptr, def_pal, 0.0, false,
+                                    static_cast<ImTextureID>(1), 400, 200);
+            bool found_cropped_uv = false;
+            for (int vi = vtx_before; vi + 3 < dl->VtxBuffer.Size; ++vi) {
+                if (std::fabs(dl->VtxBuffer[vi].uv.x - 0.25f) < 0.01f &&
+                    std::fabs(dl->VtxBuffer[vi + 2].uv.x - 0.75f) < 0.01f) {
+                    found_cropped_uv = true;
+                    break;
+                }
+            }
+            ImGui::EndFrame();
+            ImGui::DestroyContext(crop_ctx);
+            if (!found_cropped_uv) {
+                std::fprintf(stderr, "[FAIL] Non-square album art preview failed to center-crop UVs.\n");
+                return 1;
+            }
         }
     }
     std::printf("  [OK] Phase 14 & 15 UI (Async Cover Art + Preload, Area-Resampled 1600px Album Art Viewer, Fontconfig Headless Pass)\n");

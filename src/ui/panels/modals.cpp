@@ -2,8 +2,8 @@
 #include "ui/theme_loader.hpp"
 #include "core/app_paths.hpp"
 #include "core/version.hpp"
+#include "platform/platform_fs.hpp"
 
-#include <SDL3/SDL.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -169,7 +169,11 @@ void AppWindow::render_modals(const ThemePalette& pal) {
     if (ImGui::BeginPopupModal("About xcMusic", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
                            "xcMusic %s  (Built %s)", XCMUSIC_VERSION_STRING, XCMUSIC_BUILD_DATE);
+#ifdef _WIN32
+        ImGui::Text("Native Windows 7+ / Linux High-Density Music Player + Classical DSP AutoDJ Engine");
+#else
         ImGui::Text("Native Linux/Wayland High-Density Music Player + Classical DSP AutoDJ Engine");
+#endif
         ImGui::Separator();
 
         ImGui::Text("Project License:");
@@ -177,30 +181,34 @@ void AppWindow::render_modals(const ThemePalette& pal) {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
                            "%s (%s)", XCMUSIC_LICENSE_NAME, XCMUSIC_LICENSE_SPDX);
         if (ImGui::SmallButton("[View GNU AGPLv3 License Online]")) {
-            SDL_OpenURL("https://www.gnu.org/licenses/agpl-3.0.html");
+            open_url_or_path_utf8("https://www.gnu.org/licenses/agpl-3.0.html");
         }
         ImGui::SameLine();
         if (ImGui::SmallButton("[Open Local LICENSE.md]")) {
             namespace fs = std::filesystem;
             std::error_code ec;
-            fs::path exe_dir(executable_directory());
+            fs::path exe_dir = fs_from_utf8(executable_directory());
             const fs::path candidates[] = {
                 exe_dir / "LICENSE.md",
                 exe_dir.parent_path() / "LICENSE.md",
-                fs::absolute("LICENSE.md", ec)
+                fs::absolute(fs_from_utf8("LICENSE.md"), ec)
             };
             bool opened = false;
             for (const auto& cand : candidates) {
                 std::error_code cec;
                 if (!cand.empty() && fs::is_regular_file(cand, cec)) {
-                    std::string uri = "file://" + fs::weakly_canonical(cand, cec).string();
-                    SDL_OpenURL(uri.c_str());
+                    fs::path canon = fs::weakly_canonical(cand, cec);
+#ifdef _WIN32
+                    open_url_or_path_utf8(fs_to_utf8(cec ? cand : canon));
+#else
+                    open_url_or_path_utf8(path_to_file_uri(fs_to_utf8(cec ? cand : canon)));
+#endif
                     opened = true;
                     break;
                 }
             }
             if (!opened) {
-                SDL_OpenURL("https://www.gnu.org/licenses/agpl-3.0.html");
+                open_url_or_path_utf8("https://www.gnu.org/licenses/agpl-3.0.html");
             }
         }
 
@@ -213,25 +221,35 @@ void AppWindow::render_modals(const ThemePalette& pal) {
             const char* license;
             const char* url;
         } kLibs[] = {
+#ifdef _WIN32
+            {"Win32 + Direct3D",   "Native Win32 windowing, DWM Aero Glass & Direct3D 9/11", "System SDK",  "https://learn.microsoft.com/en-us/windows/win32/"},
+            {"Dear ImGui",         "Immediate-mode graphical user interface (docking)",  "MIT",              "https://github.com/ocornut/imgui"},
+            {"miniaudio",          "Audio I/O (WASAPI/DirectSound/WinMM) + dr_flac/mp3/wav", "MIT-0 / PD",   "https://github.com/mackron/miniaudio"},
+#else
             {"SDL3",               "Native Wayland windowing & OpenGL 3.3 Core context", "Zlib",             "https://github.com/libsdl-org/SDL"},
             {"Dear ImGui",         "Immediate-mode graphical user interface (docking)",  "MIT",              "https://github.com/ocornut/imgui"},
             {"miniaudio",          "Audio I/O (PipeWire/Pulse/ALSA) + dr_flac/dr_mp3/dr_wav", "MIT-0 / PD",       "https://github.com/mackron/miniaudio"},
+#endif
             {"SQLite3",            "Unified WAL media library & AutoDJ database",        "Public Domain",    "https://www.sqlite.org/"},
             {"TagLib",             "Audio metadata & embedded cover art extraction",     "LGPL-2.1 / MPL",   "https://github.com/taglib/taglib"},
             {"libvorbis",          "Ogg Vorbis codec backend (libvorbisfile)",           "BSD-3-Clause",     "https://xiph.org/vorbis/"},
             {"opusfile / libopus", "Ogg Opus 48 kHz codec backend",                      "BSD-3-Clause",     "https://opus-codec.org/"},
+#ifndef _WIN32
             {"Fontconfig",         "Distro-agnostic multilingual system font discovery", "MIT",              "https://www.freedesktop.org/wiki/Software/fontconfig/"},
+#endif
             {"FreeType 2",         "Dynamic multilingual Unicode font rasterization",    "FTL / GPLv2+",     "https://freetype.org/"},
             {"Rubber Band",        "Real-time time-stretching & pitch-shifting DSP",     "GPL-2.0-or-later", "https://breakfastquay.com/rubberband/"},
             {"FFTW3 (fftw3f)",     "Fast Fourier Transform for spectrum & MIR STFT",     "GPL-2.0-or-later", "https://www.fftw.org/"},
             {"xxHash",             "64-bit deterministic track_id hashing (xxHash64)",   "BSD-2-Clause",     "https://github.com/Cyan4973/xxHash"},
+#ifndef _WIN32
             {"systemd (sd-bus)",   "MPRIS2 D-Bus media player service integration",      "LGPL-2.1+",        "https://github.com/systemd/systemd"},
+#endif
             {"stb_image",          "Album cover art PNG / JPEG decoding",                "MIT / PD",         "https://github.com/nothings/stb"}
         };
 
         if (ImGui::BeginTable("##AboutLibsTable", 4,
                               ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuter,
-                              ImVec2(720.0f * s, 230.0f * s))) {
+                              ImVec2(std::min(720.0f * s, ImGui::GetMainViewport()->Size.x - 48.0f * s), 230.0f * s))) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn("Library",    ImGuiTableColumnFlags_WidthFixed, 130.0f * s);
             ImGui::TableSetupColumn("Role",       ImGuiTableColumnFlags_WidthStretch);
@@ -250,7 +268,7 @@ void AppWindow::render_modals(const ThemePalette& pal) {
                 ImGui::TextUnformatted(kLibs[i].license);
                 ImGui::TableSetColumnIndex(3);
                 if (ImGui::SmallButton("[Open Repo]")) {
-                    SDL_OpenURL(kLibs[i].url);
+                    open_url_or_path_utf8(kLibs[i].url);
                 }
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("%s", kLibs[i].url);
@@ -833,10 +851,8 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
                     ImVec2 art_min = ImGui::GetCursorScreenPos();
                     ImVec2 art_max(art_min.x + art_sz, art_min.y + art_sz);
                     ImDrawList* edl = ImGui::GetWindowDrawList();
-                    ImTextureID art_tex = (editor_art_gl_tex_ != 0)
-                                              ? static_cast<ImTextureID>(editor_art_gl_tex_)
-                                              : ImTextureID_Invalid;
-                    draw_album_art_box(edl, art_min, art_max, single_trk, pal, state_.anim_time_sec, false, art_tex);
+                    draw_album_art_box(edl, art_min, art_max, single_trk, pal, state_.anim_time_sec,
+                                       false, editor_art_tex_, ed.art_width, ed.art_height);
                     if (ed.art_width > 0 && ed.art_height > 0) {
                         if (ImGui::InvisibleButton("##EdAlbumArtBtn", ImVec2(art_sz, art_sz))) {
                             state_.open_album_art_viewer(*single_trk, true);
@@ -1217,20 +1233,20 @@ void AppWindow::render_album_art_viewer_modal(const ThemePalette& pal) {
     ImTextureID display_tex = ImTextureID_Invalid;
     int tex_w = 0;
     int tex_h = 0;
-    if (viewer_art_gl_tex_ != 0 && vw.width > 0 && vw.height > 0) {
-        display_tex = static_cast<ImTextureID>(viewer_art_gl_tex_);
+    if (viewer_art_tex_ != ImTextureID_Invalid && vw.width > 0 && vw.height > 0) {
+        display_tex = viewer_art_tex_;
         tex_w = vw.width;
         tex_h = vw.height;
     } else if (vw.width > 0 && vw.height > 0) {
-        // Headless mode (no GL context) still uses decoded dimensions for aspect-ratio layout
+        // Headless mode (no GPU context) still uses decoded dimensions for aspect-ratio layout
         tex_w = vw.width;
         tex_h = vw.height;
-    } else if (vw.from_editor && editor_art_gl_tex_ != 0 && state_.metadata_editor.art_width > 0) {
-        display_tex = static_cast<ImTextureID>(editor_art_gl_tex_);
+    } else if (vw.from_editor && editor_art_tex_ != ImTextureID_Invalid && state_.metadata_editor.art_width > 0) {
+        display_tex = editor_art_tex_;
         tex_w = (vw.original_width > 0) ? vw.original_width : state_.metadata_editor.art_width;
         tex_h = (vw.original_height > 0) ? vw.original_height : state_.metadata_editor.art_height;
-    } else if (!vw.from_editor && cover_art_gl_tex_ != 0 && state_.cover_art_width > 0) {
-        display_tex = static_cast<ImTextureID>(cover_art_gl_tex_);
+    } else if (!vw.from_editor && cover_art_tex_ != ImTextureID_Invalid && state_.cover_art_width > 0) {
+        display_tex = cover_art_tex_;
         tex_w = (vw.original_width > 0) ? vw.original_width : state_.cover_art_width;
         tex_h = (vw.original_height > 0) ? vw.original_height : state_.cover_art_height;
     } else {

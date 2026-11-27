@@ -88,18 +88,31 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
     }
 
     auto db_tracks = db.load_all_tracks();
-    auto mir_list  = db.load_all_mir_analyses();
 
     std::unordered_map<uint64_t, MirTrackAnalysis> mir_map;
-    mir_map.reserve(mir_list.size());
-    for (auto& m : mir_list) {
-        mir_map[m.track_id] = std::move(m);
+    if (has_filter && allowed_ids.size() <= 64) {
+        // Targeted load for small queues/filters avoids reading thousands of MIR blobs into RAM
+        mir_map.reserve(allowed_ids.size());
+        for (uint64_t tid : allowed_ids) {
+            MirTrackAnalysis single_mir{};
+            if (db.load_mir_analysis(tid, single_mir)) {
+                mir_map.emplace(tid, std::move(single_mir));
+            }
+        }
+    } else {
+        auto mir_list = db.load_all_mir_analyses();
+        mir_map.reserve(mir_list.size());
+        for (auto& m : mir_list) {
+            if (!has_filter || allowed_ids.count(m.track_id) > 0) {
+                mir_map.emplace(m.track_id, std::move(m));
+            }
+        }
     }
 
     std::vector<PlannerTrackNode> built;
-    built.reserve(has_filter ? allowed_ids.size() : db_tracks.size());
+    built.reserve(has_filter ? allowed_ids.size() : mir_map.size());
 
-    for (const auto& r : db_tracks) {
+    for (auto& r : db_tracks) {
         if (r.track_id == 0) continue;
         if (has_filter && allowed_ids.count(r.track_id) == 0) {
             continue;
@@ -109,17 +122,17 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
         // (v4 remains playable with T1-T4 + T6-T8; v5 unlocks T5, T9, T10)
         auto it = mir_map.find(r.track_id);
         if (it == mir_map.end()) continue;
-        const MirTrackAnalysis& mir = it->second;
+        MirTrackAnalysis& mir = it->second;
         if (mir.status != 1 || mir.mir_version < kMinPlayableMirVersion || mir.cues.empty()) {
             continue;
         }
 
         PlannerTrackNode node;
         node.track_id           = r.track_id;
-        node.filepath           = r.filepath;
-        node.title              = r.title;
-        node.artist             = r.artist;
-        node.album              = r.album;
+        node.filepath           = std::move(r.filepath);
+        node.title              = std::move(r.title);
+        node.artist             = std::move(r.artist);
+        node.album              = std::move(r.album);
         node.artist_hash        = r.artist_hash;
         node.album_hash         = r.album_hash;
         node.duration_sec       = r.duration_sec;
@@ -137,10 +150,10 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
         node.valence            = std::clamp(mir.valence, 0.0f, 1.0f);
         node.mir_status         = mir.status;
         node.mir_version        = mir.mir_version;
-        node.beat_timestamps    = mir.beat_timestamps;
-        node.is_downbeat        = mir.is_downbeat;
-        node.waveform_rgb       = mir.waveform_rgb;
-        node.cues               = mir.cues;
+        node.beat_timestamps    = std::move(mir.beat_timestamps);
+        node.is_downbeat        = std::move(mir.is_downbeat);
+        node.waveform_rgb       = std::move(mir.waveform_rgb);
+        node.cues               = std::move(mir.cues);
 
         // If authoritative tag_bpm diverges significantly (>3%) from the cached MIR beat grid,
         // anchor a clean studio beat grid at eff_bpm from the first downbeat so PLL/RubberBand stays locked.
