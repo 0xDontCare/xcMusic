@@ -18,10 +18,11 @@ struct AeroTintColor {
 AeroTintColor get_aero_tint_preset(int preset_idx) noexcept;
 
 /**
- * OpenGL 3.3 Core In-App Frosted-Glass Kawase Blur & Aero Specular Sheen Renderer (Phase 10).
+ * OpenGL 3.3 Core (+ automatic OpenGL 2.1 #version 120 fallback) In-App Frosted-Glass
+ * Kawase Blur & Aero Specular Sheen Renderer.
  *
  * Uses ping-pong FBOs and a 4-iteration Kawase blur pass plus a Windows 7 Aero diagonal
- * specular reflection composite shader outputting Wayland-compatible premultiplied alpha.
+ * specular reflection composite shader outputting premultiplied alpha.
  * Safe no-op in headless verification builds when no OpenGL context exists.
  */
 class AeroGlassRenderer {
@@ -32,13 +33,9 @@ public:
     AeroGlassRenderer(const AeroGlassRenderer&) = delete;
     AeroGlassRenderer& operator=(const AeroGlassRenderer&) = delete;
 
-    bool init();
+    bool init(bool use_gl21_fallback = false);
     void shutdown();
 
-    /**
-     * Runs the Kawase frosted-glass blur FBO pass and draws the translucent premultiplied-alpha
-     * Aero glass + diagonal specular sheen layer to the active framebuffer (size fb_w x fb_h).
-     */
     void render_backdrop(int fb_w,
                          int fb_h,
                          int tint_preset,
@@ -47,9 +44,6 @@ public:
                          unsigned int cover_art_tex,
                          float anim_time_sec);
 
-    /**
-     * Generalized RGB tint overload used by external custom `.theme` INI configurations.
-     */
     void render_backdrop_rgb(int fb_w,
                              int fb_h,
                              float tint_r,
@@ -62,16 +56,19 @@ public:
                              float anim_time_sec);
 
     bool         is_ready() const noexcept { return ready_; }
+    bool         is_gl21_fallback() const noexcept { return gl21_mode_; }
     unsigned int frosted_texture_id() const noexcept { return kawase_tex_[0]; }
 
 private:
-    bool load_gl_functions();
-    bool build_shaders();
+    bool load_gl_functions(bool gl21_mode);
+    bool build_shaders(bool gl21_mode);
     bool ensure_fbos(int half_w, int half_h);
     void destroy_fbos();
 
     bool         ready_         = false;
+    bool         gl21_mode_     = false;
     unsigned int vao_           = 0;
+    unsigned int quad_vbo_      = 0;
     unsigned int backdrop_prog_ = 0;
     unsigned int kawase_prog_   = 0;
     unsigned int comp_prog_     = 0;

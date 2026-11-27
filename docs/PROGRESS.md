@@ -5,13 +5,95 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Phase 17 (`v1.0.0`: Linux Portable Client Packaging & Production Release) Released** — All mainline Linux milestones (Phases 0–17) are complete, verified, merged to `main`, and tagged `v1.0.0`. Ready to branch parallel long-term tracks (`Track W: feat/win7-port`, `Track N1: feat/lan-mesh`, `Track N2: feat/wan-gateway`) off `develop`.
-- **Active Branch**: `develop` (synced with `v1.0.0` on `main`).
-- **Build Status**: Compiles cleanly with zero warnings in both `Debug` (`XCMUSIC_BUILD_TESTS=ON`) and `Release` (`XCMUSIC_BUILD_TESTS=OFF`, zero test/demo symbols, no `libFLAC`) modes via `./scripts/build.sh`; `ctest --test-dir build --output-on-failure -j6` passes all 6 modular verification suites (`db_library`, `audio_dsp`, `autodj`, `replaygain`, `ui_themes`, `mpris`); `./scripts/package_linux.sh` produces and verifies `dist/xcMusic-v1.0.0-linux-x86_64.tar.gz` + `.sha256` outside the repository tree.
+- **Current Phase**: **Release `v1.0.1` (Track W Windows 7 SP1+ x64 Native Port & Dual-OS Optimization) — Merged & Tagged** (`develop` and `main` at `v1.0.1`, ready for `Track N1` or `Track N2`).
+- **Active Branch**: `develop` (`main` tagged at `v1.0.1`; `feat/win7-port` merged).
+- **Build Status**:
+  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, 6/6 CTest suites passing) and `Release` (`./scripts/package_linux.sh`, `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz` verified outside repo tree).
+  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, 6/6 `xcMusic_tests.exe` suites passing natively inside the Windows 7 SP1 x64 QEMU/KVM VM and confirmed on real legacy Windows 7 hardware) and `Release` (`./scripts/package_win7.sh`, `dist/xcMusic-v1.0.1-win7-x64.zip` at `5.9 MB` verified with 0 `SDL3`/OpenGL DLLs, 0 Win8+/UCRT PE imports, and **`32.68 MB` Working Set / `21.68 MB` Private Commit**).
 
 ---
 
 ## Session Log
+
+### Session 28 — 2026-11-27: Release `v1.0.1` — Merge `feat/win7-port` into `develop` & `main`, Version Bump & Dual-OS Release Packaging
+- **Completed**:
+  1. **Branch Integration & `v1.0.1` Version Bump (`src/core/version.hpp`, `CMakeLists.txt`, `packaging/win7/xcmusic.{rc,manifest}`, `AGENTS.md`, `docs/*`)**:
+     - Following real-hardware confirmation across both Linux and legacy Windows 7 systems, merged `feat/win7-port` (`--no-ff`) into `develop`.
+     - Bumped application and resource metadata to **`v1.0.1`** (`1.0.1`, build date `2026-11-27`), and updated `AGENTS.md`, `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, and `docs/PROGRESS.md` to promote Windows 7 SP1+ x64 alongside Linux/Wayland on mainline `develop` and `main`.
+  2. **Full Dual-OS Release Verification & Tagging (`dist/`, `main`)**:
+     - Rebuilt and verified Linux `Debug` + `ctest -j6` (`6/6` passing), Windows 7 `Debug` (`0` warnings), `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz` (`package_linux.sh`), and `dist/xcMusic-v1.0.1-win7-x64.zip` (`package_win7.sh`).
+     - Merged `develop` $\rightarrow$ `main` (`--no-ff`), created annotated release tag **`v1.0.1`**, cleaned up the temporary `feat/win7-port` branch, and checked out `develop`.
+- **Immediate Next Steps for Next Session**:
+  1. Select and branch the next Parallel Long-Term Track off `develop`:
+     - **Track N1 (`feat/lan-mesh`)**: LAN Library Federation (`/xcmusic/v1/*` HTTPS/TLS + mDNS/UDP peer discovery + PIN/TOFU pairing, `network_peers`/`remote_tracks` + compact MIR descriptor sync, and RT-safe `RemoteTrackCache` HTTP byte-range prefetching for hybrid local/LAN AutoDJ `T1`–`T10` mixing).
+     - **Track N2 (`feat/wan-gateway`)**: Self-Hosted WAN Gateway (`xcMusic --gateway`, federated LAN catalog aggregation, on-the-fly Opus cellular transcoding, optional OpenSubsonic `/rest/*` compatibility layer, and native Android companion app).
+  2. Or begin a UI facelift pass building on `_temp/UI_prototype.html`.
+
+### Session 27 — 2026-11-27: Track W (`feat/win7-port`) — Native Win32 + Direct3D 9 / D3D11 WARP Backend, Memory & MIR RSS Optimization, Dynamic Subsystem Hibernation & Compact XGA UX
+- **Completed**:
+  1. **Native Win32 `HWND` + Direct3D 9 HAL / Direct3D 11 WARP Backend on Windows (`src/ui/app_window_win32.cpp`, `src/ui/imgui_dx11_win7.cpp`, `src/ui/app_window_sdl_gl.cpp`, `src/ui/app_window.*`, `CMakeLists.txt`, `scripts/package_win7.sh`)**:
+     - Split `AppWindow` cleanly into shared cross-platform UI logic (`app_window.cpp`), a Linux `SDL3` + Wayland + OpenGL 3.3/2.1 backend (`app_window_sdl_gl.cpp`), and a zero-`SDL3`, zero-OpenGL native Windows 7+ backend (`app_window_win32.cpp` + `imgui_dx11_win7.cpp`), removing `<SDL3/SDL.h>` from `platform_desktop.hpp`, `platform_glass.hpp`, `wayland_blur.hpp`, `app_window.hpp`, and `modals.cpp`.
+     - Implemented **Direct3D 9 Hardware (`D3DDEVTYPE_HAL`, `D3DPOOL_MANAGED` textures, `D3DERR_DEVICELOST` Ctrl+Alt+Del/UAC recovery)** as the primary Windows renderer for universal 2006–2012+ GPU support and minimal CPU/GPU strain, with automatic runtime-loaded built-in Windows 7 **`d3d11.dll` WARP** fallback (`vs_4_0_level_9_1` / `ps_4_0_level_9_1` precompiled DXBC blobs — zero `d3dcompiler_*.dll` dependency) for driverless `Standard VGA` systems and VMs.
+     - Implemented borderless Win32 `CreateWindowExW` (`WM_NCCALCSIZE` Aero snap/shadow preservation, `WM_GETMINMAXINFO` `900×580` minimum size, `SPI_GETWORKAREA` startup bounds clamping, `WM_DROPFILES`, native async Win32 `GetOpenFileNameW` / `IFileOpenDialog` / `SHBrowseForFolderW` dialogs, and `MsgWaitForMultipleObjects` low-strain `~20 FPS` idle / `0 FPS` minimized pacing), shrinking `dist/xcMusic-v1.0.0-win7-x64.zip` from `7.1 MB` to `5.9 MB` (15 bundled MinGW DLLs, zero `SDL3.dll`, zero Mesa `opengl32.dll`).
+  2. **Baseline RAM Parity (`~150 MB` $\rightarrow$ `32.68 MB`), Streaming MIR v5 & Post-Scan Heap Reclamation (`src/ui/theme.cpp`, `src/autodj/indexer.*`, `src/autodj/planner.cpp`, `src/db/`, `src/audio/replaygain_scanner.cpp`, `src/platform/platform_fs.*`)**:
+     - Replaced heap-copied `.ttf`/`.ttc` font loading (`AddFontFromFileTTF` copying ~80–90 MB of CJK `.ttc` archives into private heap) with read-only OS memory-mapped views (`MappedFontCache`: `CreateFileMappingW`/`MapViewOfFile` on Win32, `mmap` on Linux with `FontDataOwnedByAtlas = false` — **0 MB private font heap**) and deduplicated Windows `%WINDIR%\Fonts` fallback scanning to 1 font per script family, reducing live Windows 7 Release RAM from **`~150 MB` down to `32.68 MB` Working Set (`21.68 MB` Private Commit)**.
+     - Refactored `MirIndexer::analyze_single_file()` to stream `16384`-frame chunks directly into `44.1 kHz` planar `mid_pcm` / `side_pcm` vectors (with exact streaming linear resampling for `48 kHz` Opus/Vorbis, eliminating duplicate full-track `raw_lr` + `resampled_lr` stereo buffers), freed `mid_pcm`/`side_pcm` via `.swap()` immediately after cue extraction, capped concurrent full-song STFT workers to `<= 4`, bounded SQLite page cache to `4 MB` (`PRAGMA cache_size=-4096`), added targeted per-ID MIR loading in `AutoDjPlanner` for small queues (`<= 64`), and invoked `sqlite3_db_release_memory()` + OS heap compaction (`malloc_trim(0)` on Linux; `_heapmin()` + `HeapCompact` on Windows) after `LibraryScanner`, `MirIndexer`, and `ReplayGainScanner` batches (benchmarking `16 × 3.5 min = 56 min` stereo audio at **`314.4 MB` peak `VmHWM`** and **`17.8 MB` settled `VmRSS`**, just `+4.5 MB` over baseline at `97.7x RT/core`).
+  3. **Dynamic Subsystem & GPU Texture Hibernation (`src/autodj/mixer.*`, `src/audio/audio_engine.*`, `src/ui/app_window*.cpp`)**:
+     - Deferred `AutoDjMixer` heavy DSP allocations (`RubberBandStretcher` $\times 2$, `Freeverb`, `DubEcho`, `Varispeed`, `2 s` Deck A history buffer) until a transition is scheduled or triggered, and automatically hibernated them (`hibernate_heavy_dsp()`) whenever standard non-AutoDJ playback runs.
+     - Gated `visualizer_ring_` SPSC pushes and `FftAnalyzer` FFTW computation behind `AudioEngine::set_visualizer_active(ui_visible)` (`0` pushes/FFTs when minimized or hidden to tray).
+     - Added automatic GPU texture & FBO hibernation: Linux `AeroGlassRenderer` Kawase FBOs allocate lazily only on translucent Kawase themes; `spectrogram_tex_` frees when leaving `Spectrogram` mode; `editor_art_tex_` and `viewer_art_tex_` free immediately on modal close; and CPU RGBA pixel vectors (`up to 10 MB` `1600×1600`) `.swap()`-free right after GPU upload.
+  4. **Compact XGA (`1024×768`) / WXGA (`1280×800`) Scaling, `"Help"` Hit-Test Fix, Button Centering & `1:1` Center-Cropped Cover Art (`src/ui/panels/*.cpp`, `src/ui/theme.*`, `tests/`)**:
+     - Added `75%`, `85%`, and `90%` UI scale modes alongside automatic compact downscaling in `Auto (DPI / Resolution)` (`~0.75x–0.80x` at `1024×768`, `~0.85x–0.90x` at `1280×800`) and proportional Top Deck, EQ 11-slider, Library Tree, and Queue pane widths.
+     - Fixed the unclickable top-bar `"Help"` button on lower resolutions by replacing the hardcoded `290px` drag threshold with dynamically measured `titlebar_drag_min_x_..titlebar_drag_max_x_` bounds (plus popup-open drag suppression) across both Win32 `WM_NCHITTEST` and Linux `SDL_SetWindowHitTest`.
+     - Improved vertical/horizontal button label centering and prevented text clipping across toolbar, Transport, `[EQ] | [Options]`, `[Clear]`/`[Reset Sort]`/`[Rescan]`, `[Library Actions / Manage]`, and Queue buttons, and updated `draw_album_art_box()` to **center-crop** non-square cover art inside `1:1` preview boxes while keeping the click-to-open **Album Art Viewer** uncropped.
+  5. **Documentation & `_temp/UI_prototype.html` Synchronization (`AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, `_temp/UI_prototype.html`)**:
+     - Updated `_temp/UI_prototype.html` to reflect the current production interface (`280px | 1fr | 220px | 400px` Top Deck, `[EQ] | [Options]`, 4 workspace tabs, relational `?` search bar, center-cropped `1:1` cover box, and parent-aligned queue dropdowns).
+     - Updated `AGENTS.md`, `docs/ROADMAP.md`, and `docs/ARCHITECTURE.md`, adding **Section 6: End-to-End System Interoperation & Dynamic Resource Lifecycle** (complete sequence diagram, startup-to-shutdown walkthrough, and subsystem hibernation matrix).
+- **Immediate Next Steps for Next Session**:
+  1. Keep `feat/win7-port` ready for hands-on testing on both real legacy Windows 7 hardware (`dist/xcMusic-v1.0.0-win7-x64.zip`) and Linux (`dist/xcMusic-v1.0.0-linux-x86_64.tar.gz`); once the user signs off, merge `feat/win7-port` $\rightarrow$ `develop` (and optionally tag a dual-platform `v1.1.0` release on `main`).
+  2. Begin future UI facelift design iterations on top of the updated `_temp/UI_prototype.html` or start parallel feature tracks (`Track N1: feat/lan-mesh` or `Track N2: feat/wan-gateway`).
+
+### Session 26 — 2026-11-26: Track W (`feat/win7-port`) — Full Windows 7 SP1 x64 Port Implementation, Live VM Verification & Portable Packaging
+- **Completed**:
+  1. **Live Windows 7 SP1 x64 Automation Bridge & Toolchain Bootstrap (`tools/`, `scripts/`, `third_party/`)**:
+     - Updated `scripts/setup_deps.sh` and `.gitignore` to vendor header-only `third_party/xxhash/xxhash.h` (`XXH_INLINE_ALL`) and static `third_party/rubberband/single/RubberBandSingle.cpp` (`rubberband_win` CMake target).
+     - Implemented `tools/xcm_win7_agent.cpp` (installed into `%LOCALAPPDATA%\xcMusicAgent\xcm_win7_agent.exe` + `Startup` in the Windows 7 SP1 x64 QEMU VM `win7-sp1`), `tools/win7_set_res.cpp` (`1440×900×32` desktop mode), and host job/screenshot driver `scripts/win7_vm_run.py` over `<repo>/vm_share` (`Z:\`).
+  2. **Milestone W1 — Platform Abstraction Layer, OpenGL 2.1 Fallback & Win32 Desktop Service (`src/platform/`, `src/core/`, `src/ui/`)**:
+     - Added `src/platform/platform_fs.{hpp,cpp}` providing UTF-8 $\leftrightarrow$ UTF-16 conversion (`MultiByteToWideChar` / `WideCharToMultiByte`), `fs_from_utf8`, `fs_to_utf8`, `fopen_utf8` (`_wfopen`), `is_file_writable_utf8` (`_waccess`), case-insensitive Win32 `path_is_within_directory`, RFC-compliant Windows `file:///C:/...` URI formatting, logical drive & removable drive enumeration (`GetLogicalDrives` / `GetDriveTypeW`), `FOLDERID_Music` discovery, and temp cover-art cache path resolution.
+     - Updated `src/core/app_paths.cpp` and `src/ui/theme_loader.cpp` for Windows (`GetModuleFileNameW`, `%LOCALAPPDATA%\xcMusic\xcmusic.db` via `SHGetKnownFolderPath(FOLDERID_LocalAppData)`, `%APPDATA%\xcMusic\themes` via `FOLDERID_RoamingAppData`, and `--portable` beside `xcMusic.exe`).
+     - Implemented `src/platform/win32_desktop_service.cpp` + `src/platform/platform_desktop.hpp` fulfilling the `mpris_service.h` interface natively on Windows 7: `Shell_NotifyIconW` system tray icon + UTF-16 track tooltip + right-click context menu, `WM_APPCOMMAND` + `RegisterHotKey` (`VK_MEDIA_*`) media key dispatch, Windows 7 `ITaskbarList3` taskbar progress bar (`TBPF_NORMAL` / `TBPF_PAUSED`) + 3 Aero Peek thumbnail buttons (`Prev`, `Play/Pause`, `Next`), `SHOpenFolderAndSelectItems` (`Explore Item Folder`), and real Win32 message-loop verification (`xcm_mpris_verify_loopback`).
+     - Upgraded `src/ui/app_window.{hpp,cpp}` and `src/ui/aero_glass.{hpp,cpp}` to support **OpenGL 3.3 Core (`#version 330 core`)** primary context creation with automatic **OpenGL 2.1 (`#version 120` + VBO quad + `GL_EXT_framebuffer_object`)** fallback (`XCMUSIC_FORCE_GL21=1` or drivers reporting `< 3.3`), and fixed `main.cpp` / `AppWindow::shutdown()` teardown ordering so `window.shutdown()` detaches Win32 subclassing prior to `xcm_mpris_destroy()`.
+  3. **Milestone W2 — End-to-End UTF-16 Audio/TagLib/DB I/O, Windows Audio Backends & DWM Aero Glass (`src/audio/`, `src/db/`, `src/ui/`, `src/platform/win32_dwm_glass.cpp`)**:
+     - Wired `miniaudio` Windows backend priorities (`WASAPI`, `DirectSound`, `WinMM`) in `src/audio/audio_engine.cpp` and `src/ui/panels/top_deck.cpp`.
+     - Converted all file opens across `src/audio/decoder.cpp` (`ma_decoder_init_file_w`, `ov_open_callbacks`, `op_open_callbacks` with 64-bit `_fseeki64`/`_ftelli64` over `_wfopen`), `src/db/library_scanner.cpp` (`TagLib::FileRef(const wchar_t*)` + UTF-16 cover art reading), `src/db/database.cpp`, `src/ui/ui_state_*.cpp` (`.m3u8` import/export & directory walks), `src/ui/panels/{browser_panel,modals}.cpp` (including Windows `[C:\]` / `[Z:\]` drive buttons), and `src/main.cpp` (`CommandLineToArgvW` + `AttachConsole`).
+     - Added Windows 7 font discovery in `src/ui/theme.cpp` (`%WINDIR%\Fonts`: `Consolas`, `Segoe UI` Latin/Cyrillic/Greek, `Meiryo` Japanese `.ttc`, `Microsoft YaHei` CJK `.ttc`, `Malgun Gothic` Korean, `Tahoma`).
+     - Implemented `src/platform/win32_dwm_glass.cpp` (`PlatformBackdropBlur`) dynamically loading `dwmapi.dll` (`DwmIsCompositionEnabled` / `DwmEnableBlurBehindWindow`) for native Windows 7 DWM Aero Glass with automatic Kawase OpenGL fallback when DWM composition is disabled.
+  4. **Milestone W3 — Windows Resources, Cross-Platform CMake, Portable Zip Packaging & Full Verification (`CMakeLists.txt`, `packaging/win7/`, `scripts/`, `tests/`)**:
+     - Added `scripts/gen_win_icon.py`, multi-resolution `assets/icons/xcmusic.ico` (`16/32/48/256`), `packaging/win7/xcmusic.manifest` (Win7–Win11 `supportedOS` + `dpiAware`), and `packaging/win7/xcmusic.rc` (`IDI_ICON1` + `VS_VERSION_INFO`), compiled via `windres` (`-mwindows` GUI subsystem for `xcMusic.exe`, console subsystem for `xcMusic_tests.exe`).
+     - Added Track W multi-script UTF-8/UTF-16 round-trip verification (Cyrillic, Japanese, Korean, Latin-Extended paths across TagLib, `TrackDecoder`, cover art, SQLite WAL, and `.m3u8`) in `tests/test_db_library.cpp` and live `WASAPI | DirectSound | WinMM` hardware backend cycling in `tests/test_audio_dsp.cpp`.
+     - Implemented `scripts/build_win7.sh` and `scripts/package_win7.sh` assembling `dist/xcMusic-v1.0.0-win7-x64.zip` (`7.1 MB`) + `.sha256` with automated PE import auditing (17 PE binaries verified: 0 Win8+/UCRT imports, 0 unresolved DLLs, 0 test/demo symbols, 5 themes).
+     - Verified all 4 build targets (`Linux Debug + CTest 6/6`, `Linux Portable Release .tar.gz`, `Win7 Debug + native Win7 VM CTest 6/6`, and `Win7 Portable Release .zip` including live `1440×900` Windows 7 desktop runs in both OpenGL 3.3 Core and OpenGL 2.1 `windows7_aero` modes with clean `WM_CLOSE` exit `0x00000000`).
+- **Immediate Next Steps for Next Session**:
+  1. Keep `feat/win7-port` available for user hands-on testing on Windows 7 SP1 x64 (`dist/xcMusic-v1.0.0-win7-x64.zip` or `C:\Users\xcmdev\xcMusic_portable\` inside `win7-sp1`); once the user signs off on stability, merge `feat/win7-port` $\rightarrow$ `develop` (and optionally tag a dual-platform `v1.1.0` release on `main`).
+  2. Or begin one of the remaining parallel feature tracks off `develop` (`Track N1: feat/lan-mesh` or `Track N2: feat/wan-gateway`).
+
+### Session 25 — 2026-11-26: Track W (`feat/win7-port`) — Readiness Audit, Toolchain & QEMU/KVM VM Specification
+- **Completed**:
+  1. **Branch Initialization & Workspace Staging (`.gitignore`, `vm_share/`)**:
+     - Created dedicated feature branch `feat/win7-port` off `develop` (`v1.0.0`) so mainline `develop` and `main` remain untouched until the Windows 7 port is fully verified.
+     - Created git-ignored `vm_share/{agent,jobs,results,stage,mesa}` inside the repository root for zero-copy QEMU SMB sharing (`\\10.0.2.4\qemu` $\rightarrow$ `Z:\`) with the Windows 7 SP1 x64 VM.
+  2. **Host Toolchain & PE Import Audit (`/usr/x86_64-w64-mingw32/sys-root/mingw/`)**:
+     - Verified installed Fedora 44 `mingw64-SDL3-3.4.20`, `mingw64-crt-13.0.0`, `mingw64-winpthreads-13.0.0`, `mingw64-libstdc++-16.2.1`, and `mingw64-libgcc-16.2.1` via `objdump -p`: all link `msvcrt.dll` (not UCRT) and contain zero Windows 8+/10+ static PE imports (`WaitOnAddress`, `GetSystemTimePreciseAsFileTime`, `CreateFile2`, etc.).
+     - Specified missing Fedora host packages (`mingw64-gcc`, `mingw64-gcc-c++`, `mingw64-headers`, `mingw64-sqlite`, `mingw64-taglib`, `mingw64-libogg`, `mingw64-libvorbis`, `mingw64-opus`, `mingw64-opusfile`, `mingw64-freetype`, `mingw64-fftw`, plus QEMU/KVM `@virtualization` & `samba`).
+  3. **Finalized Track W Design & Testing Decisions**:
+     - **Hypervisor**: **QEMU / KVM (`virt-manager` on `qemu:///session`)** stored at `/home/extreme/_Data/VMs/win7-sp1-x64/`, paired with **Mesa3D `opengl32.dll` (`llvmpipe` x64)** to test both OpenGL 3.3 Core and OpenGL 2.1 (`MESA_GL_VERSION_OVERRIDE=2.1`) rendering paths.
+     - **VM Automation**: Workspace shared folder (`<repo>/vm_share` $\rightarrow$ `Z:\`) + self-compiled Win32 Session-1 Startup Agent (`xcm_win7_agent.exe`) + `virsh -c qemu:///session` CLI for automated CTest runs, live GUI/audio/tray testing, and desktop screenshot capture inside Session 1.
+     - **OpenGL Rendering**: OpenGL 3.3 Core (`#version 330 core`) primary with automatic OpenGL 2.1 (`#version 120`) fallback for older Win7 GPUs and VMs, plus runtime-loaded Win7 DWM Aero Glass (`DwmIsCompositionEnabled` / `DwmEnableBlurBehindWindow` with Kawase GL fallback).
+     - **Dependencies**: Vendor header-only `xxhash.h` and static `RubberBand` in `third_party/`, link remaining libraries via Fedora `mingw64-*` packages, and bundle runtime `.dll`s cleanly in `scripts/package_win7.sh`.
+- **Immediate Next Steps for Next Session** (once host `dnf` packages and Win7 QEMU VM are provisioned):
+  1. Extend `scripts/setup_deps.sh` (or `scripts/setup_deps_win7.sh`) to fetch `third_party/xxhash/xxhash.h` and `third_party/rubberband/`, and add `scripts/build_win7.sh` (`mingw64-cmake` targeting `_WIN32_WINNT=0x0601` into `build-win64/`).
+  2. Build and install `tools/xcm_win7_agent.cpp` (`Z:\agent\xcm_win7_agent.exe`) into the Windows 7 VM Startup folder and verify end-to-end automated execution + screenshot capture.
+  3. Begin **Milestone W1**: extract `src/platform/` (`platform_paths`, `platform_fs` UTF-8 $\leftrightarrow$ UTF-16, `platform_desktop`, `platform_glass`, `platform_fonts`), add OpenGL 2.1 fallback support, and verify `SDL3` + OpenGL + `miniaudio` WASAPI startup inside the Windows 7 SP1 x64 VM.
 
 ### Session 24 — 2026-11-25: Phase 17 (`v1.0.0`) — Linux Portable Client Packaging & Production Release
 - **Completed**:
@@ -413,7 +495,7 @@
      - Implement per-deck 3-Band Linkwitz-Riley (`LR4`, $24\text{ dB/oct}$ at $200\text{ Hz}$ and $3500\text{ Hz}$) crossover filters and integrate `librubberband` real-time time-stretcher/pitch-shifter synced to the master fractional beat clock $\Phi(t)$.
      - Implement click-free Beat-Looper ($5\text{ ms}$ raised-cosine crossfade splice), beat-synced Dub Echo Freeze-Out delay + sweeping 2nd-order Butterworth HPF (`60 Hz` $\rightarrow$ `2.5 kHz`, $Q = 1.4$), and automated execution of transition templates `T1`–`T4` in `AudioEngine`.
 
-### Session 6 — 2026-11-15: Phase 4.5 (Patch `v0.2.1`) — Player Refinements & Polish (`_temp/notes.txt`)
+### Session 6 — 2026-11-15: Phase 4.5 (Patch `v0.2.1`) — Player Refinements & Polish
 - **Completed**:
   1. **Media Library Track Table & Cumulative Multi-Level Sorting (`src/db/database.*`, `src/db/library_scanner.*`, `src/ui/ui_state.*`, `src/ui/app_window.cpp`)**:
      - Added `disc_num` to `tracks` table in `xcmusic.db` (with automatic `ALTER TABLE` migration) and extracted `DISCNUMBER`/`DISC`/`TPOS` tags in `LibraryScanner::scan_single_file`.
@@ -454,11 +536,11 @@
   3. **Toggleable "Close to Tray" Minimization Logic (`src/db/database.cpp`, `src/ui/ui_state.cpp`, `src/ui/app_window.cpp`)**:
      - Added `close_to_tray` to `UiState` and persisted it in `player_session` inside `xcmusic.db` (with automatic schema migration for existing DBs), exposed via the `[Options]` panel (`Close [X] to System Tray`) and the top `Options` menu.
      - Updated `[X]` and `SDL_EVENT_WINDOW_CLOSE_REQUESTED` handling (`AppWindow::request_window_close_or_tray`) to hide the `SDL_Window` (`SDL_HideWindow`) and suspend OpenGL/ImGui rendering while keeping the main loop, `AudioEngine`, AutoDJ engine, and `MPRIS2`/Tray D-Bus services running until restored or quit (`Ctrl+Q` / Tray `Quit`).
-  4. **Roadmap Update for Patch `v0.2.1` (`_temp/notes.txt`)**:
-     - Added **Phase 4.5 (`v0.2.1` — Player Refinements & Polish)** to `docs/ROADMAP.md` and `docs/ARCHITECTURE.md` covering all 7 categories from `_temp/notes.txt`.
+  4. **Roadmap Update for Patch `v0.2.1`**:
+     - Added **Phase 4.5 (`v0.2.1` — Player Refinements & Polish)** to `docs/ROADMAP.md` and `docs/ARCHITECTURE.md` covering all 7 refinement categories.
 
 - **Immediate Next Steps for Next Session**:
-  1. **Phase 4.5 (Patch `v0.2.1` — Player Refinements & Polish from `_temp/notes.txt`)**:
+  1. **Phase 4.5 (Patch `v0.2.1` — Player Refinements & Polish)**:
      - Implement toggleable columns, `disc_num` metadata, additional sortable columns, and cumulative `std::stable_sort` + `[Reset Sort]` in the Media Library Track Table.
      - Update `About xcMusic` with live version string (`v0.2.1`), clickable third-party library acknowledgements, and `LICENSE.md` (`AGPL-3.0-or-later`).
      - Add `Keyboard Shortcuts...` modal window to the `Help` dropdown menu.

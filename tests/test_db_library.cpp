@@ -7,6 +7,7 @@
 #include "core/app_paths.hpp"
 #include "db/database.hpp"
 #include "db/library_scanner.hpp"
+#include "platform/platform_fs.hpp"
 #include "ui/ui_state.hpp"
 
 #include <cmath>
@@ -14,7 +15,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <sys/stat.h>
 #include <unordered_set>
 #include <taglib/fileref.h>
 #include <taglib/tag.h>
@@ -400,16 +400,20 @@ int run_suite_db_library() {
             return 1;
         }
 
-        std::string ro_wav = (tmp_dir / "98_ReadOnly.wav").string();
+        std::string ro_wav = fs_to_utf8(tmp_dir / "98_ReadOnly.wav");
         write_test_wav_file(ro_wav, 44100, 1500, 120.0f, true);
-        ::chmod(ro_wav.c_str(), 0444);
+        fs::permissions(fs_from_utf8(ro_wav),
+                        fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                        fs::perm_options::remove, ec);
         xcm::TrackTagUpdate ro_upd{};
         ro_upd.field_mask = xcm::OVR_TITLE;
         ro_upd.title = "Should Fail";
         std::string ro_err;
         bool ro_ok = xcm::LibraryScanner::write_tags_to_file(ro_wav, ro_upd, &ro_err);
-        ::chmod(ro_wav.c_str(), 0644);
-        fs::remove(ro_wav, ec);
+        fs::permissions(fs_from_utf8(ro_wav),
+                        fs::perms::owner_write,
+                        fs::perm_options::add, ec);
+        fs::remove(fs_from_utf8(ro_wav), ec);
         if (ro_ok || ro_err.empty()) {
             std::fprintf(stderr, "[FAIL] Phase 7 read-only file write should fail with error.\n");
             return 1;
@@ -971,6 +975,76 @@ int run_suite_db_library() {
         }
     }
     std::printf("  [OK] Phase 15 Relational Numeric Search Engine (=, <, <=, >, >=, 12 numeric fields, units, unset exclusion)\n");
+
+    // 9. Track W: Cross-Platform UTF-8 <-> UTF-16 Multi-Script File I/O, TagLib, Decoder, Cover Art & M3U8
+    {
+        const fs::path uni_dir = tmp_dir / xcm::fs_from_utf8("Unicode_Čudna_Кино_夜の曲_밤편지");
+        fs::create_directories(uni_dir, ec);
+        const std::string uni_wav = xcm::fs_to_utf8(uni_dir / xcm::fs_from_utf8("01_Đorđe_Кино_夜曲_아이유.wav"));
+        const std::string uni_cov = xcm::fs_to_utf8(uni_dir / xcm::fs_from_utf8("cover.png"));
+        const std::string uni_m3u = xcm::fs_to_utf8(uni_dir / xcm::fs_from_utf8("Плейлист_夜.m3u8"));
+        const std::string uni_dbp = xcm::fs_to_utf8(uni_dir / xcm::fs_from_utf8("База_夜.db"));
+
+        if (!write_test_wav_file(uni_wav, 44100, 1600, 124.0f, true) ||
+            !write_test_png_2x2(uni_cov)) {
+            std::fprintf(stderr, "[FAIL] Track W failed to create multi-script Unicode test files.\n");
+            return 1;
+        }
+
+        xcm::TrackTagUpdate u_upd{};
+        u_upd.field_mask = xcm::OVR_TITLE | xcm::OVR_ARTIST | xcm::OVR_ALBUM;
+        u_upd.title      = "Noćni Let (夜の旅)";
+        u_upd.artist     = "Đorđe & Кино";
+        u_upd.album      = "아이유 — Čudna Šuma";
+        std::string u_err;
+        if (!xcm::LibraryScanner::write_tags_to_file(uni_wav, u_upd, &u_err)) {
+            std::fprintf(stderr, "[FAIL] Track W Unicode TagLib write failed: %s\n", u_err.c_str());
+            return 1;
+        }
+
+        xcm::DbTrackRecord u_rec{};
+        if (!xcm::LibraryScanner::scan_single_file(uni_wav, u_rec, &u_err) ||
+            u_rec.title != u_upd.title || u_rec.artist != u_upd.artist || u_rec.album != u_upd.album) {
+            std::fprintf(stderr, "[FAIL] Track W Unicode TagLib scan readback mismatch (%s).\n", u_err.c_str());
+            return 1;
+        }
+
+        xcm::TrackDecoder u_dec;
+        float pcm_probe[256]{};
+        if (!u_dec.open(uni_wav, 44100) || u_dec.read_stereo_frames(pcm_probe, 128) != 128) {
+            std::fprintf(stderr, "[FAIL] Track W Unicode TrackDecoder PCM read failed.\n");
+            return 1;
+        }
+
+        xcm::CoverArtDecoded u_art{};
+        if (!xcm::LibraryScanner::extract_cover_art(uni_wav, 256, u_art, true) || !u_art.ok ||
+            u_art.art_uri.rfind("file://", 0) != 0) {
+            std::fprintf(stderr, "[FAIL] Track W Unicode folder cover art extraction failed.\n");
+            return 1;
+        }
+
+        xcm::DatabaseManager u_db;
+        if (!u_db.open(uni_dbp) || !u_db.upsert_track(u_rec) || u_db.load_all_tracks().size() != 1) {
+            std::fprintf(stderr, "[FAIL] Track W Unicode SQLite WAL database round-trip failed.\n");
+            return 1;
+        }
+
+        if (!xcm::DatabaseManager::export_m3u8(uni_m3u, {u_rec})) {
+            std::fprintf(stderr, "[FAIL] Track W Unicode M3U8 export failed.\n");
+            return 1;
+        }
+        auto imported_uni = xcm::DatabaseManager::import_m3u8(uni_m3u);
+        if (imported_uni.size() != 1 || imported_uni[0] != u_rec.filepath) {
+            std::fprintf(stderr, "[FAIL] Track W Unicode M3U8 import round-trip failed.\n");
+            return 1;
+        }
+
+        if (!xcm::path_is_within_directory(u_rec.filepath, xcm::fs_to_utf8(uni_dir))) {
+            std::fprintf(stderr, "[FAIL] Track W Unicode path_is_within_directory check failed.\n");
+            return 1;
+        }
+    }
+    std::printf("  [OK] Track W Multi-Script UTF-8/UTF-16 I/O (TagLib, Decoder, Cover Art, SQLite WAL & M3U8)\n");
     return 0;
 }
 

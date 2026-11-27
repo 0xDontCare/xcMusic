@@ -1,5 +1,6 @@
 #include "db/library_scanner.hpp"
 #include "audio/decoder.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,7 +11,6 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <unistd.h>
 
 #include <fileref.h>
 #include <tag.h>
@@ -187,6 +187,15 @@ bool decode_rgba_and_downsample(const unsigned char* raw_pixels, int w, int h,
     return true;
 }
 
+TagLib::FileRef open_taglib_fileref(const std::string& utf8_path) {
+#ifdef _WIN32
+    const std::wstring wpath = utf8_to_wide(utf8_path);
+    return wpath.empty() ? TagLib::FileRef() : TagLib::FileRef(wpath.c_str());
+#else
+    return TagLib::FileRef(utf8_path.c_str());
+#endif
+}
+
 std::string cache_embedded_cover_bytes(const char* data, size_t len) {
     if (!data || len < 8) return "";
     const auto* u = reinterpret_cast<const uint8_t*>(data);
@@ -199,21 +208,12 @@ std::string cache_embedded_cover_bytes(const char* data, size_t len) {
         ext = ".bmp";
     }
 
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const char* xdg_run = std::getenv("XDG_RUNTIME_DIR");
-    fs::path dir = (xdg_run && xdg_run[0] != '\0' && fs::is_directory(xdg_run, ec))
-                       ? fs::path(xdg_run)
-                       : fs::temp_directory_path(ec);
-    char fname[64];
-    std::snprintf(fname, sizeof(fname), "xcmusic_cover_%u%s", static_cast<unsigned int>(getuid()), ext);
-    fs::path out_path = dir / fname;
-
+    const std::filesystem::path out_path = temp_cover_cache_path(ext);
     std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return "";
     ofs.write(data, static_cast<std::streamsize>(len));
     if (!ofs.good()) return "";
-    return std::string("file://") + out_path.string();
+    return path_to_file_uri(fs_to_utf8(out_path));
 }
 
 } // namespace
@@ -232,7 +232,7 @@ void LibraryScanner::stop() {
 
 bool LibraryScanner::is_supported_audio_file(const std::string& filepath) {
     // Reject obvious non-audio metadata/playlist/image files quickly, then check magic signature
-    std::string ext = to_lower_ascii(std::filesystem::path(filepath).extension().string());
+    std::string ext = to_lower_ascii(fs_to_utf8(fs_from_utf8(filepath).extension()));
     if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".gif" ||
         ext == ".bmp" || ext == ".webp" || ext == ".txt" || ext == ".md"  ||
         ext == ".cue" || ext == ".log"  || ext == ".m3u" || ext == ".m3u8"||
@@ -334,13 +334,15 @@ bool LibraryScanner::scan_single_file(const std::string& filepath,
                                       std::string* out_error) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!fs::exists(filepath, ec) || !fs::is_regular_file(filepath, ec)) {
+    const fs::path input_p = fs_from_utf8(filepath);
+    if (!fs::exists(input_p, ec) || !fs::is_regular_file(input_p, ec)) {
         if (out_error) *out_error = "File does not exist: " + filepath;
         return false;
     }
 
-    fs::path canon_p = fs::weakly_canonical(filepath, ec);
-    std::string canon_str = ec ? filepath : canon_p.string();
+    fs::path canon_p = fs::weakly_canonical(input_p, ec);
+    const fs::path& eff_p = ec ? input_p : canon_p;
+    std::string canon_str = fs_to_utf8(eff_p);
 
     // Validate magic signature AND actual codec decodability before indexing
     AudioStreamInfo decoded_info{};
@@ -348,8 +350,8 @@ bool LibraryScanner::scan_single_file(const std::string& filepath,
         return false;
     }
 
-    uint64_t fsize = fs::file_size(canon_str, ec);
-    auto ftime = fs::last_write_time(canon_str, ec);
+    uint64_t fsize = fs::file_size(eff_p, ec);
+    auto ftime = fs::last_write_time(eff_p, ec);
     int64_t now_ts = current_unix_sec();
     int64_t mtime = ec ? now_ts : file_time_to_unix_sec(ftime);
 
@@ -358,9 +360,9 @@ bool LibraryScanner::scan_single_file(const std::string& filepath,
     out_rec.mtime           = mtime;
     out_rec.file_size       = fsize;
     out_rec.track_id        = DatabaseManager::compute_track_id(canon_str, mtime);
-    out_rec.title           = canon_p.stem().string();
+    out_rec.title           = fs_to_utf8(eff_p.stem());
     out_rec.artist          = "Unknown Artist";
-    out_rec.album           = canon_p.parent_path().filename().string();
+    out_rec.album           = fs_to_utf8(eff_p.parent_path().filename());
     if (out_rec.album.empty()) out_rec.album = "Unknown Album";
     out_rec.genre           = "Unknown";
     out_rec.codec_type      = decoded_info.codec_name;
@@ -381,7 +383,7 @@ bool LibraryScanner::scan_single_file(const std::string& filepath,
     out_rec.global_energy  = 0.55f + 0.35f * static_cast<float>((out_rec.track_id >> 20) & 0xFF) / 255.0f;
     out_rec.vocal_activity = 0.15f + 0.55f * static_cast<float>((out_rec.track_id >> 8) & 0xFF) / 255.0f;
 
-    TagLib::FileRef fref(canon_str.c_str());
+    TagLib::FileRef fref = open_taglib_fileref(canon_str);
     if (!fref.isNull()) {
         if (TagLib::Tag* tag = fref.tag()) {
             std::string t_title   = trim_whitespace(tag->title().to8Bit(true));
@@ -488,20 +490,21 @@ bool LibraryScanner::write_tags_to_file(const std::string& filepath,
                                         std::string* out_error) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (filepath.empty() || !fs::exists(filepath, ec) || !fs::is_regular_file(filepath, ec)) {
+    const fs::path fpath = fs_from_utf8(filepath);
+    if (filepath.empty() || !fs::exists(fpath, ec) || !fs::is_regular_file(fpath, ec)) {
         if (out_error) *out_error = "File does not exist or is not a regular file: " + filepath;
         return false;
     }
 
     // Explicit read-only / write permission check before opening TagLib
-    if (::access(filepath.c_str(), W_OK) != 0) {
+    if (!is_file_writable_utf8(filepath)) {
         if (out_error) {
             *out_error = "Cannot write tags (file is read-only or permission denied): " + filepath;
         }
         return false;
     }
 
-    TagLib::FileRef fref(filepath.c_str());
+    TagLib::FileRef fref = open_taglib_fileref(filepath);
     if (fref.isNull() || !fref.file()) {
         if (out_error) {
             *out_error = "TagLib could not open file for tag writing: " + filepath;
@@ -648,16 +651,17 @@ size_t LibraryScanner::scan_directories_sync(DatabaseManager& db, const std::vec
     for (const auto& folder : folders) {
         if (cancel_requested_.load(std::memory_order_acquire)) break;
         std::error_code ec;
-        if (!fs::exists(folder, ec) || !fs::is_directory(folder, ec)) continue;
+        const fs::path folder_p = fs_from_utf8(folder);
+        if (!fs::exists(folder_p, ec) || !fs::is_directory(folder_p, ec)) continue;
 
         auto iter = fs::recursive_directory_iterator(
-            folder, fs::directory_options::skip_permission_denied, ec);
+            folder_p, fs::directory_options::skip_permission_denied, ec);
         for (const auto& entry : iter) {
             if (cancel_requested_.load(std::memory_order_acquire)) break;
             std::error_code file_ec;
             if (!entry.is_regular_file(file_ec)) continue;
-            std::string fpath = entry.path().string();
-            std::string ext = to_lower_ascii(entry.path().extension().string());
+            std::string fpath = fs_to_utf8(entry.path());
+            std::string ext = to_lower_ascii(fs_to_utf8(entry.path().extension()));
             if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".gif" ||
                 ext == ".bmp" || ext == ".webp" || ext == ".txt" || ext == ".md"  ||
                 ext == ".cue" || ext == ".log"  || ext == ".m3u" || ext == ".m3u8"||
@@ -734,16 +738,22 @@ size_t LibraryScanner::scan_directories_sync(DatabaseManager& db, const std::vec
     }
 
     // 3. Batch upsert into SQLite WAL database
+    const size_t upserted_count = parsed_records.size();
     if (!parsed_records.empty()) {
         db.upsert_tracks_batch(parsed_records);
+        std::vector<DbTrackRecord>().swap(parsed_records);
     }
+    std::vector<std::string>().swap(audio_files);
 
     int64_t now = current_unix_sec();
     for (const auto& folder : folders) {
         db.update_folder_scan_time(folder, now);
     }
 
-    return parsed_records.size();
+    db.release_cache_memory();
+    release_unused_process_memory();
+
+    return upserted_count;
 }
 
 void LibraryScanner::start_async_scan(DatabaseManager& db, const std::vector<std::string>& folders) {
@@ -773,12 +783,13 @@ bool LibraryScanner::extract_cover_art(const std::string& filepath,
 
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (filepath.empty() || !fs::exists(filepath, ec)) {
+    const fs::path fpath = fs_from_utf8(filepath);
+    if (filepath.empty() || !fs::exists(fpath, ec)) {
         return false;
     }
 
     // 1. Try embedded picture from TagLib 2.0 unified complexProperties("PICTURE")
-    TagLib::FileRef fref(filepath.c_str());
+    TagLib::FileRef fref = open_taglib_fileref(filepath);
     if (!fref.isNull() && fref.tag()) {
         auto pictures = fref.tag()->complexProperties("PICTURE");
         for (const auto& pic_map : pictures) {
@@ -812,7 +823,7 @@ bool LibraryScanner::extract_cover_art(const std::string& filepath,
     }
 
     // 2. Fallback: look for standard album art filenames in the track's parent directory
-    fs::path dir = fs::path(filepath).parent_path();
+    fs::path dir = fpath.parent_path();
     static constexpr const char* kCoverNames[] = {
         "cover.jpg", "cover.jpeg", "cover.png",
         "folder.jpg", "folder.jpeg", "folder.png",
@@ -823,7 +834,11 @@ bool LibraryScanner::extract_cover_art(const std::string& filepath,
         fs::path candidate = dir / name;
         if (fs::exists(candidate, ec) && fs::is_regular_file(candidate, ec)) {
             int w = 0, h = 0, comp = 0;
-            unsigned char* pixels = stbi_load(candidate.string().c_str(), &w, &h, &comp, 4);
+            unsigned char* pixels = nullptr;
+            if (std::FILE* img_fp = fopen_utf8(fs_to_utf8(candidate), "rb")) {
+                pixels = stbi_load_from_file(img_fp, &w, &h, &comp, 4);
+                std::fclose(img_fp);
+            }
             if (pixels) {
                 bool ok = decode_rgba_and_downsample(pixels, w, h, max_dim, out.width, out.height, out.rgba);
                 stbi_image_free(pixels);
@@ -835,7 +850,7 @@ bool LibraryScanner::extract_cover_art(const std::string& filepath,
                     out.source_label    = std::string("Folder (") + name + ")";
                     if (resolve_art_uri) {
                         fs::path canon_cov = fs::weakly_canonical(candidate, ec);
-                        out.art_uri = std::string("file://") + (ec ? candidate.string() : canon_cov.string());
+                        out.art_uri = path_to_file_uri(fs_to_utf8(ec ? candidate : canon_cov));
                     }
                     return true;
                 }

@@ -1,5 +1,6 @@
 #include "ui/wayland_blur.hpp"
 
+#include <SDL3/SDL.h>
 #include <cstring>
 #include <wayland-client.h>
 
@@ -139,8 +140,9 @@ void WaylandBackdropBlur::on_registry_global(void* data, wl_registry* reg,
 void WaylandBackdropBlur::on_registry_global_remove(void* /*data*/, wl_registry* /*reg*/, uint32_t /*name*/) {
 }
 
-bool WaylandBackdropBlur::init(SDL_Window* window) {
+bool WaylandBackdropBlur::init(void* native_window) {
     shutdown();
+    SDL_Window* window = static_cast<SDL_Window*>(native_window);
     if (!window) return false;
 
     const char* driver = SDL_GetCurrentVideoDriver();
@@ -302,6 +304,10 @@ void WaylandBackdropBlur::shutdown() {
     last_enabled_     = false;
     last_w_           = 0;
     last_h_           = 0;
+}
+
+bool WaylandBackdropBlur::has_compositor_blur() const noexcept {
+    return has_ext_blur() || kde_manager_ != nullptr;
 }
 
 const char* WaylandBackdropBlur::backend_name() const noexcept {

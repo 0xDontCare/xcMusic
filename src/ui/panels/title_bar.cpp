@@ -27,14 +27,19 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
                               pal.bevel_inner_color, pal.bevel_outer_color);
     }
 
-    ImGui::SetCursorPos(ImVec2(8.0f * s, 3.0f * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * s, 0.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * s, 2.0f * s));
+    const float btn_h = std::round(20.0f * s);
+    const float btn_y = std::floor((tb_h - btn_h) * 0.5f);
+    const float txt_y = std::floor((tb_h - ImGui::GetFontSize()) * 0.5f);
 
-    // App Icon badge + Menus: [Icon] File | Play | Options | View | Help
+    ImGui::SetCursorPos(ImVec2(std::round(8.0f * s), btn_y));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(std::round(5.0f * s), 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(2.0f * s), 0.0f));
+
+    // App Icon badge + Menus: [xc] File | Play | Options | View | Help
     ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
     ImGui::PushStyleColor(ImGuiCol_Text, pal.text_on_accent);
-    ImGui::SmallButton("xc");
+    const float xc_w = std::max(std::round(24.0f * s), ImGui::CalcTextSize("xc").x + std::round(10.0f * s));
+    ImGui::Button("xc", ImVec2(xc_w, btn_h));
     ImGui::PopStyleColor(2);
 
     static constexpr const char* kMenuLabels[5] = {"File", "Play", "Options", "View", "Help"};
@@ -59,11 +64,13 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
     ImVec2 btn_max[5];
     for (int m = 0; m < 5; ++m) {
         ImGui::SameLine();
+        ImGui::SetCursorPosY(btn_y);
         const bool is_open = (open_menu_idx == m);
         if (is_open) {
             ImGui::PushStyleColor(ImGuiCol_Button, pal.bg_active_tab);
         }
-        if (ImGui::Button(kMenuLabels[m])) {
+        const float lbl_w = ImGui::CalcTextSize(kMenuLabels[m]).x + std::round(12.0f * s);
+        if (ImGui::Button(kMenuLabels[m], ImVec2(lbl_w, btn_h))) {
             ImGui::OpenPopup(kMenuPopups[m]);
             open_menu_idx = m;
         }
@@ -83,6 +90,7 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
 
         if (m + 1 < 5) {
             ImGui::SameLine();
+            ImGui::SetCursorPosY(txt_y);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_chrome_secondary), "|");
         }
     }
@@ -284,17 +292,22 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
             }
 
             if (begin_aligned_submenu("UI Scale")) {
-                static const char* kScaleLabels[6] = {
-                    "Auto (DPI / Resolution)",
-                    "100% (1.00x)",
-                    "125% (1.25x)",
-                    "150% (1.50x)",
-                    "175% (1.75x)",
-                    "200% (2.00x)"
+                struct ScaleOption { int mode; const char* label; };
+                static constexpr ScaleOption kScaleOpts[] = {
+                    {0, "Auto (DPI / Resolution)"},
+                    {6, "75% (0.75x)"},
+                    {7, "85% (0.85x)"},
+                    {8, "90% (0.90x)"},
+                    {1, "100% (1.00x)"},
+                    {2, "125% (1.25x)"},
+                    {3, "150% (1.50x)"},
+                    {4, "175% (1.75x)"},
+                    {5, "200% (2.00x)"}
                 };
-                for (int sm = 0; sm < 6; ++sm) {
-                    if (ImGui::MenuItem(kScaleLabels[sm], nullptr, state_.ui_scale_mode == sm)) {
-                        state_.ui_scale_mode = sm;
+                for (const auto& opt : kScaleOpts) {
+                    if (ImGui::MenuItem(opt.label, nullptr, state_.ui_scale_mode == opt.mode)) {
+                        state_.ui_scale_mode = opt.mode;
+                        state_.mark_session_dirty();
                     }
                 }
                 ImGui::EndMenu();
@@ -325,35 +338,44 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
     }
     ImGui::PopStyleVar(2);
 
-    // Centered Title: xcMusic (with soft Aero text-halo legibility when enabled by theme)
+    // Right Window Controls: [_] [#] [X] — dynamically sized & centered so glyphs never clip
+    const float wbtn_w  = std::max(std::round(28.0f * s), ImGui::CalcTextSize("[#]").x + std::round(8.0f * s));
+    const float wbtn_sp = std::round(4.0f * s);
+    const float right_pad = std::round(6.0f * s);
+    const float win_ctrl_x = width - (wbtn_w * 3.0f + wbtn_sp * 2.0f + right_pad);
+
+    // Record exact draggable titlebar span strictly between "Help" right edge and "[_]" left edge
+    titlebar_drag_min_x_ = (btn_max[4].x - p_min.x) + std::round(6.0f * s);
+    titlebar_drag_max_x_ = win_ctrl_x - std::round(6.0f * s);
+
+    // Centered Title: xcMusic (clipped strictly inside the free span so it never overlaps menus)
     const char* title_str = state_.autodj_enabled ? "xcMusic [AutoDJ Active]" : "xcMusic";
     ImVec2 title_sz = ImGui::CalcTextSize(title_str);
-    draw_aero_halo_text(dl,
-                        ImVec2(p_min.x + (width - title_sz.x) * 0.5f, p_min.y + (tb_h - title_sz.y) * 0.5f),
-                        pal.text_chrome, title_str, pal.text_halo, pal.halo_color);
+    const float free_span = titlebar_drag_max_x_ - titlebar_drag_min_x_;
+    if (free_span > title_sz.x + 8.0f) {
+        const float ideal_x = (width - title_sz.x) * 0.5f;
+        const float clamped_x = std::clamp(ideal_x, titlebar_drag_min_x_ + 4.0f, titlebar_drag_max_x_ - title_sz.x - 4.0f);
+        draw_aero_halo_text(dl,
+                            ImVec2(p_min.x + clamped_x, p_min.y + std::floor((tb_h - title_sz.y) * 0.5f)),
+                            pal.text_chrome, title_str, pal.text_halo, pal.halo_color);
+    }
 
-    // Right Window Controls: [_] [#] [X]
     if (glass_chrome_btns) {
         ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(255, 255, 255, 38));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(220, 242, 255, 110));
         ImGui::PushStyleColor(ImGuiCol_Text,          pal.text_chrome);
     }
-    ImGui::SetCursorPos(ImVec2(width - 96.0f * s, 3.0f * s));
-    if (ImGui::Button("[_]", ImVec2(26.0f * s, 20.0f * s))) {
-        SDL_MinimizeWindow(window_);
+    ImGui::SetCursorPos(ImVec2(win_ctrl_x, btn_y));
+    if (ImGui::Button("[_]", ImVec2(wbtn_w, btn_h))) {
+        minimize_window();
     }
-    ImGui::SameLine();
-    if (ImGui::Button("[#]", ImVec2(26.0f * s, 20.0f * s))) {
-        SDL_WindowFlags wf = SDL_GetWindowFlags(window_);
-        if (wf & SDL_WINDOW_MAXIMIZED) {
-            SDL_RestoreWindow(window_);
-        } else {
-            SDL_MaximizeWindow(window_);
-        }
+    ImGui::SameLine(0.0f, wbtn_sp);
+    if (ImGui::Button("[#]", ImVec2(wbtn_w, btn_h))) {
+        toggle_maximize_window();
     }
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, wbtn_sp);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(210, 50, 50, 255));
-    if (ImGui::Button("[X]", ImVec2(26.0f * s, 20.0f * s))) {
+    if (ImGui::Button("[X]", ImVec2(wbtn_w, btn_h))) {
         request_window_close_or_tray();
     }
     ImGui::PopStyleColor();

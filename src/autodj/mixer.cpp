@@ -437,14 +437,26 @@ bool AutoDjMixer::init(float sample_rate) {
     xcm_lr4_init(&deck_b_xo_, sample_rate_);
     xcm_biquad_reset(&deck_b_roll_hpf_);
     xcm_biquad_set_highpass_bw2(&deck_b_roll_hpf_, sample_rate_, 20.0f);
+    xcm_ms_carve_init(&deck_b_ms_carve_, sample_rate_);
+    xcm_biquad_reset(&deck_a_riser_hpf_);
+    xcm_biquad_set_highpass_q(&deck_a_riser_hpf_, sample_rate_, 60.0f, 1.4f);
+    xcm_transient_gate_init(&transient_gate_, sample_rate_);
 
-    // 2.0 seconds max Dub Echo delay capacity (e.g. 131072 frames @ 44.1/48 kHz)
+    // Heavy DSP processors (RubberBand phase-vocoders, Freeverb, DubEcho, 2s Varispeed history)
+    // stay hibernated until AutoDJ or manual Dual-Deck mixing is actually engaged.
+    heavy_dsp_allocated_ = false;
+    reset();
+    initialized_ = true;
+    return true;
+}
+
+bool AutoDjMixer::ensure_heavy_dsp_allocated() {
+    if (!initialized_) return false;
+    if (heavy_dsp_allocated_) return true;
+
     if (!xcm_dub_echo_init(&deck_a_dub_echo_, sample_rate_, 131072)) {
         return false;
     }
-
-    // Phase 16 (T5-T10) Classical DSP transition primitives
-    xcm_ms_carve_init(&deck_b_ms_carve_, sample_rate_);
     if (!xcm_freeverb_init(&deck_a_freeverb_, sample_rate_)) {
         xcm_dub_echo_free(&deck_a_dub_echo_);
         return false;
@@ -455,9 +467,6 @@ bool AutoDjMixer::init(float sample_rate) {
         xcm_dub_echo_free(&deck_a_dub_echo_);
         return false;
     }
-    xcm_biquad_reset(&deck_a_riser_hpf_);
-    xcm_biquad_set_highpass_q(&deck_a_riser_hpf_, sample_rate_, 60.0f, 1.4f);
-    xcm_transient_gate_init(&transient_gate_, sample_rate_);
 
     deck_a_history_cap_ = varispeed_max;
     deck_a_history_.assign(deck_a_history_cap_ * 2, 0.0f);
@@ -471,26 +480,23 @@ bool AutoDjMixer::init(float sample_rate) {
         RubberBand::RubberBandStretcher::OptionPhaseLaminar;
 
     stretcher_b_ = std::make_unique<RubberBand::RubberBandStretcher>(
-        static_cast<size_t>(sample_rate_), 2, rb_opts, 1.0, 1.0
-    );
+        static_cast<size_t>(sample_rate_), 2, rb_opts, 1.0, 1.0);
     stretcher_a_glide_ = std::make_unique<RubberBand::RubberBandStretcher>(
-        static_cast<size_t>(sample_rate_), 2, rb_opts, 1.0, 1.0
-    );
+        static_cast<size_t>(sample_rate_), 2, rb_opts, 1.0, 1.0);
 
     constexpr size_t kScratchFrames = 2048;
-    rb_in_interleaved_.resize(kScratchFrames * 2, 0.0f);
-    rb_in_l_.resize(kScratchFrames, 0.0f);
-    rb_in_r_.resize(kScratchFrames, 0.0f);
-    rb_out_l_.resize(kScratchFrames, 0.0f);
-    rb_out_r_.resize(kScratchFrames, 0.0f);
+    rb_in_interleaved_.assign(kScratchFrames * 2, 0.0f);
+    rb_in_l_.assign(kScratchFrames, 0.0f);
+    rb_in_r_.assign(kScratchFrames, 0.0f);
+    rb_out_l_.assign(kScratchFrames, 0.0f);
+    rb_out_r_.assign(kScratchFrames, 0.0f);
 
-    reset();
-    initialized_ = true;
+    heavy_dsp_allocated_ = true;
     return true;
 }
 
-void AutoDjMixer::shutdown() {
-    if (!initialized_) {
+void AutoDjMixer::hibernate_heavy_dsp() {
+    if (!heavy_dsp_allocated_) {
         return;
     }
     stretcher_b_.reset();
@@ -500,11 +506,26 @@ void AutoDjMixer::shutdown() {
     xcm_varispeed_free(&deck_a_varispeed_);
     looper_.reset();
     micro_looper_.reset();
-    deck_a_history_.clear();
-    fx_capture_scratch_.clear();
+
+    std::vector<float>().swap(deck_a_history_);
+    std::vector<float>().swap(fx_capture_scratch_);
+    std::vector<float>().swap(rb_in_interleaved_);
+    std::vector<float>().swap(rb_in_l_);
+    std::vector<float>().swap(rb_in_r_);
+    std::vector<float>().swap(rb_out_l_);
+    std::vector<float>().swap(rb_out_r_);
+
     deck_a_history_cap_    = 0;
     deck_a_history_write_  = 0;
     deck_a_history_filled_ = 0;
+    heavy_dsp_allocated_   = false;
+}
+
+void AutoDjMixer::shutdown() {
+    if (!initialized_) {
+        return;
+    }
+    hibernate_heavy_dsp();
     initialized_ = false;
 }
 
@@ -513,13 +534,15 @@ void AutoDjMixer::reset() {
     xcm_lr4_reset(&deck_b_xo_);
     xcm_biquad_reset(&deck_b_roll_hpf_);
     xcm_biquad_set_highpass_bw2(&deck_b_roll_hpf_, sample_rate_, 20.0f);
-    xcm_dub_echo_reset(&deck_a_dub_echo_);
     xcm_ms_carve_reset(&deck_b_ms_carve_);
-    xcm_freeverb_reset(&deck_a_freeverb_);
-    xcm_varispeed_reset(&deck_a_varispeed_);
     xcm_biquad_reset(&deck_a_riser_hpf_);
     xcm_biquad_set_highpass_q(&deck_a_riser_hpf_, sample_rate_, 60.0f, 1.4f);
     xcm_transient_gate_reset(&transient_gate_);
+    if (heavy_dsp_allocated_) {
+        xcm_dub_echo_reset(&deck_a_dub_echo_);
+        xcm_freeverb_reset(&deck_a_freeverb_);
+        xcm_varispeed_reset(&deck_a_varispeed_);
+    }
     if (stretcher_b_) stretcher_b_->reset();
     if (stretcher_a_glide_) stretcher_a_glide_->reset();
     looper_.reset();
@@ -572,6 +595,7 @@ void AutoDjMixer::schedule_transition(const TransitionCommand& cmd,
     if (transition_active_ && !engage_immediately) {
         return;
     }
+    ensure_heavy_dsp_allocated();
 
     scheduled_cmd_     = cmd;
     has_scheduled_cmd_ = true;
@@ -732,6 +756,9 @@ bool AutoDjMixer::skip_to_out_cue_and_engage(TrackDecoder& deck_a_decoder,
 }
 
 void AutoDjMixer::set_manual_override(TransitionTemplateId tpl, float progress_0_to_1, bool active) {
+    if (active) {
+        ensure_heavy_dsp_allocated();
+    }
     manual_override_               = active;
     telemetry_.active_template     = tpl;
     telemetry_.transition_progress = std::clamp(progress_0_to_1, 0.0f, 1.0f);
@@ -1509,6 +1536,9 @@ size_t AutoDjMixer::process_block(TrackDecoder& deck_a,
                                   bool& out_promote_deck_b) {
     out_promote_deck_b = false;
     if (!initialized_ || !out_stereo || frames == 0 || !deck_a.is_open()) {
+        return 0;
+    }
+    if (!ensure_heavy_dsp_allocated()) {
         return 0;
     }
 

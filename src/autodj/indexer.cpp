@@ -1,5 +1,6 @@
 #include "autodj/indexer.hpp"
 #include "audio/decoder.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -355,6 +356,36 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
         return false;
     }
 
+    // Separate Mid and Side signals for fast contiguous STFT windowing
+    std::vector<float> mid_pcm(num_frames);
+    std::vector<float> side_pcm(num_frames);
+    double global_rms_accum = 0.0;
+    for (size_t i = 0; i < num_frames; ++i) {
+        const float l = stereo_lr[2 * i];
+        const float r = stereo_lr[2 * i + 1];
+        mid_pcm[i]  = 0.5f * (l + r);
+        side_pcm[i] = 0.5f * (l - r);
+        global_rms_accum += static_cast<double>(l * l + r * r) * 0.5;
+    }
+
+    return analyze_mid_side_pcm_44k1(track_id, mid_pcm, side_pcm, global_rms_accum, out_analysis, bpm_hint);
+}
+
+bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
+                                           std::vector<float>& mid_pcm,
+                                           std::vector<float>& side_pcm,
+                                           double global_rms_accum,
+                                           MirTrackAnalysis& out_analysis,
+                                           float bpm_hint) {
+    out_analysis = MirTrackAnalysis{};
+    out_analysis.track_id = track_id;
+
+    const size_t num_frames = std::min(mid_pcm.size(), side_pcm.size());
+    if (num_frames < static_cast<size_t>(kStftSize)) {
+        out_analysis.status = 2; // FAILED
+        return false;
+    }
+
     const auto& tables = MirDspTables::instance();
     static thread_local ThreadFftwContext fft_ctx;
     if (!fft_ctx.plan) {
@@ -366,20 +397,6 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
     if (num_stft_frames < 4) {
         out_analysis.status = 2;
         return false;
-    }
-
-    // Separate Mid and Side signals for fast contiguous STFT windowing
-    std::vector<float> mid_pcm(num_frames);
-    std::vector<float> side_pcm(num_frames);
-    double global_rms_accum = 0.0;
-    for (size_t i = 0; i < num_frames; ++i) {
-        float l = stereo_lr[2 * i];
-        float r = stereo_lr[2 * i + 1];
-        float m = 0.5f * (l + r);
-        float s = 0.5f * (l - r);
-        mid_pcm[i]  = m;
-        side_pcm[i] = s;
-        global_rms_accum += static_cast<double>(l * l + r * r) * 0.5;
     }
 
     const float raw_rms = static_cast<float>(std::sqrt(global_rms_accum / static_cast<double>(num_frames)));
@@ -1351,6 +1368,10 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
         out_analysis.cues.push_back(cue);
     }
 
+    // Release full-track Mid/Side PCM buffers immediately now that STFT & per-cue vocal/stereo passes are complete
+    std::vector<float>().swap(mid_pcm);
+    std::vector<float>().swap(side_pcm);
+
     out_analysis.vocal_activity = !out_analysis.cues.empty()
         ? (total_vocal_accum / static_cast<float>(out_analysis.cues.size()))
         : 0.0f;
@@ -1469,40 +1490,104 @@ bool MirIndexer::analyze_single_file(uint64_t track_id,
         return false;
     }
 
-    const int stream_sr = decoder.stream_info().sample_rate_hz;
+    const int stream_sr = (decoder.stream_info().sample_rate_hz > 0)
+                              ? decoder.stream_info().sample_rate_hz
+                              : kSampleRate;
     const double est_dur = std::max(1.0, decoder.duration_sec());
-    std::vector<float> raw_lr;
-    raw_lr.reserve(static_cast<size_t>(est_dur * stream_sr * 2) + 8192);
+    const size_t est_44k_frames = static_cast<size_t>(est_dur * static_cast<double>(kSampleRate)) + 4096u;
+
+    // Stream-decode chunks directly into 44.1 kHz Mid/Side planar vectors,
+    // avoiding duplicate full-track raw_lr + resampled_lr stereo allocations.
+    std::vector<float> mid_pcm;
+    std::vector<float> side_pcm;
+    mid_pcm.reserve(est_44k_frames);
+    side_pcm.reserve(est_44k_frames);
+    double global_rms_accum = 0.0;
 
     constexpr size_t kChunkFrames = 16384;
-    std::vector<float> chunk(kChunkFrames * 2);
-    while (true) {
-        size_t got = decoder.read_stereo_frames(chunk.data(), kChunkFrames);
-        if (got == 0) break;
-        raw_lr.insert(raw_lr.end(), chunk.begin(), chunk.begin() + static_cast<ptrdiff_t>(got * 2));
+    if (stream_sr == kSampleRate) {
+        std::vector<float> chunk(kChunkFrames * 2);
+        while (true) {
+            const size_t got = decoder.read_stereo_frames(chunk.data(), kChunkFrames);
+            if (got == 0) break;
+            for (size_t i = 0; i < got; ++i) {
+                const float l = chunk[2 * i];
+                const float r = chunk[2 * i + 1];
+                mid_pcm.push_back(0.5f * (l + r));
+                side_pcm.push_back(0.5f * (l - r));
+                global_rms_accum += static_cast<double>(l * l + r * r) * 0.5;
+            }
+        }
+    } else {
+        // Streaming linear resampler from stream_sr (e.g. 48000 Hz Opus/Vorbis) -> 44100 Hz
+        // Maintains 1 boundary frame across chunks to produce output identical to resample_stereo_to_44k1.
+        std::vector<float> chunk((kChunkFrames + 1) * 2, 0.0f);
+        const double ratio = static_cast<double>(stream_sr) / static_cast<double>(kSampleRate);
+        uint64_t total_src_frames = 0;
+        size_t   dst_idx          = 0;
+        float    last_l           = 0.0f;
+        float    last_r           = 0.0f;
+        bool     has_prev         = false;
+
+        while (true) {
+            float* read_dst = has_prev ? &chunk[2] : &chunk[0];
+            const size_t got = decoder.read_stereo_frames(read_dst, kChunkFrames);
+            if (got == 0) break;
+
+            const uint64_t base_frame = has_prev ? (total_src_frames - 1u) : 0u;
+            const size_t   avail      = got + (has_prev ? 1u : 0u);
+            total_src_frames += got;
+
+            while (true) {
+                const double   src_pos = static_cast<double>(dst_idx) * ratio;
+                const uint64_t idx0    = static_cast<uint64_t>(src_pos);
+                if (idx0 + 1u >= base_frame + avail) {
+                    break;
+                }
+                const size_t local0 = static_cast<size_t>(idx0 - base_frame);
+                const float  frac   = static_cast<float>(src_pos - static_cast<double>(idx0));
+                const float  l      = chunk[2 * local0]     * (1.0f - frac) + chunk[2 * (local0 + 1)]     * frac;
+                const float  r      = chunk[2 * local0 + 1] * (1.0f - frac) + chunk[2 * (local0 + 1) + 1] * frac;
+                mid_pcm.push_back(0.5f * (l + r));
+                side_pcm.push_back(0.5f * (l - r));
+                global_rms_accum += static_cast<double>(l * l + r * r) * 0.5;
+                ++dst_idx;
+            }
+
+            last_l   = chunk[2 * (avail - 1)];
+            last_r   = chunk[2 * (avail - 1) + 1];
+            chunk[0] = last_l;
+            chunk[1] = last_r;
+            has_prev = true;
+        }
+
+        if (total_src_frames > 0) {
+            const size_t expected_dst = std::max<size_t>(
+                1, static_cast<size_t>(std::llround((static_cast<double>(total_src_frames) * static_cast<double>(kSampleRate)) /
+                                                    static_cast<double>(stream_sr))));
+            while (dst_idx < expected_dst) {
+                mid_pcm.push_back(0.5f * (last_l + last_r));
+                side_pcm.push_back(0.5f * (last_l - last_r));
+                global_rms_accum += static_cast<double>(last_l * last_l + last_r * last_r) * 0.5;
+                ++dst_idx;
+            }
+        }
     }
     decoder.close();
 
-    size_t raw_frames = raw_lr.size() / 2;
-    if (raw_frames == 0) {
+    const size_t num_frames = mid_pcm.size();
+    if (num_frames == 0) {
         out_analysis = MirTrackAnalysis{};
         out_analysis.track_id = track_id;
         out_analysis.status   = 2;
         return false;
     }
 
-    if (static_cast<uint32_t>(stream_sr) != kSampleRate) {
-        std::vector<float> resampled_lr;
-        resample_stereo_to_44k1(raw_lr.data(), raw_frames, static_cast<uint32_t>(stream_sr), resampled_lr);
-        raw_lr     = std::move(resampled_lr);
-        raw_frames = raw_lr.size() / 2;
-    }
-
     if (out_audio_duration_sec) {
-        *out_audio_duration_sec = static_cast<double>(raw_frames) / static_cast<double>(kSampleRate);
+        *out_audio_duration_sec = static_cast<double>(num_frames) / static_cast<double>(kSampleRate);
     }
 
-    return analyze_stereo_pcm_44k1(track_id, raw_lr.data(), raw_frames, out_analysis, bpm_hint);
+    return analyze_mid_side_pcm_44k1(track_id, mid_pcm, side_pcm, global_rms_accum, out_analysis, bpm_hint);
 }
 
 size_t MirIndexer::run_indexing_batch(DatabaseManager& db, const std::vector<DbTrackRecord>& pending) {
@@ -1519,14 +1604,15 @@ size_t MirIndexer::run_indexing_batch(DatabaseManager& db, const std::vector<DbT
 
     const auto t_start = std::chrono::steady_clock::now();
 
-    const unsigned int hw_threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    // Cap concurrent full-track STFT/SSM workers to 4 to bound peak transient RAM while preserving per-core throughput
+    const unsigned int hw_threads = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
     const size_t num_workers = std::min<size_t>(hw_threads, pending.size());
 
     std::atomic<size_t> next_idx{0};
     std::atomic<double> total_audio_sec{0.0};
     std::mutex batch_mutex;
     std::vector<MirTrackAnalysis> finished_batch;
-    finished_batch.reserve(32);
+    finished_batch.reserve(16);
     size_t total_persisted = 0;
 
     auto worker_fn = [&]() {
@@ -1546,7 +1632,7 @@ size_t MirIndexer::run_indexing_batch(DatabaseManager& db, const std::vector<DbT
                     std::lock_guard<std::mutex> lock(batch_mutex);
                     finished_batch.push_back(std::move(ana));
                     total_persisted++;
-                    if (finished_batch.size() >= 16) {
+                    if (finished_batch.size() >= 8) {
                         to_flush.swap(finished_batch);
                     }
                 }
@@ -1572,7 +1658,12 @@ size_t MirIndexer::run_indexing_batch(DatabaseManager& db, const std::vector<DbT
 
     if (!finished_batch.empty()) {
         db.save_mir_analysis_batch(finished_batch);
+        std::vector<MirTrackAnalysis>().swap(finished_batch);
     }
+
+    // Reclaim SQLite page cache and fragmented per-worker heap arenas back to the OS
+    db.release_cache_memory();
+    release_unused_process_memory();
 
     const auto t_end = std::chrono::steady_clock::now();
     const double wall_sec = std::max(

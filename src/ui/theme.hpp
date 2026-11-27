@@ -142,6 +142,8 @@ ImU32 spectrogram_heatmap_color(float norm_val, ThemeId theme_id) noexcept;
 void draw_album_art_box(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
                         const UiTrack* track, const ThemePalette& pal,
                         double anim_time, bool is_playing,
-                        ImTextureID cover_tex = ImTextureID_Invalid);
+                        ImTextureID cover_tex = ImTextureID_Invalid,
+                        int tex_width = 0,
+                        int tex_height = 0);
 
 } // namespace xcm
