@@ -19,9 +19,9 @@ At the start of any new session or subagent task:
 
 ## 2. Project Summary & Tech Stack
 
-- **Target Platforms**:
-  - **Primary (`main` / `develop`)**: `x86_64` Linux with **Wayland** display server (`SDL3` native Wayland backend + OpenGL 3.3 Core / EGL, with automatic OpenGL 2.1 fallback).
-  - **Parallel Port (`feat/win7-port`)**: **Windows 7 SP1 x64** (and newer x64 Windows) cross-compiled from Fedora Linux via `MinGW-w64` (`_WIN32_WINNT=0x0601`, native Win32 `HWND` + **Direct3D 9 HAL** primary renderer with runtime-loaded Windows 7 **Direct3D 11 WARP** fallback and zero `SDL3` / OpenGL dependency on Windows, `WASAPI`/`DirectSound`/`WinMM`, runtime-loaded DWM Aero Glass, Win32 Tray/`ITaskbarList3`/native dialogs, OS memory-mapped fonts, and UTF-16 file I/O).
+- **Target Platforms (`main` / `develop`)**:
+  - **Linux (`x86_64` Wayland)**: `SDL3` native Wayland backend + OpenGL 3.3 Core / EGL (with automatic OpenGL 2.1 fallback), `PipeWire` / `PulseAudio` / `ALSA Direct`, `sd-bus` MPRIS2 + `StatusNotifierItem` tray, Wayland backdrop blur + Kawase FBO glass, and Fontconfig + `mmap` fonts.
+  - **Windows (`x86_64` Windows 7 SP1+)**: Cross-compiled from Fedora Linux via `MinGW-w64` (`_WIN32_WINNT=0x0601`, native Win32 `HWND` + **Direct3D 9 HAL** primary renderer with runtime-loaded Windows 7 **Direct3D 11 WARP** fallback and zero `SDL3` / OpenGL dependency on Windows, `WASAPI`/`DirectSound`/`WinMM`, runtime-loaded DWM Aero Glass, Win32 Tray/`ITaskbarList3`/native dialogs, `MapViewOfFile` memory-mapped fonts, and UTF-16 file I/O).
 - **Languages**: **C17** (low-level audio callbacks, lock-free ring buffers, biquad filters, DSP primitives, `sd-bus` MPRIS2) and **C++20** (application state, SQLite3 database layer, TagLib scanner, AutoDJ Beam Search planner, platform abstraction layer, Dear ImGui UI).
 - **Build System**: **CMake** ($\ge 3.25$) + **Ninja**, assisted by helper scripts in `scripts/`.
 - **Key Dependencies**:
@@ -37,7 +37,7 @@ xcMusic/
 ├── AGENTS.md                 # This guide (entry point for all agents)
 ├── CMakeLists.txt            # Root CMake build (xcmusic_core, xcMusic, optional xcMusic_tests/CTest)
 ├── _temp/                    # Original design specs (UI prototype HTML/PNG & AutoDJ_Spec.md)
-    ├── assets/
+├── assets/
 │   └── icons/                # Application icons (xcmusic.svg, xcmusic.png, xcmusic.ico)
 ├── docs/
 │   ├── ARCHITECTURE.md       # Threading model, SQLite WAL schema, DSP, UI & E2E system lifecycle
@@ -100,7 +100,7 @@ xcMusic/
   ```bash
   ./scripts/package_linux.sh
   ```
-- **Cross-compile & package Windows 7 SP1 x64 build (`feat/win7-port`)**:
+- **Cross-compile & package Windows 7 SP1+ x64 build (`dist/xcMusic-<version>-win7-x64.zip`)**:
   ```bash
   ./scripts/build_win7.sh Debug
   python3 scripts/win7_vm_run.py --cmd 'Z:\stage\xcMusic_tests.exe' --workdir 'Z:\stage'

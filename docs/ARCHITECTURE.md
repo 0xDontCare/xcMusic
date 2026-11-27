@@ -237,7 +237,7 @@ CREATE TABLE IF NOT EXISTS session_queue (
 
 ---
 
-## 5. Production Architecture (`v0.8.0` – `v1.0.0`) & Parallel Long-Term Tracks
+## 5. Production Architecture (`v0.8.0` – `v1.0.1`) & Parallel Long-Term Tracks
 
 ### 5.1 Build Targets, Real-Time Hardening & Portable Linux Packaging (`v0.8.0` & `v1.0.0`)
 - **Single-Compilation Target Split**: All non-entrypoint application sources compile once into the internal `xcmusic_core` static library target. `xcMusic` links `xcmusic_core` + slim `src/main.cpp` (supporting `--version`, `--print-paths`, `--portable`, `--db-path`, and launch paths) with zero embedded test code; when `-DXCMUSIC_BUILD_TESTS=ON`, CMake additionally builds a standalone `xcMusic_tests` executable (`tests/*.cpp`) registered with `CTest`.
@@ -278,7 +278,7 @@ CREATE TABLE IF NOT EXISTS session_queue (
 - **Mood & FX Gating**: High-energy FX strategies (`T7`–`T10`) require elevated track energy/arousal and respect a persisted `autodj_allow_fx_transitions` toggle so calm/ambient sessions remain smooth.
 
 ### 5.4 Parallel Long-Term Tracks Architecture
-- **Track W (`feat/win7-port` — Windows 7 SP1 x64, Completed on Feature Branch)**:
+- **Track W (`v1.0.1` — Windows 7 SP1+ x64 Native Port & Dual-OS Optimization, Released on `main`)**:
   - Isolates OS-specific integrations cleanly behind `SDL3`-free `src/platform/` (`platform_fs` UTF-8 $\leftrightarrow$ UTF-16 + Windows logical drive/portable discovery + `_heapmin()`/`HeapCompact`, `platform_desktop` + `win32_desktop_service.cpp`, `platform_glass` + `win32_dwm_glass.cpp`), `src/core/app_paths.cpp` (`%LOCALAPPDATA%\xcMusic\xcmusic.db`, `GetModuleFileNameW`, `--portable`), `src/ui/theme_loader.cpp` (`%APPDATA%\xcMusic\themes`), and `src/ui/theme.cpp` (read-only `MapViewOfFile` memory-mapped `%WINDIR%\Fonts` deduplicated to 1 font per script group).
   - Cross-compiled from Fedora Linux via `MinGW-w64` (`_WIN32_WINNT=0x0601`, `msvcrt.dll`, zero Win8+/UCRT PE imports, zero `SDL3` / OpenGL linkage on Windows) using vendored header-only `xxhash.h` + static `RubberBandSingle.cpp` (`rubberband_win`) alongside `mingw64-*` libraries and embedded Win32 icon/DPI/compatibility manifest (`packaging/win7/`).
   - Uses a dedicated native Win32 `HWND` + **Direct3D 9 Hardware (`D3DDEVTYPE_HAL`)** primary renderer (`src/ui/app_window_win32.cpp`) for near-zero CPU/GPU overhead and universal compatibility across 2006–2012+ Windows 7 hardware, with automatic runtime-loaded **`d3d11.dll` WARP** fallback (`src/ui/imgui_dx11_win7.cpp`, precompiled `level_9_1` DXBC shaders) for driverless `Standard VGA` VMs, runtime-loaded Windows 7 **DWM Aero Glass** (`DwmIsCompositionEnabled` / `DwmEnableBlurBehindWindow` in `dwmapi.dll`), `miniaudio` **`WASAPI` / `DirectSound` / `WinMM`** live backend switching, Win32 `Shell_NotifyIconW` tray + `WM_APPCOMMAND` / `VK_MEDIA_*` hotkeys + `ITaskbarList3` progress & Aero Peek thumbnail buttons + `SHOpenFolderAndSelectItems`, native Win32 file/folder dialogs, and end-to-end UTF-16 (`wchar_t*`) I/O. Packaged into a self-contained `dist/xcMusic-<version>-win7-x64.zip` via `scripts/package_win7.sh`.

@@ -5,15 +5,29 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Track W (`feat/win7-port`: Windows 7 SP1 x64 Native Port & Dual-OS Optimization) — Completed & Verified on Real Hardware + VM** (isolated on `feat/win7-port` branched off `develop` at `v1.0.0`).
-- **Active Branch**: `feat/win7-port` (`develop` and `main` remain untouched at `v1.0.0` pending manual user sign-off).
+- **Current Phase**: **Release `v1.0.1` (Track W Windows 7 SP1+ x64 Native Port & Dual-OS Optimization) — Merged & Tagged** (`develop` and `main` at `v1.0.1`, ready for `Track N1` or `Track N2`).
+- **Active Branch**: `develop` (`main` tagged at `v1.0.1`; `feat/win7-port` merged).
 - **Build Status**:
-  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, 6/6 CTest suites passing) and `Release` (`./scripts/package_linux.sh`, `dist/xcMusic-v1.0.0-linux-x86_64.tar.gz` verified outside repo tree).
-  - **Windows 7 SP1 (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, 6/6 `xcMusic_tests.exe` suites passing natively inside the Windows 7 SP1 x64 QEMU/KVM VM) and `Release` (`./scripts/package_win7.sh`, `dist/xcMusic-v1.0.0-win7-x64.zip` at `5.9 MB` verified with 0 `SDL3`/OpenGL DLLs, 0 Win8+/UCRT PE imports, **`32.68 MB` Working Set / `21.68 MB` Private Commit**, and live `1024×768` XGA Direct3D sessions).
+  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, 6/6 CTest suites passing) and `Release` (`./scripts/package_linux.sh`, `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz` verified outside repo tree).
+  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, 6/6 `xcMusic_tests.exe` suites passing natively inside the Windows 7 SP1 x64 QEMU/KVM VM and confirmed on real legacy Windows 7 hardware) and `Release` (`./scripts/package_win7.sh`, `dist/xcMusic-v1.0.1-win7-x64.zip` at `5.9 MB` verified with 0 `SDL3`/OpenGL DLLs, 0 Win8+/UCRT PE imports, and **`32.68 MB` Working Set / `21.68 MB` Private Commit**).
 
 ---
 
 ## Session Log
+
+### Session 28 — 2026-11-27: Release `v1.0.1` — Merge `feat/win7-port` into `develop` & `main`, Version Bump & Dual-OS Release Packaging
+- **Completed**:
+  1. **Branch Integration & `v1.0.1` Version Bump (`src/core/version.hpp`, `CMakeLists.txt`, `packaging/win7/xcmusic.{rc,manifest}`, `AGENTS.md`, `docs/*`)**:
+     - Following real-hardware confirmation across both Linux and legacy Windows 7 systems, merged `feat/win7-port` (`--no-ff`) into `develop`.
+     - Bumped application and resource metadata to **`v1.0.1`** (`1.0.1`, build date `2026-11-27`), and updated `AGENTS.md`, `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, and `docs/PROGRESS.md` to promote Windows 7 SP1+ x64 alongside Linux/Wayland on mainline `develop` and `main`.
+  2. **Full Dual-OS Release Verification & Tagging (`dist/`, `main`)**:
+     - Rebuilt and verified Linux `Debug` + `ctest -j6` (`6/6` passing), Windows 7 `Debug` (`0` warnings), `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz` (`package_linux.sh`), and `dist/xcMusic-v1.0.1-win7-x64.zip` (`package_win7.sh`).
+     - Merged `develop` $\rightarrow$ `main` (`--no-ff`), created annotated release tag **`v1.0.1`**, cleaned up the temporary `feat/win7-port` branch, and checked out `develop`.
+- **Immediate Next Steps for Next Session**:
+  1. Select and branch the next Parallel Long-Term Track off `develop`:
+     - **Track N1 (`feat/lan-mesh`)**: LAN Library Federation (`/xcmusic/v1/*` HTTPS/TLS + mDNS/UDP peer discovery + PIN/TOFU pairing, `network_peers`/`remote_tracks` + compact MIR descriptor sync, and RT-safe `RemoteTrackCache` HTTP byte-range prefetching for hybrid local/LAN AutoDJ `T1`–`T10` mixing).
+     - **Track N2 (`feat/wan-gateway`)**: Self-Hosted WAN Gateway (`xcMusic --gateway`, federated LAN catalog aggregation, on-the-fly Opus cellular transcoding, optional OpenSubsonic `/rest/*` compatibility layer, and native Android companion app).
+  2. Or begin a UI facelift pass building on `_temp/UI_prototype.html`.
 
 ### Session 27 — 2026-11-27: Track W (`feat/win7-port`) — Native Win32 + Direct3D 9 / D3D11 WARP Backend, Memory & MIR RSS Optimization, Dynamic Subsystem Hibernation & Compact XGA UX
 - **Completed**:

@@ -324,7 +324,7 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 
 The following tracks run on **independent parallel branches** branched off `develop` (post-Phase 14) so mainline Linux stability is never disrupted.
 
-### Track W (`feat/win7-port`): Windows 7 SP1 x64 Native Port
+### Track W (`v1.0.1`, Merged from `feat/win7-port`): Windows 7 SP1 x64 Native Port & Dual-OS Optimization
 - [x] **Milestone W1 — Platform Abstraction Layer & Native Win32 / Direct3D 9 Windowing (`src/platform/`, `src/ui/`)**:
   - [x] Extract Linux/POSIX specifics behind clean `SDL3`-free `src/platform/` interfaces: `platform_paths` (XDG vs `%APPDATA%`/`%LOCALAPPDATA%`, executable path), `platform_desktop` (MPRIS2/SNI/FileManager1 vs Win32 `Shell_NotifyIconW` tray, `WM_APPCOMMAND`/global media hotkeys, `ITaskbarList3` thumbnail buttons, `SHOpenFolderAndSelectItems`), `platform_glass` (Wayland blur vs Win7 native DWM `DwmEnableBlurBehindWindow`), and `platform_fs` (UTF-8 $\leftrightarrow$ UTF-16, logical drives, OS heap compaction).
   - [x] Implement dedicated dual-OS windowing/rendering backends (`app_window_sdl_gl.cpp` on Linux/Wayland with `SDL3` + OpenGL 3.3 Core / 2.1 fallback; `app_window_win32.cpp` + `imgui_dx11_win7.cpp` on Windows 7+ with native Win32 `HWND`, **Direct3D 9 HAL** primary hardware renderer, runtime-loaded Windows 7 **Direct3D 11 WARP** fallback for driverless VMs, native Win32 file/folder dialogs, and zero `SDL3` / OpenGL dependency on Windows).
@@ -333,8 +333,8 @@ The following tracks run on **independent parallel branches** branched off `deve
   - [x] Build/vendor x64 Windows dependencies (`SQLite3`, `TagLib`, `libvorbis`/`opusfile`, `FreeType2`, static `RubberBand`, `FFTW3f`, header-only `xxHash`) and wire `miniaudio` WASAPI / DirectSound / WinMM backend selector.
   - [x] Wrap all file opens in UTF-8 $\leftrightarrow$ UTF-16 (`_wfopen` / `TagLib::FileRef(const wchar_t*)` / `ov_open_callbacks` / `op_open_callbacks` / `ma_decoder_init_file_w`) since Windows 7 does not support UTF-8 process manifests.
   - [x] Connect `windows7_aero.theme` to authentic Win7 DWM Aero Glass (`DwmIsCompositionEnabled` / `DwmEnableBlurBehindWindow` via runtime-loaded `dwmapi.dll` with zero-FBO Aero gradient fallback when DWM composition is disabled).
-- [x] **Milestone W3 — Windows 7 Portable Packaging (`scripts/package_win7.sh`)**:
-  - [x] Produce a self-contained `xcMusic-<version>-win7-x64.zip` release verified on Windows 7 SP1 x64 across audio playback (`WASAPI`/`DirectSound`/`WinMM`), ReplayGain 2.0, AutoDJ `T1`–`T10`, multi-script UTF-16 I/O, Win32 tray/`ITaskbarList3`, compact `1024×768` XGA layout, and native Win32 + Direct3D rendering.
+- [x] **Milestone W3 — Windows 7 Portable Packaging & `v1.0.1` Release (`scripts/package_win7.sh`)**:
+  - [x] Produce a self-contained `xcMusic-<version>-win7-x64.zip` release verified on Windows 7 SP1 x64 across audio playback (`WASAPI`/`DirectSound`/`WinMM`), ReplayGain 2.0, AutoDJ `T1`–`T10`, multi-script UTF-16 I/O, Win32 tray/`ITaskbarList3`, compact `1024×768` XGA layout, and native Win32 + Direct3D rendering; merge `feat/win7-port` $\rightarrow$ `develop` $\rightarrow$ `main` and tag **`v1.0.1`**.
 
 ### Track N1 (`feat/lan-mesh`): LAN Library Federation & Hybrid Local/Streamed Mixing
 - [ ] **Milestone N1.1 — Peer Discovery, Pairing & Catalog/MIR Sync (`src/net/`)**:
@@ -364,6 +364,6 @@ The following tracks run on **independent parallel branches** branched off `deve
 | **`v0.8.1`** *(Released)* | Phase 15 | Relational Numeric Search (`<`, `<=`, `>`, `>=` across all numeric fields) & Click-to-Enlarge High-Res Album Art Viewer | `main` |
 | **`v0.9.0`** *(Released)* | Phase 16 | AutoDJ MIR `v5` (`side_mid_ratio`, `onset_density`) & Expanded Classical DSP Strategies (`T5`–`T10`) + Mood/FX Gating | `main` |
 | **`v1.0.0`** *(Released)* | Phase 17 | Self-Contained Portable Linux `.tar.gz` Packaging Script (`$ORIGIN/lib`, `themes/`, Desktop Launcher) & Production Release | `main` |
-| **Track W** *(Completed on branch)* | Parallel | Windows 7 SP1 x64 Port (`src/platform/` Abstraction, Native Win32 + Direct3D 9 / D3D11 WARP, Win7 DWM Aero Glass, Compact XGA Scaling, UTF-16 I/O, Portable Zip) | `feat/win7-port` |
+| **`v1.0.1`** *(Released)* | Track W + Patch | Windows 7 SP1+ x64 Native Port (`Win32` + `D3D9 HAL`/`D3D11 WARP`, DWM Aero, UTF-16, `5.9 MB` Zip), `mmap` Fonts, Streaming MIR, Hibernation & XGA Scaling | `main` |
 | **Track N1** | Parallel | LAN Library Federation, Peer MIR Sync & RT-Safe Hybrid Local/Streamed AutoDJ Mixing | `feat/lan-mesh` |
 | **Track N2** | Parallel | Self-Hosted WAN Gateway (`/xcmusic/v1/*` + OpenSubsonic Compat + Opus Transcoding) & Android Companion App | `feat/wan-gateway` |
