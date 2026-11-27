@@ -39,16 +39,14 @@ PlatformBackdropBlur::~PlatformBackdropBlur() {
     shutdown();
 }
 
-bool PlatformBackdropBlur::init(SDL_Window* window) {
+bool PlatformBackdropBlur::init(void* native_window) {
     shutdown();
-    if (!window) return false;
+    if (!native_window) return false;
 
-    SDL_PropertiesID props = SDL_GetWindowProperties(window);
-    if (props == 0) return false;
+    HWND hwnd = static_cast<HWND>(native_window);
+    if (!IsWindow(hwnd)) return false;
 
-    hwnd_ = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
-    if (!hwnd_) return false;
-
+    hwnd_       = hwnd;
     dwmapi_mod_ = static_cast<void*>(LoadLibraryW(L"dwmapi.dll"));
     return dwmapi_mod_ != nullptr;
 }

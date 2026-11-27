@@ -738,16 +738,22 @@ size_t LibraryScanner::scan_directories_sync(DatabaseManager& db, const std::vec
     }
 
     // 3. Batch upsert into SQLite WAL database
+    const size_t upserted_count = parsed_records.size();
     if (!parsed_records.empty()) {
         db.upsert_tracks_batch(parsed_records);
+        std::vector<DbTrackRecord>().swap(parsed_records);
     }
+    std::vector<std::string>().swap(audio_files);
 
     int64_t now = current_unix_sec();
     for (const auto& folder : folders) {
         db.update_folder_scan_time(folder, now);
     }
 
-    return parsed_records.size();
+    db.release_cache_memory();
+    release_unused_process_memory();
+
+    return upserted_count;
 }
 
 void LibraryScanner::start_async_scan(DatabaseManager& db, const std::vector<std::string>& folders) {

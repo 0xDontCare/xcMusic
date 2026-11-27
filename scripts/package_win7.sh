@@ -54,7 +54,6 @@ x86_64-w64-mingw32-strip --strip-unneeded "${STAGE_ROOT}/xcMusic.exe"
 cat > "${STAGE_ROOT}/run_xcmusic_portable.bat" <<'EOF'
 @echo off
 setlocal
-if exist "%~dp0libgallium_wgl.dll" if not defined GALLIUM_DRIVER set "GALLIUM_DRIVER=llvmpipe"
 start "" "%~dp0xcMusic.exe" --portable %*
 EOF
 sed -i 's/\r$//; s/$/\r/' "${STAGE_ROOT}/run_xcmusic_portable.bat"
@@ -102,13 +101,15 @@ win8_plus_forbidden = {
     "BCryptGenRandom", "ProcessPrng"
 }
 allowed_system_dlls = {
-    "advapi32.dll", "comctl32.dll", "dwmapi.dll", "gdi32.dll", "imm32.dll",
-    "kernel32.dll", "msvcrt.dll", "ole32.dll", "oleaut32.dll", "opengl32.dll",
-    "setupapi.dll", "shell32.dll", "shlwapi.dll", "user32.dll", "version.dll",
-    "winmm.dll"
+    "advapi32.dll", "comctl32.dll", "comdlg32.dll", "d3d9.dll", "dwmapi.dll",
+    "gdi32.dll", "imm32.dll", "kernel32.dll", "msvcrt.dll", "ole32.dll",
+    "oleaut32.dll", "setupapi.dll", "shell32.dll", "shlwapi.dll",
+    "user32.dll", "version.dll", "winmm.dll"
 }
 
 bundled = {os.path.basename(p).lower() for p in glob.glob(os.path.join(stage_dir, "*.dll"))}
+if "sdl3.dll" in bundled:
+    raise SystemExit("[FAIL] SDL3.dll must NOT be bundled on native Win32/Direct3D Windows builds!")
 pe_files = [os.path.join(stage_dir, "xcMusic.exe")] + sorted(glob.glob(os.path.join(stage_dir, "*.dll")))
 
 for pe in pe_files:

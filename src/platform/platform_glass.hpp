@@ -1,6 +1,6 @@
 #pragma once
 
-#include <SDL3/SDL.h>
+#include <cstdint>
 
 #ifndef _WIN32
 struct wl_display;
@@ -18,8 +18,7 @@ namespace xcm {
  *  - Windows 7 SP1:   enables native Desktop Window Manager (DWM) Aero Glass via
  *                     `DwmIsCompositionEnabled` + `DwmEnableBlurBehindWindow` (`dwmapi.dll`).
  *
- * Safe no-op on X11, Windows 7 Basic/Classic theme (`DwmIsCompositionEnabled == FALSE`),
- * or headless test passes, falling back cleanly to the OpenGL Kawase frosted-glass pass.
+ * `native_window` is `HWND` on Windows and `SDL_Window*` on Linux.
  */
 class PlatformBackdropBlur {
 public:
@@ -29,7 +28,7 @@ public:
     PlatformBackdropBlur(const PlatformBackdropBlur&) = delete;
     PlatformBackdropBlur& operator=(const PlatformBackdropBlur&) = delete;
 
-    bool init(SDL_Window* window);
+    bool init(void* native_window);
     void update(bool enable_blur, int logical_w, int logical_h);
     void shutdown();
 

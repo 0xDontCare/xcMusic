@@ -47,7 +47,7 @@ bool write_test_wav_file(const std::string& path,
 
     const int channels = 2;
     const int bits_per_sample = 16;
-    const int num_frames = (sample_rate * duration_ms) / 1000;
+    const int num_frames = static_cast<int>((static_cast<int64_t>(sample_rate) * static_cast<int64_t>(duration_ms)) / 1000);
     const uint32_t data_bytes = static_cast<uint32_t>(num_frames * channels * (bits_per_sample / 8));
     const uint32_t riff_size  = 36 + data_bytes;
     const uint32_t byte_rate  = static_cast<uint32_t>(sample_rate * channels * (bits_per_sample / 8));

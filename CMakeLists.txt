@@ -29,7 +29,6 @@ find_package(Threads REQUIRED)
 
 # Shared cross-platform dependencies via pkg-config
 # Note: FLAC decoding is provided directly by miniaudio's built-in dr_flac; libFLAC is not needed.
-pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
 pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
 pkg_check_modules(CODECS REQUIRED IMPORTED_TARGET vorbis vorbisfile opus opusfile ogg)
@@ -54,6 +53,7 @@ if(WIN32)
     )
     target_compile_options(rubberband_win PRIVATE -O3 -w)
 else()
+    pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
     pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client wayland-egl)
     pkg_check_modules(OPENGL REQUIRED IMPORTED_TARGET opengl egl)
     pkg_check_modules(FONTCONFIG IMPORTED_TARGET fontconfig)
@@ -63,22 +63,36 @@ else()
 endif()
 
 # -----------------------------------------------------------------------------
-# Third-Party Static Target: Dear ImGui (with SDL3, OpenGL3, FreeType)
+# Third-Party Static Target: Dear ImGui
+#   - Linux:   SDL3 + OpenGL 3.3 / 2.1 + FreeType
+#   - Windows: Native Win32 HWND + Direct3D 9 (D3D11 WARP fallback) + FreeType
 # -----------------------------------------------------------------------------
 set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
 if(NOT EXISTS "${IMGUI_DIR}/imgui.h")
     message(FATAL_ERROR "Dear ImGui not found in third_party/imgui. Run ./scripts/setup_deps.sh first.")
 endif()
 
-add_library(imgui STATIC
+set(_IMGUI_SRCS
     "${IMGUI_DIR}/imgui.cpp"
     "${IMGUI_DIR}/imgui_draw.cpp"
     "${IMGUI_DIR}/imgui_tables.cpp"
     "${IMGUI_DIR}/imgui_widgets.cpp"
-    "${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp"
-    "${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp"
     "${IMGUI_DIR}/misc/freetype/imgui_freetype.cpp"
 )
+if(WIN32)
+    list(APPEND _IMGUI_SRCS
+        "${IMGUI_DIR}/backends/imgui_impl_win32.cpp"
+        "${IMGUI_DIR}/backends/imgui_impl_dx9.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/imgui_dx11_win7.cpp"
+    )
+else()
+    list(APPEND _IMGUI_SRCS
+        "${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp"
+        "${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp"
+    )
+endif()
+
+add_library(imgui STATIC ${_IMGUI_SRCS})
 
 target_include_directories(imgui SYSTEM PUBLIC
     "${IMGUI_DIR}"
@@ -98,9 +112,9 @@ if(WIN32)
         NOMINMAX
     )
     target_link_libraries(imgui PUBLIC
-        PkgConfig::SDL3
         PkgConfig::FREETYPE
-        opengl32
+        d3d9
+        gdi32
         imm32
         dwmapi
     )
@@ -122,11 +136,13 @@ if(WIN32)
     list(APPEND _XCMUSIC_PLATFORM_SRCS
         src/platform/win32_dwm_glass.cpp
         src/platform/win32_desktop_service.cpp
+        src/ui/app_window_win32.cpp
     )
 else()
     list(APPEND _XCMUSIC_PLATFORM_SRCS
         src/mpris/mpris_service.c
         src/ui/wayland_blur.cpp
+        src/ui/app_window_sdl_gl.cpp
     )
 endif()
 
@@ -185,7 +201,6 @@ target_compile_options(xcmusic_core PRIVATE
 target_link_libraries(xcmusic_core PUBLIC
     imgui
     Threads::Threads
-    PkgConfig::SDL3
     PkgConfig::SQLITE3
     PkgConfig::TAGLIB
     PkgConfig::CODECS
@@ -205,7 +220,8 @@ if(WIN32)
     )
     target_link_libraries(xcmusic_core PUBLIC
         rubberband_win
-        opengl32
+        d3d9
+        comdlg32
         gdi32
         user32
         shell32
@@ -222,6 +238,7 @@ if(WIN32)
     )
 else()
     target_link_libraries(xcmusic_core PUBLIC
+        PkgConfig::SDL3
         PkgConfig::WAYLAND
         PkgConfig::OPENGL
         PkgConfig::RUBBERBAND

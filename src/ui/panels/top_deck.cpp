@@ -17,10 +17,13 @@ namespace xcm {
 void AppWindow::render_top_deck(float width, const ThemePalette& pal) {
     const float s           = state_.ui_scale;
     const float kDeckHeight = std::round(155.0f * s);
-    const float kCol2A      = std::round(280.0f * s);
-    const float kCol2C      = std::round(220.0f * s);
-    const float kCol2D      = std::round(400.0f * s);
-    const float kCol2B      = std::max(std::round(160.0f * s), width - kCol2A - kCol2C - kCol2D);
+    const float base_w      = width / std::max(0.5f, s);
+    // Adapt fixed columns smoothly on compact screens (1024x768 XGA / 1280x800 WXGA)
+    const float compact_t   = std::clamp((base_w - 980.0f) / (1320.0f - 980.0f), 0.0f, 1.0f);
+    const float kCol2A      = std::round((256.0f + 24.0f * compact_t) * s);
+    const float kCol2C      = std::round((208.0f + 12.0f * compact_t) * s);
+    const float kCol2D      = std::round((336.0f + 64.0f * compact_t) * s);
+    const float kCol2B      = std::max(std::round(150.0f * s), width - kCol2A - kCol2C - kCol2D);
 
     // Top Deck outer shell uses pal.bg_panel (translucent Aero glass chrome in Windows 7 Aero!)
     ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bg_panel);
@@ -77,12 +80,22 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     dl->AddRectFilled(b1_min, b1_max, pal.bg_recessed);
     draw_dashed_rect(dl, b1_min, b1_max, pal.border_dashed);
 
-    dl->AddText(ImVec2(b1_min.x + 68.0f * s, b1_min.y + 3.0f * s), pal.text_secondary, "Transport Controls");
-    ImGui::SetCursorPos(ImVec2(13.0f * s, 26.0f * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * s, 0.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * s, 3.0f * s));
+    ImVec2 ts_hdr = ImGui::CalcTextSize("Transport Controls");
+    dl->AddText(ImVec2(b1_min.x + std::floor(((b1_max.x - b1_min.x) - ts_hdr.x) * 0.5f), b1_min.y + 3.0f * s),
+                pal.text_secondary, "Transport Controls");
 
-    if (ImGui::Button("Prev", ImVec2(45.0f * s, 22.0f * s))) {
+    const float inner_pad = std::round(5.0f * s);
+    const float btn_sp    = std::round(3.0f * s);
+    const float avail_b1  = std::max(100.0f, (b1_max.x - b1_min.x) - inner_pad * 2.0f - btn_sp * 4.0f);
+    const float play_w    = std::round(avail_b1 * 0.24f);
+    const float side_w    = std::floor((avail_b1 - play_w) * 0.25f);
+    const float tr_btn_h  = std::round(22.0f * s);
+
+    ImGui::SetCursorPos(ImVec2(8.0f * s + inner_pad, 25.0f * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(btn_sp, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(2.0f * s), 0.0f));
+
+    if (ImGui::Button("Prev", ImVec2(side_w, tr_btn_h))) {
         state_.transport_prev();
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Previous Track (P / Ctrl+Left)");
@@ -98,7 +111,7 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
         ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
         ImGui::PushStyleColor(ImGuiCol_Text, pal.text_on_accent);
     }
-    if (ImGui::Button(play_pause_btn_label, ImVec2(58.0f * s, 22.0f * s))) {
+    if (ImGui::Button(play_pause_btn_label, ImVec2(play_w, tr_btn_h))) {
         state_.transport_play_pause_toggle();
     }
     if (is_playing || is_paused) {
@@ -107,13 +120,13 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Play / Pause Toggle (Space)");
 
     ImGui::SameLine();
-    if (ImGui::Button("Stop", ImVec2(45.0f * s, 22.0f * s))) {
+    if (ImGui::Button("Stop", ImVec2(side_w, tr_btn_h))) {
         state_.transport_stop();
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Stop Playback (S)");
 
     ImGui::SameLine();
-    if (ImGui::Button("Next", ImVec2(45.0f * s, 22.0f * s))) {
+    if (ImGui::Button("Next", ImVec2(side_w, tr_btn_h))) {
         state_.transport_next();
     }
     if (ImGui::IsItemHovered()) {
@@ -123,15 +136,17 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     }
 
     ImGui::SameLine();
-    if (ImGui::Button("Eject", ImVec2(45.0f * s, 22.0f * s))) {
+    if (ImGui::Button("Eject", ImVec2(side_w, tr_btn_h))) {
         state_.workspace_tab = WorkspaceTab::BrowserFileInfo;
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open File Browser (E / Ctrl+O)");
 
     // Box 2: Volume Slider (flex: 2) & Pan / Bal (flex: 1)
+    const float row_w    = width - 16.0f * s;
+    const float vol_box_w = std::round((row_w - 6.0f * s) * 0.63f);
     ImVec2 b2_vol_min(p0.x + 8.0f * s, p0.y + 60.0f * s);
-    ImVec2 b2_vol_max(p0.x + 176.0f * s, p0.y + 96.0f * s);
-    ImVec2 b2_pan_min(p0.x + 182.0f * s, p0.y + 60.0f * s);
+    ImVec2 b2_vol_max(b2_vol_min.x + vol_box_w, p0.y + 96.0f * s);
+    ImVec2 b2_pan_min(b2_vol_max.x + 6.0f * s, p0.y + 60.0f * s);
     ImVec2 b2_pan_max(p0.x + width - 8.0f * s, p0.y + 96.0f * s);
 
     dl->AddRectFilled(b2_vol_min, b2_vol_max, pal.bg_recessed);
@@ -139,12 +154,14 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     dl->AddRectFilled(b2_pan_min, b2_pan_max, pal.bg_recessed);
     draw_dashed_rect(dl, b2_pan_min, b2_pan_max, pal.border_dashed);
 
-    ImGui::SetCursorPos(ImVec2(14.0f * s, 68.0f * s));
-    ImGui::SetNextItemWidth(156.0f * s);
+    const float sl_h_pad = std::round(3.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(4.0f * s), sl_h_pad));
+    ImGui::SetCursorPos(ImVec2(13.0f * s, 68.0f * s));
+    ImGui::SetNextItemWidth(std::max(40.0f, vol_box_w - 10.0f * s));
     ImGui::SliderFloat("##VolSlider", &state_.volume_pct, 0.0f, 100.0f, "Vol: %.0f%%");
 
-    ImGui::SetCursorPos(ImVec2(187.0f * s, 68.0f * s));
-    ImGui::SetNextItemWidth(80.0f * s);
+    ImGui::SetCursorPos(ImVec2((b2_pan_min.x - p0.x) + 5.0f * s, 68.0f * s));
+    ImGui::SetNextItemWidth(std::max(36.0f, (b2_pan_max.x - b2_pan_min.x) - 10.0f * s));
     ImGui::SliderFloat("##PanSlider", &state_.pan_balance, -1.0f, 1.0f, "Pan: %+.1f");
     if (ImGui::IsItemHovered()) {
         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
@@ -166,9 +183,14 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
                          ? state_.seek_preview_sec
                          : static_cast<float>(state_.elapsed_sec);
 
-    ImGui::SetCursorPos(ImVec2(14.0f * s, 112.0f * s));
-    ImGui::SetNextItemWidth(148.0f * s);
+    const float shuf_w = std::max(std::round(42.0f * s), ImGui::CalcTextSize("Shuf").x + std::round(8.0f * s));
+    const float rep_w  = std::max(std::round(46.0f * s), ImGui::CalcTextSize("Rep:A").x + std::round(8.0f * s));
+    const float seek_w = std::max(48.0f * s, (b3_max.x - b3_min.x) - 10.0f * s - shuf_w - rep_w - btn_sp * 2.0f);
+
+    ImGui::SetCursorPos(ImVec2(13.0f * s, 113.0f * s));
+    ImGui::SetNextItemWidth(seek_w);
     ImGui::SliderFloat("##SeekBar", &seek_val, 0.0f, std::max(1.0f, dur), "Seek");
+    ImGui::PopStyleVar(); // sl_h_pad FramePadding
     if (ImGui::IsItemActive()) {
         state_.seek_bar_dragging = true;
         state_.seek_preview_sec  = std::clamp(seek_val, 0.0f, std::max(1.0f, dur));
@@ -179,12 +201,13 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     }
 
     ImGui::SameLine();
+    ImGui::SetCursorPosY(113.0f * s);
     const bool shuf_active = state_.shuffle_enabled;
     if (shuf_active) {
         ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
         ImGui::PushStyleColor(ImGuiCol_Text, pal.text_on_accent);
     }
-    if (ImGui::Button("Shuf", ImVec2(46.0f * s, 22.0f * s))) {
+    if (ImGui::Button("Shuf", ImVec2(shuf_w, tr_btn_h))) {
         state_.shuffle_enabled = !state_.shuffle_enabled;
         state_.reset_shuffle_history();
     }
@@ -192,6 +215,7 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Shuffle Mode (M)");
 
     ImGui::SameLine();
+    ImGui::SetCursorPosY(113.0f * s);
     const char* rep_label = (state_.repeat_mode == RepeatMode::One) ? "Rep:1" :
                             (state_.repeat_mode == RepeatMode::All) ? "Rep:A" : "Rep:0";
     const bool rep_active = (state_.repeat_mode != RepeatMode::Off);
@@ -199,7 +223,7 @@ void AppWindow::render_top_deck_transport(float width, float height, const Theme
         ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_secondary);
         ImGui::PushStyleColor(ImGuiCol_Text, pal.text_on_accent);
     }
-    if (ImGui::Button(rep_label, ImVec2(50.0f * s, 22.0f * s))) {
+    if (ImGui::Button(rep_label, ImVec2(rep_w, tr_btn_h))) {
         state_.repeat_mode = static_cast<RepeatMode>((static_cast<int>(state_.repeat_mode) + 1) % 3);
     }
     if (rep_active) ImGui::PopStyleColor(2);
@@ -348,6 +372,7 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
 
     ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f * s, 0.0f));
 
     const bool glass_tabs = (pal.translucent_window && pal.light_content);
     auto draw_top_tab = [&](const char* label, TopDeckRightTab tab_id, float w) {
@@ -370,7 +395,7 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
     draw_top_tab("[EQ]", TopDeckRightTab::Equalizer, tab_w);
     ImGui::SameLine();
     draw_top_tab("[Options]", TopDeckRightTab::Options, width - tab_w);
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
 
     dl->AddLine(ImVec2(p0.x, p0.y + tab_h), ImVec2(p0.x + width, p0.y + tab_h), pal.border_strong, 1.0f);
 
@@ -422,11 +447,33 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
         ImGui::PopStyleVar(2);
 
         // Preamp + 10 Frequency Sliders (synchronized atomically into AudioEngine at DSP block boundaries)
-        ImGui::SetCursorPos(ImVec2(6.0f * s, 48.0f * s));
+        const float pad_x      = std::round(5.0f * s);
+        const float avail_eq_w = std::max(110.0f, width - 2.0f * pad_x);
+        const float slider_gap = std::max(2.0f, std::floor(3.5f * s));
+        const float slider_w   = std::max(8.0f, std::floor((avail_eq_w - 10.0f * slider_gap) / 11.0f));
+        const float slider_h   = std::max(44.0f, height - std::round(69.0f * s));
+        const float total_eq_w = 11.0f * slider_w + 10.0f * slider_gap;
+        const float start_eq_x = std::floor((width - total_eq_w) * 0.5f);
+
+        ImGui::SetCursorPos(ImVec2(start_eq_x, std::round(48.0f * s)));
         ImGui::PushID("EQSliders");
         {
+            static const char* kShortLabels[11] = {
+                "Pre", "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"
+            };
+            const float lbl_y = p0.y + height - std::max(13.0f, std::round(17.0f * s));
+            ImFont* eq_font   = ImGui::GetFont();
+            const float lbl_sz = std::max(8.0f, std::min(ImGui::GetFontSize(), slider_w * 0.92f));
+
+            auto draw_slider_lbl = [&](int col_idx) {
+                const float col_cx = p0.x + start_eq_x + static_cast<float>(col_idx) * (slider_w + slider_gap) + slider_w * 0.5f;
+                const char* txt = (col_idx == 0 && slider_w < 13.0f) ? "P" : kShortLabels[col_idx];
+                const ImVec2 tsz = eq_font->CalcTextSizeA(lbl_sz, 100.0f, 0.0f, txt);
+                dl->AddText(eq_font, lbl_sz, ImVec2(std::floor(col_cx - tsz.x * 0.5f), lbl_y), pal.text_secondary, txt);
+            };
+
             float pre = state_.eq_preamp_db;
-            if (ImGui::VSliderFloat("##Pre", ImVec2(14.0f * s, 82.0f * s), &pre, -12.0f, 12.0f, "")) {
+            if (ImGui::VSliderFloat("##Pre", ImVec2(slider_w, slider_h), &pre, -12.0f, 12.0f, "")) {
                 state_.set_eq_preamp_db(pre);
             }
             if (ImGui::IsItemHovered()) {
@@ -436,15 +483,16 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
                 }
                 ImGui::SetTooltip("Preamp: %+.1f dB (Double-click reset)", state_.eq_preamp_db);
             }
+            draw_slider_lbl(0);
 
             static const char* kBandNames[XCM_EQ_BAND_COUNT] = {
                 "31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz"
             };
             for (size_t b = 0; b < XCM_EQ_BAND_COUNT; ++b) {
-                ImGui::SameLine(0.0f, 4.0f * s);
+                ImGui::SameLine(0.0f, slider_gap);
                 ImGui::PushID(static_cast<int>(b));
                 float g = state_.eq_bands_db[b];
-                if (ImGui::VSliderFloat("##B", ImVec2(14.0f * s, 82.0f * s), &g, -12.0f, 12.0f, "")) {
+                if (ImGui::VSliderFloat("##B", ImVec2(slider_w, slider_h), &g, -12.0f, 12.0f, "")) {
                     state_.set_eq_band_gain(b, g);
                 }
                 if (ImGui::IsItemHovered()) {
@@ -456,10 +504,10 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
                     ImGui::SetTooltip("%s: %+.1f dB (Double-click reset)", kBandNames[b], g);
                 }
                 ImGui::PopID();
+                draw_slider_lbl(static_cast<int>(b) + 1);
             }
         }
         ImGui::PopID();
-        dl->AddText(ImVec2(p0.x + 8.0f * s, p0.y + height - 18.0f * s), pal.text_secondary, "Pre  31  62 125 250 500 1k  2k  4k  8k 16k");
         ImGui::PopStyleVar(2);
 
     } else {
@@ -495,17 +543,38 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
             ImGui::SetTooltip("Target audio output buffer latency (applied on release).\nPeriod size: %u frames", period_fr);
         }
 
-        static const char* kScaleModes[] = {
-            "Scale: Auto (DPI)",
-            "Scale: 100%",
-            "Scale: 125%",
-            "Scale: 150%",
-            "Scale: 175%",
-            "Scale: 200%"
+        struct ScaleComboItem { int mode; const char* label; };
+        static constexpr ScaleComboItem kScaleItems[] = {
+            {0, "Scale: Auto (DPI)"},
+            {6, "Scale: 75%"},
+            {7, "Scale: 85%"},
+            {8, "Scale: 90%"},
+            {1, "Scale: 100%"},
+            {2, "Scale: 125%"},
+            {3, "Scale: 150%"},
+            {4, "Scale: 175%"},
+            {5, "Scale: 200%"}
         };
+        const char* cur_scale_lbl = kScaleItems[0].label;
+        for (const auto& it : kScaleItems) {
+            if (it.mode == state_.ui_scale_mode) {
+                cur_scale_lbl = it.label;
+                break;
+            }
+        }
         ImGui::SetCursorPosX(7.0f * s);
         ImGui::SetNextItemWidth(width - 14.0f * s);
-        ImGui::Combo("##UIScaleMode", &state_.ui_scale_mode, kScaleModes, 6);
+        if (ImGui::BeginCombo("##UIScaleMode", cur_scale_lbl)) {
+            for (const auto& it : kScaleItems) {
+                const bool sel = (state_.ui_scale_mode == it.mode);
+                if (ImGui::Selectable(it.label, sel)) {
+                    state_.ui_scale_mode = it.mode;
+                    state_.mark_session_dirty();
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
 
         // Standard Queue Crossfade (0..12s, active exclusively outside AutoDJ mode)
         ImGui::SetCursorPosX(7.0f * s);
@@ -571,15 +640,13 @@ void AppWindow::render_top_deck_now_playing(float width, float height, const The
 
     const UiTrack* cur = state_.current_track();
 
-    // Left: 135x135 (1:1 Square, scaled) Album Art Box (click to enlarge high-resolution viewer)
-    const float art_sz = std::round(135.0f * s);
+    // Left: 135x135 (1:1 Square, scaled) Album Art Box (center-cropped preview; click for full-res uncropped viewer)
+    const float art_sz = std::min(std::round(135.0f * s), std::max(80.0f * s, height - 16.0f * s));
     ImVec2 art_min(p0.x + 8.0f * s, p0.y + 8.0f * s);
     ImVec2 art_max(art_min.x + art_sz, p0.y + height - 8.0f * s);
-    ImTextureID cov_tex = (cover_art_gl_tex_ != 0)
-                              ? static_cast<ImTextureID>(cover_art_gl_tex_)
-                              : ImTextureID_Invalid;
     draw_album_art_box(dl, art_min, art_max, cur, pal, state_.anim_time_sec,
-                       state_.playback_status == PlaybackStatus::Playing, cov_tex);
+                       state_.playback_status == PlaybackStatus::Playing,
+                       cover_art_tex_, state_.cover_art_width, state_.cover_art_height);
 
     const bool has_clickable_art = (cur != nullptr && state_.cover_art_width > 0 && state_.cover_art_height > 0);
     if (has_clickable_art) {
@@ -634,7 +701,8 @@ void AppWindow::render_top_deck_now_playing(float width, float height, const The
     }
 
     // Interactive 5-Star Rating persisted to SQLite (tracked library files only)
-    ImGui::SetCursorPos(ImVec2(157.0f * s, 114.0f * s));
+    ImGui::SetCursorPos(ImVec2((det_min.x - p0.x) + 6.0f * s, height - 38.0f * s));
+    ImGui::AlignTextToFramePadding();
     ImGui::Text("Rating:");
     ImGui::SameLine(0.0f, 4.0f * s);
     const bool can_rate   = (cur && cur->in_library && cur->track_id != 0);

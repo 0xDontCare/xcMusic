@@ -13,7 +13,10 @@ namespace xcm {
 
 void AppWindow::render_media_library_tab(float width, float height, const ThemePalette& pal) {
     const float s             = state_.ui_scale;
-    const float kTreeWidth    = std::round(200.0f * s);
+    const float base_w        = width / std::max(0.5f, s);
+    const float compact_t     = std::clamp((base_w - 680.0f) / (1020.0f - 680.0f), 0.0f, 1.0f);
+    const float min_tree_w    = ImGui::CalcTextSize("[Library Actions / Manage]").x + std::round(22.0f * s);
+    const float kTreeWidth    = std::max(min_tree_w, std::round((184.0f + 16.0f * compact_t) * s));
     const float kContentWidth = std::max(200.0f * s, width - kTreeWidth);
 
     ImGui::BeginChild("##MediaLibrarySplit", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
@@ -60,14 +63,15 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
         ImGui::PopStyleVar();
 
         // Scanner status indicator if background scan is running
+        const float status_y = height - std::max(54.0f, std::round(72.0f * s));
         if (state_.scanner.is_scanning()) {
-            ImGui::SetCursorPos(ImVec2(10.0f * s, height - 62.0f * s));
+            ImGui::SetCursorPos(ImVec2(10.0f * s, status_y));
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
                                "Scanning: %zu / %zu",
                                state_.scanner.files_processed(),
                                state_.scanner.files_discovered());
         } else if (!state_.library_status_msg.empty()) {
-            ImGui::SetCursorPos(ImVec2(10.0f * s, height - 58.0f * s));
+            ImGui::SetCursorPos(ImVec2(10.0f * s, status_y));
             ImGui::PushTextWrapPos(kTreeWidth - 8.0f * s);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
                                "%s", state_.library_status_msg.c_str());
@@ -78,10 +82,12 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
         ImVec2 tree_pos = ImGui::GetWindowPos();
         dl->AddLine(ImVec2(tree_pos.x, tree_pos.y + height - 34.0f * s),
                     ImVec2(tree_pos.x + kTreeWidth, tree_pos.y + height - 34.0f * s), pal.border_strong, 1.0f);
-        ImGui::SetCursorPos(ImVec2(8.0f * s, height - 28.0f * s));
-        if (ImGui::Button("[Library Actions / Manage]", ImVec2(kTreeWidth - 16.0f * s, 22.0f * s))) {
+        ImGui::SetCursorPos(ImVec2(6.0f * s, height - 28.0f * s));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f * s, 0.0f));
+        if (ImGui::Button("[Library Actions / Manage]", ImVec2(kTreeWidth - 12.0f * s, std::round(22.0f * s)))) {
             state_.show_manage_library_modal = true;
         }
+        ImGui::PopStyleVar();
     }
     ImGui::EndChild();
 
@@ -97,24 +103,38 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
             const float search_bar_h = std::round(32.0f * s);
             // 1. Focused Structured Search Bar + Sort / Rescan Controls (32px base)
             //    (Column visibility/reordering is now accessed via right-click on any column header)
-            ImGui::SetCursorPos(ImVec2(8.0f * s, 5.0f * s));
-            ImGui::AlignTextToFramePadding();
+            const float sb_btn_h  = std::round(22.0f * s);
+            const float sb_btn_y  = std::floor((search_bar_h - sb_btn_h) * 0.5f);
+            const float sb_sp     = std::round(5.0f * s);
+            const float clr_w     = std::max(std::round(56.0f * s), ImGui::CalcTextSize("[Clear]").x + std::round(10.0f * s));
+            const float rst_w     = std::max(std::round(88.0f * s), ImGui::CalcTextSize("[Reset Sort]").x + std::round(10.0f * s));
+            const float rsc_w     = std::max(std::round(68.0f * s), ImGui::CalcTextSize("[Rescan]").x + std::round(10.0f * s));
+            const float srch_lbl_w = ImGui::CalcTextSize("Search:").x;
+
+            ImGui::SetCursorPos(ImVec2(8.0f * s, std::floor((search_bar_h - ImGui::GetFontSize()) * 0.5f)));
             ImGui::Text("Search:");
             ImGui::SameLine(0.0f, 8.0f * s);
-            ImGui::SetNextItemWidth(std::max(120.0f * s, kContentWidth - 304.0f * s));
+            ImGui::SetCursorPosY(sb_btn_y);
+            const float input_w = std::max(100.0f * s,
+                                           kContentWidth - (8.0f * s + srch_lbl_w + 8.0f * s + clr_w + rst_w + rsc_w + sb_sp * 3.0f + 8.0f * s));
+            ImGui::SetNextItemWidth(input_w);
             if (ImGui::InputTextWithHint("##LibSearch", "Search or ?artist=\"Name\"&album=\"Title\"...",
                                          state_.search_query, sizeof(state_.search_query))) {
                 state_.rebuild_library_filters();
             }
-            ImGui::SameLine(0.0f, 5.0f * s);
-            if (ImGui::Button("[Clear]", ImVec2(56.0f * s, 22.0f * s))) {
+
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f * s, 0.0f));
+            ImGui::SameLine(0.0f, sb_sp);
+            ImGui::SetCursorPosY(sb_btn_y);
+            if (ImGui::Button("[Clear]", ImVec2(clr_w, sb_btn_h))) {
                 state_.search_query[0] = '\0';
                 state_.reset_library_filter_selections();
                 state_.rebuild_library_filters();
             }
 
-            ImGui::SameLine(0.0f, 5.0f * s);
-            if (ImGui::Button("[Reset Sort]", ImVec2(88.0f * s, 22.0f * s))) {
+            ImGui::SameLine(0.0f, sb_sp);
+            ImGui::SetCursorPosY(sb_btn_y);
+            if (ImGui::Button("[Reset Sort]", ImVec2(rst_w, sb_btn_h))) {
                 state_.reset_track_sort();
             }
             if (ImGui::IsItemHovered()) {
@@ -122,10 +142,12 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
                                   "(Tip: Clicking columns preserves previous sort order, e.g. click Track # then Disc)");
             }
 
-            ImGui::SameLine(0.0f, 5.0f * s);
-            if (ImGui::Button("[Rescan]", ImVec2(68.0f * s, 22.0f * s))) {
+            ImGui::SameLine(0.0f, sb_sp);
+            ImGui::SetCursorPosY(sb_btn_y);
+            if (ImGui::Button("[Rescan]", ImVec2(rsc_w, sb_btn_h))) {
                 state_.trigger_library_rescan();
             }
+            ImGui::PopStyleVar();
             dl->AddLine(ImVec2(cp0.x, cp0.y + search_bar_h), ImVec2(cp0.x + kContentWidth, cp0.y + search_bar_h), pal.border_strong, 1.0f);
 
             // 2. Top Filter Panes (42% height: Artists Table | Albums Table)
@@ -703,11 +725,14 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
                     }
                 }
 
-                // Media Library Status Bar (24px)
-                dl->AddLine(ImVec2(bp0.x + 8.0f, bp0.y + bottom_h - 28.0f),
-                            ImVec2(bp0.x + kContentWidth - 8.0f, bp0.y + bottom_h - 28.0f), pal.border_strong, 1.0f);
-                ImGui::SetCursorPos(ImVec2(8.0f, bottom_h - 24.0f));
-                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 0.0f));
+                // Media Library Status Bar (28px scaled)
+                const float st_bar_h = std::round(28.0f * s);
+                const float st_top_y = bottom_h - st_bar_h;
+                dl->AddLine(ImVec2(bp0.x + 8.0f * s, bp0.y + st_top_y),
+                            ImVec2(bp0.x + kContentWidth - 8.0f * s, bp0.y + st_top_y), pal.border_strong, 1.0f);
+                const float sm_h = ImGui::GetFontSize() + ImGui::GetStyle().FramePadding.y * 2.0f;
+                ImGui::SetCursorPos(ImVec2(8.0f * s, st_top_y + std::max(2.0f, std::floor((st_bar_h - sm_h) * 0.5f))));
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(std::round(6.0f * s), 0.0f));
                 if (ImGui::SmallButton("[Play]")) {
                     auto sel_tracks = state_.get_selected_library_track_indices();
                     if (!sel_tracks.empty()) {
@@ -751,7 +776,8 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
                               UiState::format_time(total_sec).c_str(),
                               static_cast<double>(total_bytes) / (1024.0 * 1024.0));
                 ImVec2 st_sz = ImGui::CalcTextSize(stats_buf);
-                dl->AddText(ImVec2(bp0.x + kContentWidth - st_sz.x - 10.0f, bp0.y + bottom_h - 22.0f),
+                dl->AddText(ImVec2(bp0.x + kContentWidth - st_sz.x - 10.0f * s,
+                                   bp0.y + st_top_y + std::floor((st_bar_h - st_sz.y) * 0.5f)),
                             pal.text_secondary, stats_buf);
             }
             ImGui::EndChild();

@@ -20,13 +20,13 @@ At the start of any new session or subagent task:
 ## 2. Project Summary & Tech Stack
 
 - **Target Platforms**:
-  - **Primary (`main` / `develop`)**: `x86_64` Linux with **Wayland** display server (`SDL3` native Wayland backend + OpenGL 3.3 Core / EGL, with OpenGL 2.1 fallback).
-  - **Parallel Port (`feat/win7-port`)**: **Windows 7 SP1 x64** (and newer x64 Windows) cross-compiled from Fedora Linux via `MinGW-w64` (`_WIN32_WINNT=0x0601`, `SDL3` Win32/WGL, OpenGL 3.3 Core + automatic OpenGL 2.1 fallback, `WASAPI`/`DirectSound`/`WinMM`, runtime-loaded DWM Aero Glass, Win32 Tray/`ITaskbarList3`, UTF-16 file I/O).
+  - **Primary (`main` / `develop`)**: `x86_64` Linux with **Wayland** display server (`SDL3` native Wayland backend + OpenGL 3.3 Core / EGL, with automatic OpenGL 2.1 fallback).
+  - **Parallel Port (`feat/win7-port`)**: **Windows 7 SP1 x64** (and newer x64 Windows) cross-compiled from Fedora Linux via `MinGW-w64` (`_WIN32_WINNT=0x0601`, native Win32 `HWND` + **Direct3D 9 HAL** primary renderer with runtime-loaded Windows 7 **Direct3D 11 WARP** fallback and zero `SDL3` / OpenGL dependency on Windows, `WASAPI`/`DirectSound`/`WinMM`, runtime-loaded DWM Aero Glass, Win32 Tray/`ITaskbarList3`/native dialogs, OS memory-mapped fonts, and UTF-16 file I/O).
 - **Languages**: **C17** (low-level audio callbacks, lock-free ring buffers, biquad filters, DSP primitives, `sd-bus` MPRIS2) and **C++20** (application state, SQLite3 database layer, TagLib scanner, AutoDJ Beam Search planner, platform abstraction layer, Dear ImGui UI).
 - **Build System**: **CMake** ($\ge 3.25$) + **Ninja**, assisted by helper scripts in `scripts/`.
 - **Key Dependencies**:
-  - **System (`pkg-config` / `mingw64-pkg-config`)**: `sdl3`, `wayland-client` *(Linux)*, `opengl`, `egl` *(Linux)*, `libpipewire-0.3`/`libpulse`/`alsa` *(Linux)*, `sqlite3`, `taglib`, `vorbisfile`, `opusfile`, `freetype2`, `fontconfig` *(Linux)*, `rubberband` *(system on Linux, vendored static on Win64)*, `fftw3f`, `libxxhash` *(system on Linux, vendored header-only on Win64)*, `libsystemd` (`sd-bus`, *Linux*).
-  - **Vendored (`third_party/`, fetched via `scripts/setup_deps.sh`)**: `Dear ImGui` (docking branch + `imgui_freetype`, without `imgui_demo.cpp`), `miniaudio.h` (including `dr_flac`/`dr_mp3`/`dr_wav`), `stb_image.h`, `xxhash.h` *(used on Win64)*, `rubberband` *(used on Win64)*.
+  - **System (`pkg-config` / `mingw64-pkg-config`)**: `sdl3` *(Linux)*, `wayland-client` *(Linux)*, `opengl`, `egl` *(Linux)*, `d3d9` *(Win64)*, `libpipewire-0.3`/`libpulse`/`alsa` *(Linux)*, `sqlite3`, `taglib`, `vorbisfile`, `opusfile`, `freetype2`, `fontconfig` *(Linux)*, `rubberband` *(system on Linux, vendored static on Win64)*, `fftw3f`, `libxxhash` *(system on Linux, vendored header-only on Win64)*, `libsystemd` (`sd-bus`, *Linux*).
+  - **Vendored (`third_party/`, fetched via `scripts/setup_deps.sh`)**: `Dear ImGui` (docking branch + `imgui_freetype`, `imgui_impl_sdl3`/`opengl3` on Linux, `imgui_impl_win32`/`dx9`/`dx11` on Win64, without `imgui_demo.cpp`), `miniaudio.h` (including `dr_flac`/`dr_mp3`/`dr_wav`), `stb_image.h`, `xxhash.h` *(used on Win64)*, `rubberband` *(used on Win64)*.
 
 ---
 
@@ -37,10 +37,10 @@ xcMusic/
 ├── AGENTS.md                 # This guide (entry point for all agents)
 ├── CMakeLists.txt            # Root CMake build (xcmusic_core, xcMusic, optional xcMusic_tests/CTest)
 ├── _temp/                    # Original design specs (UI prototype HTML/PNG & AutoDJ_Spec.md)
-├── assets/
-│   └── icons/                # Application icons (xcmusic.svg, xcmusic.png)
+    ├── assets/
+│   └── icons/                # Application icons (xcmusic.svg, xcmusic.png, xcmusic.ico)
 ├── docs/
-│   ├── ARCHITECTURE.md       # Threading model, SQLite WAL schema, DSP & UI architecture
+│   ├── ARCHITECTURE.md       # Threading model, SQLite WAL schema, DSP, UI & E2E system lifecycle
 │   ├── ROADMAP.md            # Phased milestones and verification checklist
 │   └── PROGRESS.md           # Session-by-session log and active task tracker
 ├── packaging/                # Linux desktop template + win7/ icon/manifest resource (.rc, .manifest)
@@ -72,7 +72,7 @@ xcMusic/
     ├── autodj/               # Offline MIR indexer v5 (STFT/ODF/SSM/Key), Beam Search planner, T1-T10 mixer
     ├── db/                   # Unified SQLite3 WAL database, TagLib scanner, playlists, history
     ├── mpris/                # MPRIS2 D-Bus integration via libsystemd (sd-bus, Linux)
-    └── ui/                   # SDL3 Wayland/Win32 window, GL 3.3 + GL 2.1 fallback, modular UiState, panels
+    └── ui/                   # Linux SDL3/GL & Win32/D3D9(+WARP) backends, modular UiState, panels
 ```
 
 ---

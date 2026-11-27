@@ -268,11 +268,20 @@ bool DatabaseManager::open(const std::string& db_path) {
 
     if (!execute_sql_unlocked("PRAGMA journal_mode = WAL;") ||
         !execute_sql_unlocked("PRAGMA synchronous = NORMAL;") ||
-        !execute_sql_unlocked("PRAGMA foreign_keys = ON;")) {
+        !execute_sql_unlocked("PRAGMA foreign_keys = ON;") ||
+        !execute_sql_unlocked("PRAGMA cache_size = -4096;") ||
+        !execute_sql_unlocked("PRAGMA temp_store = MEMORY;")) {
         return false;
     }
 
     return initialize_schema();
+}
+
+void DatabaseManager::release_cache_memory() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (db_) {
+        sqlite3_db_release_memory(db_);
+    }
 }
 
 void DatabaseManager::close() {

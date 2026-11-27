@@ -520,14 +520,12 @@ LRESULT CALLBACK main_window_subclass_proc(HWND hwnd, UINT msg, WPARAM wparam, L
 
 namespace xcm {
 
-void desktop_attach_main_window(xcm_mpris_service_t* svc, SDL_Window* window) {
-    if (!svc || !window) return;
+void desktop_attach_main_window(xcm_mpris_service_t* svc, void* native_hwnd) {
+    if (!svc || !native_hwnd) return;
     desktop_detach_main_window(svc);
 
-    SDL_PropertiesID props = SDL_GetWindowProperties(window);
-    if (props == 0) return;
-    HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
-    if (!hwnd) return;
+    HWND hwnd = static_cast<HWND>(native_hwnd);
+    if (!IsWindow(hwnd)) return;
 
     svc->main_hwnd = hwnd;
     svc->thumb_added = false;

@@ -36,6 +36,7 @@ ninja -C "${BUILD_DIR}"
 STAGE_DIR="${PROJECT_ROOT}/vm_share/stage"
 if [ -d "${PROJECT_ROOT}/vm_share" ]; then
     mkdir -p "${STAGE_DIR}"
+    rm -f "${STAGE_DIR}"/*.exe "${STAGE_DIR}"/*.dll
     cp -f "${BUILD_DIR}/xcMusic.exe" "${STAGE_DIR}/xcMusic.exe"
     if [ -f "${BUILD_DIR}/xcMusic_tests.exe" ]; then
         cp -f "${BUILD_DIR}/xcMusic_tests.exe" "${STAGE_DIR}/xcMusic_tests.exe"

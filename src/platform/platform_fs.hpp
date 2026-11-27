@@ -68,4 +68,16 @@ std::string default_user_music_directory();
  */
 std::filesystem::path temp_cover_cache_path(const char* ext);
 
+/**
+ * Opens an external URL (https://..., file://...) or local file/directory path in the OS
+ * default handler without linking windowing toolkits into UI panel code.
+ */
+bool open_url_or_path_utf8(const std::string& url_or_path);
+
+/**
+ * Returns freed allocator arenas / heap pages back to the OS kernel after bulk background
+ * tasks (MIR batch analysis, ReplayGain scanning, library rescans, feature hibernation).
+ */
+void release_unused_process_memory() noexcept;
+
 } // namespace xcm

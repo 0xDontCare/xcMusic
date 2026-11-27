@@ -220,6 +220,9 @@ public:
                            float out_scope_right_256[256] = nullptr,
                            VisAudioTelemetry* out_telemetry = nullptr);
 
+    void  set_visualizer_active(bool active) noexcept { visualizer_active_.store(active, std::memory_order_relaxed); }
+    bool  is_visualizer_active() const noexcept { return visualizer_active_.load(std::memory_order_relaxed); }
+
     const FftAnalyzer& fft_analyzer() const noexcept { return fft_analyzer_; }
     AudioStreamInfo    active_stream_info() const;
     std::string        last_error() const;
@@ -301,6 +304,7 @@ private:
     std::atomic<double>   playback_pos_sec_{0.0};
     std::atomic<double>   track_duration_sec_{0.0};
     std::atomic<bool>     track_finished_{false};
+    std::atomic<bool>     visualizer_active_{true};
 };
 
 } // namespace xcm

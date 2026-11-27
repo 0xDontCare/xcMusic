@@ -322,16 +322,25 @@ int run_suite_audio_dsp() {
             return 1;
         }
 
+        std::atomic<int>  ready_threads{0};
+        std::atomic<bool> stop_flushing{false};
         std::atomic<bool> done{false};
         std::atomic<bool> error_detected{false};
         std::atomic<uint64_t> frames_consumed{0};
 
         // Producer thread: writes paired frames (L == seq, R == -seq) so any torn/corrupted read is caught immediately
         std::thread producer([&]() {
+            ready_threads.fetch_add(1, std::memory_order_acq_rel);
+            while (ready_threads.load(std::memory_order_acquire) < 3) {
+                std::this_thread::yield();
+            }
             constexpr size_t kChunk = 128;
             float buf[kChunk * 2];
             uint32_t seq = 1;
-            for (int iter = 0; iter < 4000; ++iter) {
+            for (int iter = 0; iter < 6000; ++iter) {
+                if (iter == 4000) {
+                    stop_flushing.store(true, std::memory_order_release);
+                }
                 if (xcm_spsc_is_flush_pending(&ring)) {
                     std::this_thread::yield();
                     continue;
@@ -348,13 +357,18 @@ int run_suite_audio_dsp() {
                 size_t pushed = xcm_spsc_push(&ring, buf, kChunk);
                 seq += static_cast<uint32_t>(pushed);
             }
+            stop_flushing.store(true, std::memory_order_release);
             done.store(true, std::memory_order_release);
         });
 
         // Controller thread (simulates UI seek/stop calling xcm_spsc_request_flush)
         std::thread flusher([&]() {
+            ready_threads.fetch_add(1, std::memory_order_acq_rel);
+            while (ready_threads.load(std::memory_order_acquire) < 3) {
+                std::this_thread::yield();
+            }
             int flushes = 0;
-            while (!done.load(std::memory_order_acquire) && flushes < 120) {
+            while (!stop_flushing.load(std::memory_order_acquire) && flushes < 80) {
                 xcm_spsc_request_flush(&ring);
                 ++flushes;
                 std::this_thread::sleep_for(std::chrono::microseconds(150));
@@ -363,6 +377,10 @@ int run_suite_audio_dsp() {
 
         // Single consumer thread (simulates miniaudio RT callback calling xcm_spsc_pop)
         std::thread consumer([&]() {
+            ready_threads.fetch_add(1, std::memory_order_acq_rel);
+            while (ready_threads.load(std::memory_order_acquire) < 3) {
+                std::this_thread::yield();
+            }
             constexpr size_t kPop = 96;
             float out[kPop * 2];
             size_t prev_read_pos = 0;

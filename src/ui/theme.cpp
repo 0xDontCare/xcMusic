@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <imgui_freetype.h>
+#include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -27,6 +29,11 @@
 #endif
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #ifdef XCMUSIC_HAS_FONTCONFIG
@@ -442,24 +449,31 @@ const DiscoveredFontPlan& get_discovered_font_plan() {
             }
         }
 
-        struct WinFallbackSpec {
-            const char* filename;
+        struct WinFallbackGroup {
+            const char* candidates[3];
             int         face_index;
         };
-        static const WinFallbackSpec kWinFallbacks[] = {
-            {"segoeui.ttf",  0}, // Latin-Ext, Cyrillic, Greek, Arabic, Hebrew
-            {"seguisym.ttf", 0}, // Musical / UI symbols
-            {"meiryo.ttc",   0}, // Japanese (Katakana, Hiragana, Kanji)
-            {"msgothic.ttc", 0}, // Japanese fallback
-            {"msyh.ttf",     0}, // Chinese Simplified / CJK Ideographs
-            {"simsun.ttc",   0}, // CJK fallback
-            {"malgun.ttf",   0}, // Korean Hangul
-            {"gulim.ttc",    0}, // Korean fallback
-            {"tahoma.ttf",   0}, // Thai / RTL fallback
-            {"mangal.ttf",   0}  // Devanagari
+        // Pick strictly the FIRST available font per script group so redundant multi-megabyte
+        // CJK collections (e.g. meiryo.ttc + msgothic.ttc, msyh.ttf + simsun.ttc, malgun.ttf + gulim.ttc)
+        // are never opened simultaneously.
+        static const WinFallbackGroup kWinScriptGroups[] = {
+            {{"segoeui.ttf",  "arial.ttf",    nullptr}, 0}, // Latin-Ext, Cyrillic, Greek, Arabic, Hebrew
+            {{"seguisym.ttf", nullptr,        nullptr}, 0}, // Musical / UI symbols
+            {{"meiryo.ttc",   "msgothic.ttc", nullptr}, 0}, // Japanese (Katakana, Hiragana, Kanji)
+            {{"msyh.ttc",     "msyh.ttf",     "simsun.ttc"}, 0}, // Chinese / CJK Unified Ideographs
+            {{"malgun.ttf",   "gulim.ttc",    nullptr}, 0}, // Korean Hangul
+            {{"tahoma.ttf",   nullptr,        nullptr}, 0}, // Thai / RTL fallback
+            {{"mangal.ttf",   nullptr,        nullptr}, 0}  // Devanagari
         };
-        for (const auto& fb : kWinFallbacks) {
-            try_add_fallback(fs_to_utf8(win_fonts / fb.filename), fb.face_index);
+        for (const auto& grp : kWinScriptGroups) {
+            for (const char* fn : grp.candidates) {
+                if (!fn) break;
+                const std::filesystem::path cand = win_fonts / fn;
+                if (is_supported_font_file(cand)) {
+                    try_add_fallback(fs_to_utf8(cand), grp.face_index);
+                    break;
+                }
+            }
         }
 #endif
 
@@ -556,6 +570,101 @@ const DiscoveredFontPlan& get_discovered_font_plan() {
     return kPlan;
 }
 
+struct MappedFontView {
+    const void* data = nullptr;
+    size_t      size = 0;
+};
+
+// Maps system TTF/OTF/TTC files into read-only OS file-backed virtual memory instead of
+// malloc-copying 40-80 MB of CJK font collections into private heap (FontDataOwnedByAtlas=false).
+class MappedFontCache {
+public:
+    static MappedFontCache& instance() {
+        static MappedFontCache cache;
+        return cache;
+    }
+
+    MappedFontView get_or_map(const std::string& utf8_path) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        auto it = views_.find(utf8_path);
+        if (it != views_.end()) {
+            return it->second;
+        }
+
+        MappedFontView out{};
+#ifdef _WIN32
+        const std::wstring wpath = utf8_to_wide(utf8_path);
+        if (!wpath.empty()) {
+            HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER fsz{};
+                if (GetFileSizeEx(hf, &fsz) && fsz.QuadPart > 64 && fsz.QuadPart < 256LL * 1024 * 1024) {
+                    HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                    if (hm) {
+                        const void* ptr = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+                        if (ptr) {
+                            out.data = ptr;
+                            out.size = static_cast<size_t>(fsz.QuadPart);
+                        }
+                        CloseHandle(hm);
+                    }
+                }
+                CloseHandle(hf);
+            }
+        }
+#else
+        int fd = ::open(utf8_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) == 0 && st.st_size > 64 && st.st_size < 256LL * 1024 * 1024) {
+                void* ptr = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+                if (ptr != MAP_FAILED && ptr != nullptr) {
+                    out.data = ptr;
+                    out.size = static_cast<size_t>(st.st_size);
+                }
+            }
+            ::close(fd);
+        }
+#endif
+        if (out.data && out.size > 0) {
+            views_[utf8_path] = out;
+        }
+        return out;
+    }
+
+    ~MappedFontCache() {
+        for (const auto& kv : views_) {
+            if (!kv.second.data) continue;
+#ifdef _WIN32
+            UnmapViewOfFile(kv.second.data);
+#else
+            ::munmap(const_cast<void*>(kv.second.data), kv.second.size);
+#endif
+        }
+    }
+
+private:
+    std::mutex                                      mtx_;
+    std::unordered_map<std::string, MappedFontView> views_;
+};
+
+ImFont* add_mapped_or_file_font(ImFontAtlas* atlas,
+                                const std::string& utf8_path,
+                                float size_px,
+                                ImFontConfig& cfg) {
+    MappedFontView mv = MappedFontCache::instance().get_or_map(utf8_path);
+    if (mv.data && mv.size > 0 && mv.size <= static_cast<size_t>(INT32_MAX)) {
+        cfg.FontDataOwnedByAtlas = false;
+        return atlas->AddFontFromMemoryTTF(const_cast<void*>(mv.data),
+                                           static_cast<int>(mv.size),
+                                           size_px,
+                                           &cfg);
+    }
+    return atlas->AddFontFromFileTTF(utf8_path.c_str(), size_px, &cfg);
+}
+
 } // namespace
 
 bool configure_multilingual_fonts(float base_size_px) {
@@ -570,7 +679,7 @@ bool configure_multilingual_fonts(float base_size_px) {
         cfg.FontNo      = static_cast<ImU32>(plan.primary.font_index);
         cfg.OversampleH = 2;
         cfg.OversampleV = 1;
-        base_font = io.Fonts->AddFontFromFileTTF(plan.primary.path.c_str(), base_size_px, &cfg);
+        base_font = add_mapped_or_file_font(io.Fonts, plan.primary.path, base_size_px, cfg);
     }
 
     if (!base_font) {
@@ -583,7 +692,7 @@ bool configure_multilingual_fonts(float base_size_px) {
         merge_cfg.FontNo      = static_cast<ImU32>(fb.font_index);
         merge_cfg.OversampleH = 1;
         merge_cfg.OversampleV = 1;
-        io.Fonts->AddFontFromFileTTF(fb.path.c_str(), base_size_px, &merge_cfg);
+        add_mapped_or_file_font(io.Fonts, fb.path, base_size_px, merge_cfg);
     }
 
     return base_font != nullptr;
@@ -1285,14 +1394,38 @@ void draw_full_visualizer_studio(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
 void draw_album_art_box(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
                         const UiTrack* track, const ThemePalette& pal,
                         double anim_time, bool is_playing,
-                        ImTextureID cover_tex) {
+                        ImTextureID cover_tex,
+                        int tex_width,
+                        int tex_height) {
     dl->AddRectFilled(p_min, p_max, pal.bg_recessed);
     draw_dashed_rect(dl, p_min, p_max, pal.border_dashed);
 
     if (cover_tex != ImTextureID_Invalid) {
-        dl->AddImage(cover_tex,
-                     ImVec2(p_min.x + 2.0f, p_min.y + 2.0f),
-                     ImVec2(p_max.x - 2.0f, p_max.y - 2.0f));
+        const ImVec2 dst_min(p_min.x + 2.0f, p_min.y + 2.0f);
+        const ImVec2 dst_max(p_max.x - 2.0f, p_max.y - 2.0f);
+        const float box_w = std::max(1.0f, dst_max.x - dst_min.x);
+        const float box_h = std::max(1.0f, dst_max.y - dst_min.y);
+
+        // Center-crop excess on non-square artwork so wide (16:9 / 4:3) or tall covers
+        // fill the square preview without stretching (clicking still opens full uncropped viewer).
+        ImVec2 uv0(0.0f, 0.0f);
+        ImVec2 uv1(1.0f, 1.0f);
+        if (tex_width > 0 && tex_height > 0) {
+            const float img_aspect = static_cast<float>(tex_width) / static_cast<float>(tex_height);
+            const float box_aspect = box_w / box_h;
+            if (img_aspect > box_aspect * 1.01f) {
+                const float keep_u = box_aspect / img_aspect;
+                const float margin = 0.5f * (1.0f - keep_u);
+                uv0.x = margin;
+                uv1.x = 1.0f - margin;
+            } else if (box_aspect > img_aspect * 1.01f) {
+                const float keep_v = img_aspect / box_aspect;
+                const float margin = 0.5f * (1.0f - keep_v);
+                uv0.y = margin;
+                uv1.y = 1.0f - margin;
+            }
+        }
+        dl->AddImage(cover_tex, dst_min, dst_max, uv0, uv1);
         return;
     }
 

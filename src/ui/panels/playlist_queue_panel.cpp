@@ -14,7 +14,10 @@ namespace xcm {
 // =============================================================================
 void AppWindow::render_workspace(float width, float height, const ThemePalette& pal) {
     const float s = state_.ui_scale;
-    const float right_pane_w = std::round((state_.playlist_collapsed ? 32.0f : 300.0f) * s);
+    const float base_w = width / std::max(0.5f, s);
+    const float compact_t = std::clamp((base_w - 980.0f) / (1320.0f - 980.0f), 0.0f, 1.0f);
+    const float queue_base_w = 272.0f + 28.0f * compact_t;
+    const float right_pane_w = std::round((state_.playlist_collapsed ? 32.0f : queue_base_w) * s);
     const float left_pane_w  = std::max(300.0f * s, width - right_pane_w);
     const float strip_h      = std::round(28.0f * s);
 
@@ -43,9 +46,11 @@ void AppWindow::render_workspace(float width, float height, const ThemePalette& 
                                   0.0f, pal.glossy_headers, false,
                                   pal.bevel_inner_color, pal.bevel_outer_color);
         }
-        ImGui::SetCursorPos(ImVec2(8.0f * s, 3.0f * s));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * s, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s, 3.0f * s));
+        const float ws_btn_h = std::round(22.0f * s);
+        const float ws_btn_y = std::floor((strip_h - ws_btn_h) * 0.5f);
+        ImGui::SetCursorPos(ImVec2(std::round(8.0f * s), ws_btn_y));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(std::round(8.0f * s), 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(4.0f * s), 0.0f));
 
         const bool glass_tabs = (pal.translucent_window && pal.light_content);
         auto ws_tab_btn = [&](const char* label, WorkspaceTab tab) {
@@ -57,7 +62,8 @@ void AppWindow::render_workspace(float width, float height, const ThemePalette& 
                 ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 255, 255, 34));
                 ImGui::PushStyleColor(ImGuiCol_Text, pal.text_chrome);
             }
-            if (ImGui::Button(label)) {
+            const float bw = ImGui::CalcTextSize(label).x + std::round(14.0f * s);
+            if (ImGui::Button(label, ImVec2(bw, ws_btn_h))) {
                 state_.workspace_tab = tab;
             }
             if (active || glass_tabs) ImGui::PopStyleColor(2);
@@ -310,19 +316,28 @@ void AppWindow::render_playlist_queue(float width, float height, const ThemePale
                               pal.bevel_inner_color, pal.bevel_outer_color);
     }
     const bool glass_hdr = (pal.translucent_window && pal.light_content);
-    ImGui::SetCursorPos(ImVec2(8.0f * s, 6.0f * s));
-    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_chrome), "Playlist Editor (Current Queue)");
-    ImGui::SameLine(width - 76.0f * s);
-    ImGui::SetCursorPosY(3.0f * s);
+    const float col_btn_h = std::round(22.0f * s);
+    const float col_btn_y = std::floor((hdr_h - col_btn_h) * 0.5f);
+    const float col_btn_w = std::max(std::round(74.0f * s), ImGui::CalcTextSize("[Collapse]").x + std::round(10.0f * s));
+    const float col_btn_x = width - col_btn_w - std::round(6.0f * s);
+
+    ImGui::PushClipRect(ImVec2(p0.x + 6.0f * s, p0.y), ImVec2(p0.x + col_btn_x - 4.0f * s, p0.y + hdr_h), true);
+    ImGui::SetCursorPos(ImVec2(std::round(8.0f * s), std::floor((hdr_h - ImGui::GetFontSize()) * 0.5f)));
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_chrome), "Playlist Editor (Queue)");
+    ImGui::PopClipRect();
+
+    ImGui::SetCursorPos(ImVec2(col_btn_x, col_btn_y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f * s, 0.0f));
     if (glass_hdr) {
         ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(255, 255, 255, 36));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(220, 242, 255, 100));
         ImGui::PushStyleColor(ImGuiCol_Text,          pal.text_chrome);
     }
-    if (ImGui::Button("[Collapse]", ImVec2(68.0f * s, 22.0f * s))) {
+    if (ImGui::Button("[Collapse]", ImVec2(col_btn_w, col_btn_h))) {
         state_.playlist_collapsed = true;
     }
     if (glass_hdr) ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar();
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
@@ -568,11 +583,21 @@ void AppWindow::render_playlist_queue(float width, float height, const ThemePale
     }
     ImGui::PopStyleVar(2);
 
-    ImGui::SameLine(0.0f, 5.0f * s);
-    std::string q_time = UiState::format_time(state_.elapsed_sec) + " / " + UiState::format_time(queue_total_sec);
-    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary), "%s", q_time.c_str());
+    const float lo_w = ImGui::CalcTextSize("List Opts").x + std::round(8.0f * s);
+    const float lo_x = width - lo_w - std::round(6.0f * s);
 
-    ImGui::SameLine(width - 64.0f * s);
+    ImGui::SameLine(0.0f, 4.0f * s);
+    const float time_cur_x = ImGui::GetCursorPosX();
+    if (lo_x - time_cur_x > 36.0f * s) {
+        std::string q_time = UiState::format_time(state_.elapsed_sec) + "/" + UiState::format_time(queue_total_sec);
+        ImGui::PushClipRect(ImVec2(p0.x + time_cur_x, p0.y + bar_y),
+                            ImVec2(p0.x + lo_x - 3.0f * s, p0.y + height), true);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary), "%s", q_time.c_str());
+        ImGui::PopClipRect();
+    }
+
+    ImGui::SameLine(lo_x);
     if (ImGui::SmallButton("List Opts")) {
         ImGui::OpenPopup("ListOptsPopup");
     }

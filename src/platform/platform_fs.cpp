@@ -16,9 +16,16 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <malloc.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #else
+#include <spawn.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+extern char** environ;
 #endif
 
 namespace xcm {
@@ -271,6 +278,33 @@ std::filesystem::path temp_cover_cache_path(const char* ext) {
     char fname[64];
     std::snprintf(fname, sizeof(fname), "xcmusic_cover_%u%s", static_cast<unsigned int>(::getuid()), safe_ext);
     return dir / fname;
+#endif
+}
+
+bool open_url_or_path_utf8(const std::string& url_or_path) {
+    if (url_or_path.empty()) return false;
+#ifdef _WIN32
+    const std::wstring wtarget = utf8_to_wide(url_or_path);
+    if (wtarget.empty()) return false;
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", wtarget.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(res) > 32;
+#else
+    pid_t pid = 0;
+    char prog[] = "xdg-open";
+    std::string arg_copy = url_or_path;
+    char* argv[] = {prog, arg_copy.data(), nullptr};
+    return ::posix_spawnp(&pid, "xdg-open", nullptr, nullptr, argv, environ) == 0;
+#endif
+}
+
+void release_unused_process_memory() noexcept {
+#ifdef _WIN32
+    ::_heapmin();
+    if (HANDLE h_heap = ::GetProcessHeap()) {
+        ::HeapCompact(h_heap, 0);
+    }
+#elif defined(__GLIBC__)
+    ::malloc_trim(0);
 #endif
 }
 

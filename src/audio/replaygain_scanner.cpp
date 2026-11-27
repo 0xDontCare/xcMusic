@@ -1,5 +1,6 @@
 #include "audio/replaygain_scanner.hpp"
 #include "audio/decoder.hpp"
+#include "platform/platform_fs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -643,6 +644,7 @@ void ReplayGainScanner::start_async_scan(const std::vector<ReplayGainScanItem>& 
             std::lock_guard<std::mutex> lock(result_mutex_);
             last_result_ = std::move(batch);
         }
+        release_unused_process_memory();
         scanning_.store(false, std::memory_order_release);
         completed_ready_.store(true, std::memory_order_release);
     });

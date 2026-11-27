@@ -278,7 +278,7 @@ void UiState::load_session_from_db() {
     standard_crossfade_sec = std::clamp(s.standard_crossfade_sec, 0.0f, 12.0f);
     replaygain_enabled     = s.replaygain_enabled;
     close_to_tray          = s.close_to_tray;
-    ui_scale_mode          = std::clamp(s.ui_scale_mode, 0, 5);
+    ui_scale_mode          = std::clamp(s.ui_scale_mode, 0, 8);
     autodj_source_idx      = std::clamp(s.autodj_source_idx, 0, 2);
     autodj_allow_fx_transitions = s.autodj_allow_fx_transitions;
     autodj_planner.set_allow_fx_transitions(autodj_allow_fx_transitions);

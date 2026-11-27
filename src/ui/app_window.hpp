@@ -6,7 +6,9 @@
 #include "ui/ui_state.hpp"
 #include "ui/wayland_blur.hpp"
 #include "ui/widgets/popup_helpers.hpp"
-#include <SDL3/SDL.h>
+
+#include <cstdint>
+#include <imgui.h>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -22,6 +24,8 @@ enum class TrackContextSource : int {
 
 class AppWindow {
 public:
+    struct PlatformBackend;
+
     AppWindow() = default;
     ~AppWindow();
 
@@ -43,10 +47,22 @@ public:
 
 private:
     friend struct AppWindowTestAccessor;
-    static SDL_HitTestResult SDLCALL hit_test_callback(SDL_Window* win, const SDL_Point* area, void* data);
-    static void SDLCALL on_add_files_dialog(void* userdata, const char* const* filelist, int filter);
-    static void SDLCALL on_add_folder_dialog(void* userdata, const char* const* filelist, int filter);
-    static void SDLCALL on_change_path_dialog(void* userdata, const char* const* filelist, int filter);
+
+    // Platform windowing & graphics backend (SDL3 + OpenGL on Linux; Native Win32 + Direct3D on Windows)
+    bool        backend_init(const char* title, int width, int height);
+    int         backend_run_loop();
+    void        backend_shutdown();
+    void        backend_set_window_visible(bool visible);
+    void        minimize_window();
+    void        toggle_maximize_window();
+    bool        is_window_maximized() const noexcept;
+    float       backend_display_dpi_scale() const noexcept;
+    ImTextureID backend_upload_rgba_texture(ImTextureID existing,
+                                            int w,
+                                            int h,
+                                            const uint8_t* rgba_pixels,
+                                            bool dynamic_update = false);
+    void        backend_destroy_texture(ImTextureID& tex);
 
     void open_add_files_dialog();
     void open_add_folder_dialog();
@@ -56,12 +72,11 @@ private:
     void explore_item_folder(const std::string& filepath);
 
     float compute_effective_ui_scale(float vp_w, float vp_h) const;
-    void update_cover_art_texture();
-    void update_editor_art_texture();
-    void update_viewer_art_texture();
-    void update_spectrogram_texture();
-    void handle_keyboard_shortcuts();
-    void render_frame(double dt_sec);
+    void  sync_gpu_textures_and_hibernation();
+    void  destroy_all_gpu_textures();
+    void  handle_keyboard_shortcuts();
+    void  build_ui_frame(const ThemePalette& pal);
+
     void render_title_bar(float width, const ThemePalette& pal);
     void render_top_deck(float width, const ThemePalette& pal);
     void render_top_deck_transport(float width, float height, const ThemePalette& pal);
@@ -87,18 +102,19 @@ private:
     void render_album_art_viewer_modal(const ThemePalette& pal);
     void render_modals(const ThemePalette& pal);
 
-    SDL_Window*              window_                     = nullptr;
-    SDL_GLContext            gl_context_                 = nullptr;
+    PlatformBackend*         backend_                    = nullptr;
     xcm_mpris_service_t*     mpris_                      = nullptr;
     WaylandBackdropBlur      wayland_blur_{};
-    AeroGlassRenderer        aero_glass_{};
-    unsigned int             cover_art_gl_tex_           = 0;
-    unsigned int             editor_art_gl_tex_          = 0;
-    unsigned int             viewer_art_gl_tex_          = 0;
-    unsigned int             spectrogram_gl_tex_         = 0;
+    ImTextureID              cover_art_tex_              = ImTextureID_Invalid;
+    ImTextureID              editor_art_tex_             = ImTextureID_Invalid;
+    ImTextureID              viewer_art_tex_             = ImTextureID_Invalid;
+    ImTextureID              spectrogram_tex_            = ImTextureID_Invalid;
+    int                      spectrogram_tex_w_          = 0;
+    int                      spectrogram_tex_h_          = 0;
     std::string              spectrogram_last_theme_key_ = "classic_dark";
-    bool                     window_transparent_         = false;
-    bool                     gl21_fallback_active_       = false;
+    float                    titlebar_drag_min_x_        = 320.0f;
+    float                    titlebar_drag_max_x_        = 960.0f;
+    bool                     any_popup_open_             = false;
     bool                     running_                    = false;
     bool                     window_hidden_to_tray_      = false;
     bool                     queue_pane_focused_         = false;

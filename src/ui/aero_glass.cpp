@@ -1,8 +1,10 @@
 #include "ui/aero_glass.hpp"
 
+#ifndef _WIN32
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_opengl.h>
 #include <SDL3/SDL_opengl_glext.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -19,6 +21,24 @@ AeroTintColor get_aero_tint_preset(int preset_idx) noexcept {
     };
     return kPresets[std::clamp(preset_idx, 0, 4)];
 }
+
+#ifdef _WIN32
+
+AeroGlassRenderer::~AeroGlassRenderer() = default;
+bool AeroGlassRenderer::init(bool use_gl21_fallback) {
+    gl21_mode_ = use_gl21_fallback;
+    ready_     = false;
+    return false;
+}
+void AeroGlassRenderer::shutdown() { ready_ = false; }
+void AeroGlassRenderer::render_backdrop(int, int, int, float, bool, unsigned int, float) {}
+void AeroGlassRenderer::render_backdrop_rgb(int, int, float, float, float, float, bool, unsigned int, bool, float) {}
+bool AeroGlassRenderer::load_gl_functions(bool) { return false; }
+bool AeroGlassRenderer::build_shaders(bool) { return false; }
+bool AeroGlassRenderer::ensure_fbos(int, int) { return false; }
+void AeroGlassRenderer::destroy_fbos() {}
+
+#else // !_WIN32
 
 namespace {
 
@@ -600,5 +620,7 @@ void AeroGlassRenderer::render_backdrop_rgb(int fb_w,
         g_gl.BindVertexArray(0);
     }
 }
+
+#endif // !_WIN32
 
 } // namespace xcm
