@@ -32,14 +32,39 @@ void AppWindow::render_modals(const ThemePalette& pal) {
                                "No watched folders configured yet.");
         } else {
             std::string folder_to_remove;
-            for (int i = 0; i < static_cast<int>(state_.watched_folders.size()); ++i) {
-                ImGui::PushID(i);
-                ImGui::BulletText("%s", state_.watched_folders[i].c_str());
-                ImGui::SameLine(0.0f, 12.0f * s);
-                if (ImGui::SmallButton("[- Remove]")) {
-                    folder_to_remove = state_.watched_folders[i];
+            if (ImGui::BeginTable("##WatchedFoldersTable", 3,
+                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuter,
+                                  ImVec2(560.0f * s, 0.0f))) {
+                ImGui::TableSetupColumn("Directory Path", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Share on LAN",   ImGuiTableColumnFlags_WidthFixed, 108.0f * s);
+                ImGui::TableSetupColumn("Action",         ImGuiTableColumnFlags_WidthFixed, 86.0f * s);
+                ImGui::TableHeadersRow();
+
+                for (int i = 0; i < static_cast<int>(state_.watched_folders.size()); ++i) {
+                    const std::string& fpath = state_.watched_folders[i];
+                    ImGui::PushID(i);
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(fpath.c_str());
+
+                    ImGui::TableSetColumnIndex(1);
+                    bool share_lan = state_.is_watched_folder_shared_on_lan(fpath);
+                    if (ImGui::Checkbox("##ShareOnLan", &share_lan)) {
+                        state_.set_watched_folder_share_on_lan(fpath, share_lan);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Opt-in: When LAN Federation is enabled, only folders with\n"
+                                          "'Share on LAN' checked are exposed to paired LAN peers.");
+                    }
+
+                    ImGui::TableSetColumnIndex(2);
+                    if (ImGui::SmallButton("[- Remove]")) {
+                        folder_to_remove = fpath;
+                    }
+                    ImGui::PopID();
                 }
-                ImGui::PopID();
+                ImGui::EndTable();
             }
             if (!folder_to_remove.empty()) {
                 state_.remove_watched_folder(folder_to_remove);
@@ -93,7 +118,73 @@ void AppWindow::render_modals(const ThemePalette& pal) {
         if (ImGui::Button("Close", ImVec2(120.0f * s, 24.0f * s))) {
             ImGui::CloseCurrentPopup();
         }
+        ImGui::SameLine();
+        if (ImGui::Button("[LAN Sharing & Peers...]", ImVec2(190.0f * s, 24.0f * s))) {
+            state_.workspace_tab = WorkspaceTab::MediaLibrary;
+            state_.library_nav   = LibraryNavNode::SharedLibraries;
+            state_.mark_session_dirty();
+            ImGui::CloseCurrentPopup();
+        }
         ImGui::EndPopup();
+    }
+
+    // =========================================================================
+    // INCOMING LAN PAIRING 6-DIGIT PIN PROMPT (Auto-shown when a peer requests pairing)
+    // =========================================================================
+    {
+        net::IncomingPairPrompt incoming;
+        bool has_incoming = state_.lan_service.get_incoming_pair_prompt(incoming);
+        std::string challenge_key = has_incoming ? (incoming.client_uuid + "|" + incoming.pin_6digits) : std::string();
+        const bool on_lan_pane = (state_.workspace_tab == WorkspaceTab::MediaLibrary &&
+                                  state_.library_nav == LibraryNavNode::SharedLibraries);
+        if (has_incoming && !on_lan_pane && state_.lan_dismissed_challenge_uuid != challenge_key &&
+            !ImGui::IsPopupOpen("Incoming LAN Pairing Request")) {
+            ImGui::OpenPopup("Incoming LAN Pairing Request");
+        }
+        if (!has_incoming) {
+            state_.lan_dismissed_challenge_uuid.clear();
+        }
+        if (ImGui::BeginPopupModal("Incoming LAN Pairing Request", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (!has_incoming) {
+                ImGui::CloseCurrentPopup();
+            } else {
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
+                                   "LAN Peer Pairing Request");
+                ImGui::Separator();
+                ImGui::Text("Peer '%s' (%s) wants to pair with this xcMusic library.",
+                            incoming.client_name.c_str(), incoming.client_ip.c_str());
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                                   "Enter this 6-digit PIN on '%s' within %d seconds:",
+                                   incoming.client_name.c_str(), incoming.seconds_remaining);
+                ImGui::Spacing();
+                std::string pretty_pin = (incoming.pin_6digits.size() == 6)
+                                             ? (incoming.pin_6digits.substr(0, 3) + " " + incoming.pin_6digits.substr(3, 3))
+                                             : incoming.pin_6digits;
+                ImGui::SetWindowFontScale(1.65f);
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
+                                   "   [ %s ]   ", pretty_pin.c_str());
+                ImGui::SetWindowFontScale(1.0f);
+                ImGui::Spacing();
+                ImGui::Separator();
+                if (ImGui::Button("[Open Shared Libraries]", ImVec2(180.0f * s, 24.0f * s))) {
+                    state_.lan_dismissed_challenge_uuid = challenge_key;
+                    state_.workspace_tab = WorkspaceTab::MediaLibrary;
+                    state_.library_nav   = LibraryNavNode::SharedLibraries;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("[Reject / Cancel]", ImVec2(140.0f * s, 24.0f * s))) {
+                    state_.lan_service.cancel_incoming_pair_prompt();
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("[Hide Popup]", ImVec2(110.0f * s, 24.0f * s))) {
+                    state_.lan_dismissed_challenge_uuid = challenge_key;
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::EndPopup();
+        }
     }
 
     // =========================================================================
@@ -240,6 +331,7 @@ void AppWindow::render_modals(const ThemePalette& pal) {
             {"FreeType 2",         "Dynamic multilingual Unicode font rasterization",    "FTL / GPLv2+",     "https://freetype.org/"},
             {"Rubber Band",        "Real-time time-stretching & pitch-shifting DSP",     "GPL-2.0-or-later", "https://breakfastquay.com/rubberband/"},
             {"FFTW3 (fftw3f)",     "Fast Fourier Transform for spectrum & MIR STFT",     "GPL-2.0-or-later", "https://www.fftw.org/"},
+            {"Mbed TLS",           "TLS 1.3 & X.509 mutual TOFU crypto for LAN federation", "Apache-2.0",    "https://github.com/Mbed-TLS/mbedtls"},
             {"xxHash",             "64-bit deterministic track_id hashing (xxHash64)",   "BSD-2-Clause",     "https://github.com/Cyan4973/xxHash"},
 #ifndef _WIN32
             {"systemd (sd-bus)",   "MPRIS2 D-Bus media player service integration",      "LGPL-2.1+",        "https://github.com/systemd/systemd"},

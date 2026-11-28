@@ -5,15 +5,34 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Release `v1.0.1` (Track W Windows 7 SP1+ x64 Native Port & Dual-OS Optimization) — Merged & Tagged** (`develop` and `main` at `v1.0.1`, ready for `Track N1` or `Track N2`).
-- **Active Branch**: `develop` (`main` tagged at `v1.0.1`; `feat/win7-port` merged).
+- **Current Phase**: **Track N1 (`feat/lan-mesh`): LAN Library Federation & Hybrid Local/Streamed Mixing — Milestone `N1.1` Completed & Verified on Linux + Windows 7 SP1 (`7/7` CTest suites passing)**.
+- **Active Branch**: `feat/lan-mesh` (branched off `develop` / `main` at `v1.0.1`).
 - **Build Status**:
-  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, 6/6 CTest suites passing) and `Release` (`./scripts/package_linux.sh`, `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz` verified outside repo tree).
-  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, 6/6 `xcMusic_tests.exe` suites passing natively inside the Windows 7 SP1 x64 QEMU/KVM VM and confirmed on real legacy Windows 7 hardware) and `Release` (`./scripts/package_win7.sh`, `dist/xcMusic-v1.0.1-win7-x64.zip` at `5.9 MB` verified with 0 `SDL3`/OpenGL DLLs, 0 Win8+/UCRT PE imports, and **`32.68 MB` Working Set / `21.68 MB` Private Commit**).
+  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, `7/7` CTest suites passing including `lan_mesh`) and `Release` (`./scripts/package_linux.sh`, `9.5 MB` portable `.tar.gz` verified outside repo tree).
+  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, `7/7` `xcMusic_tests.exe` suites passing natively inside the Windows 7 SP1 x64 QEMU/KVM VM) and `Release` (`./scripts/package_win7.sh`, `6.4 MB` portable `.zip` verified with 0 `SDL3`/OpenGL DLLs, 0 `BCryptGenRandom`/Win8+/UCRT PE imports, and 0 extra bundled DLLs).
 
 ---
 
 ## Session Log
+
+### Session 29 — 2026-11-28: Track N1 (`feat/lan-mesh`) — Milestone `N1.1`: Static `mbedTLS 3.6 LTS`, Opt-In Per-Folder Sharing, UDP Discovery & 6-Digit PIN TOFU Pairing
+- **Completed**:
+  1. **Dual-OS Crypto Audit & Static `mbedTLS 3.6.2 LTS` Integration (`scripts/setup_deps.sh`, `CMakeLists.txt`, `src/net/mbedtls_xcm_config.h`, `src/net/mbedtls_win7_entropy.c`, `LICENSE.md`)**:
+     - Audited `mingw64-openssl` (`3.2.4`), identifying its Windows 8+ `api-ms-win-core-path-l1-1-0.dll` import, and vendored static **`mbedTLS 3.6.2 LTS`** (`Apache-2.0`, credited in `LICENSE.md` and `About xcMusic`).
+     - Configured `MBEDTLS_THREADING_C` + `MBEDTLS_THREADING_PTHREAD`, implemented Win7-native `CryptAcquireContextW` + `CryptGenRandom` (`advapi32.dll`) hardware entropy polling (`0` `bcrypt.dll` / `BCryptGenRandom` imports), and compiled `mbedtls_xcm` with `-O1 -fno-strict-aliasing` (avoiding a strict-aliasing union miscompilation in Fedora 44's pre-release `mingw64-gcc 16.2.1` inside PSA key-slot management).
+  2. **Unified SQLite Schema & Per-Folder `"Share on LAN"` Opt-In (`src/db/database.*`, `src/ui/panels/modals.cpp`, `src/ui/ui_state*`)**:
+     - Added idempotent `library_folders.share_on_lan` (`DEFAULT 0`), `lan_node_config` (persistent `node_uuid`, ECDSA P-256 PEM cert/key, SHA-256 DER fingerprint, `lan_enabled` default `Off`, ports, and monotonically bumped `catalog_revision`), and `network_peers` (paired peer endpoints, pinned `cert_fingerprint`, 256-bit `auth_token_hex`, sync revisions, and `muted` state).
+     - Added per-folder `[x] Share on LAN` opt-in checkboxes in `Manage Media Library` and enforced the share boundary at both `count_shared_local_tracks()` and `/xcmusic/v1/stream/<id>` (`403 Forbidden` on unshared folders).
+  3. **In-Tree TLS 1.3 HTTP/1.1 Byte-Range Transport, UDP Discovery & 6-Digit PIN Pairing (`src/net/`, `src/ui/panels/{media_library_panel,title_bar,modals}.cpp`)**:
+     - Implemented `mini_json`, cross-platform `net_socket` (`poll()` / `WSAPoll()`, `getifaddrs()` / `GetAdaptersAddresses()`, multicast `239.255.88.67:42870` + subnet/loopback broadcast), `net_identity` (ECDSA P-256 self-signed X.509 v3 cert + HMAC-SHA256 mutual TOFU proofs), `http_tls` (multi-threaded HTTP/1.1 Keep-Alive + RFC 9110 `206 Partial Content` streaming Range server & client over TLS 1.3), and `LanMeshService` (`/hello`, `/pair/request`, `/pair/verify` with 3-attempt lockout, `/ping` EWMA RTT & reliability tracker, `/unpair`, and `/stream/<id>`).
+     - Added `• Shared Libraries` (`LibraryNavNode::SharedLibraries`), `Options -> LAN Library Federation & Peers...`, and automatic Incoming 6-Digit PIN popup prompts.
+  4. **Dual-OS Loopback Verification (`tests/test_lan_mesh.cpp`, `tests/test_ui_themes.cpp`)**:
+     - Added the 7th CTest suite (`lan_mesh`) verifying `MiniJson`, `NetIdentity`, default-Off `share_on_lan` isolation, UDP beacon discovery, TLS 1.3 `/hello`, MITM cert-pin mismatch rejection, 3-strike wrong-PIN lockout, full 6-digit PIN mutual TOFU pairing, `/ping` RTT/reliability scoring, Keep-Alive HTTP `206` byte-range & suffix streaming (`403` on private folders, `416` on invalid ranges), offline transition, silent restart reconnection, and mutual unpairing across both Linux (`7/7` passing) and the live Windows 7 SP1 x64 QEMU VM (`7/7` passing).
+- **Immediate Next Steps for Next Session**:
+  1. Implement **Milestone `N1.2`** on `feat/lan-mesh`:
+     - Revision-based `/xcmusic/v1/catalog/changes` delta sync (`remote_tracks`, `remote_autodj_analysis`, `remote_autodj_cues` + `waveform_blob` for owner-analyzed tracks, plus unshare tombstones) and `/xcmusic/v1/artwork/<id>`.
+     - Multi-source `audio_hash` + `recording_key` deduplication (`Self > Reliable Online Peer > Lossless/Quality`), `COL_SOURCE = 28` (`"Local"`, `"Peer(s)"`, `"Both"`) + `"Play From Source -> ..."`, strict offline-peer exclusion from unified Search/Shuffle/AutoDJ, isolated local `remote_user_stats` + remote-aware History/Playlists/Queue, and Read-Only Metadata Inspector mode.
+  2. Implement **Milestone `N1.3`** (`RemoteTrackCache` `256 KB` sparse chunked LRU + `TrackDecoder` callbacks + `UiAsyncWorker` AutoDJ Deck B `in_cue` pre-staging + hybrid local/LAN AutoDJ `T1`–`T10` verification).
 
 ### Session 28 — 2026-11-27: Release `v1.0.1` — Merge `feat/win7-port` into `develop` & `main`, Version Bump & Dual-OS Release Packaging
 - **Completed**:

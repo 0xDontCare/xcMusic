@@ -116,6 +116,12 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
             if (ImGui::MenuItem("Manage Library Folders...", "Ctrl+L")) {
                 state_.show_manage_library_modal = true;
             }
+            if (ImGui::MenuItem("LAN Library Sharing & Peers...",
+                                state_.lan_service.is_enabled() ? "Active" : "Off")) {
+                state_.workspace_tab = WorkspaceTab::MediaLibrary;
+                state_.library_nav   = LibraryNavNode::SharedLibraries;
+                state_.mark_session_dirty();
+            }
             if (ImGui::MenuItem("Rescan Library Folders Now", "F5")) {
                 state_.trigger_library_rescan();
             }
@@ -183,6 +189,14 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
             }
             ImGui::Separator();
             ImGui::MenuItem("Close [X] to System Tray", nullptr, &state_.close_to_tray);
+            if (ImGui::MenuItem("LAN Library Federation & Peers...",
+                                state_.lan_service.is_enabled() ? "Online" : "Off",
+                                state_.workspace_tab == WorkspaceTab::MediaLibrary &&
+                                state_.library_nav == LibraryNavNode::SharedLibraries)) {
+                state_.workspace_tab = WorkspaceTab::MediaLibrary;
+                state_.library_nav   = LibraryNavNode::SharedLibraries;
+                state_.mark_session_dirty();
+            }
             {
                 const bool can_toggle_autodj = state_.autodj_enabled || state_.autodj_pool_status.ready;
                 if (ImGui::MenuItem("Enable AutoDJ Engine", nullptr, state_.autodj_enabled, can_toggle_autodj)) {

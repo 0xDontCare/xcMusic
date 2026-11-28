@@ -10,6 +10,7 @@
 #include "dsp/dsp_primitives.h"
 #include "dsp/fft_analyzer.hpp"
 #include "mpris/mpris_service.h"
+#include "net/lan_service.hpp"
 #include "ui/ui_async_worker.hpp"
 
 #include <cstdint>
@@ -69,10 +70,11 @@ enum class FullVisMode : int {
 };
 
 enum class LibraryNavNode : int {
-    LocalMedia = 0,
-    Playlists  = 1,
-    Devices    = 2,
-    History    = 3
+    LocalMedia      = 0,
+    Playlists       = 1,
+    Devices         = 2,
+    History         = 3,
+    SharedLibraries = 4
 };
 
 // Media Library Track Table Column IDs (28 columns, uint64_t visibility bitmask)
@@ -424,6 +426,7 @@ struct UiState {
     ReplayGainScanner    replaygain_scanner{};
     AutoDjPlanner        autodj_planner{};
     UiAsyncWorker        async_worker{};
+    net::LanMeshService  lan_service{};
 
     // Decoded Cover Art & MPRIS2 artUrl for Active Track
     std::vector<uint8_t> cover_art_rgba;
@@ -494,9 +497,18 @@ struct UiState {
     ChangePathModalState                 change_path_modal{};
 
     // Watched Library Folders & Scanner UI state
-    std::vector<std::string> watched_folders;
-    char                     new_folder_input[512] = {0};
-    std::string              library_status_msg;
+    std::vector<std::string>    watched_folders;
+    std::vector<DbFolderRecord> watched_folder_records;
+    char                        new_folder_input[512] = {0};
+    std::string                 library_status_msg;
+
+    // LAN Library Federation & Pairing UI state (Track N1)
+    char                        lan_node_name_input[64]    = {0};
+    int                         lan_https_port_input       = 42871;
+    char                        lan_manual_peer_input[128] = {0};
+    char                        lan_pair_pin_input[16]     = {0};
+    std::string                 lan_ui_status_msg;
+    std::string                 lan_dismissed_challenge_uuid;
 
     // SQLite Playlists & .m3u8 state
     std::vector<DbPlaylistRecord> playlists;
@@ -604,6 +616,8 @@ struct UiState {
     bool is_path_in_watched_folders(const std::string& filepath) const;
     void add_watched_folder(const std::string& folder_path, bool trigger_scan = true);
     void remove_watched_folder(const std::string& folder_path);
+    void set_watched_folder_share_on_lan(const std::string& folder_path, bool share_on_lan);
+    bool is_watched_folder_shared_on_lan(const std::string& folder_path) const;
     void trigger_library_rescan();
     void trigger_mir_indexing(bool reanalyze_all = false);
     void trigger_mir_indexing_for_pool(bool force_reanalyze = false);

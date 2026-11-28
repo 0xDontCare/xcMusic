@@ -257,7 +257,7 @@ void UiState::load_session_from_db() {
     workspace_tab        = static_cast<WorkspaceTab>(std::clamp(s.workspace_tab, 0, 3));
     // Migrate legacy TopDeckRightTab::ColorThemes (2) cleanly to Equalizer (0)
     top_deck_tab         = (s.top_deck_tab == 1) ? TopDeckRightTab::Options : TopDeckRightTab::Equalizer;
-    library_nav          = static_cast<LibraryNavNode>(std::clamp(s.library_nav, 0, 3));
+    library_nav          = static_cast<LibraryNavNode>(std::clamp(s.library_nav, 0, 4));
     playlist_collapsed   = s.playlist_collapsed;
     eq_enabled           = s.eq_enabled;
     eq_auto              = s.eq_auto;

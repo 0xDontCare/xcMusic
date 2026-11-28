@@ -102,9 +102,9 @@ win8_plus_forbidden = {
 }
 allowed_system_dlls = {
     "advapi32.dll", "comctl32.dll", "comdlg32.dll", "d3d9.dll", "dwmapi.dll",
-    "gdi32.dll", "imm32.dll", "kernel32.dll", "msvcrt.dll", "ole32.dll",
-    "oleaut32.dll", "setupapi.dll", "shell32.dll", "shlwapi.dll",
-    "user32.dll", "version.dll", "winmm.dll"
+    "gdi32.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll", "msvcrt.dll",
+    "ole32.dll", "oleaut32.dll", "setupapi.dll", "shell32.dll", "shlwapi.dll",
+    "user32.dll", "version.dll", "winmm.dll", "ws2_32.dll"
 }
 
 bundled = {os.path.basename(p).lower() for p in glob.glob(os.path.join(stage_dir, "*.dll"))}

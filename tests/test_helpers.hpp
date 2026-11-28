@@ -45,5 +45,6 @@ int run_suite_autodj();
 int run_suite_replaygain();
 int run_suite_ui_themes();
 int run_suite_mpris();
+int run_suite_lan_mesh();
 
 } // namespace xcm::test

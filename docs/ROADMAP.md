@@ -337,13 +337,18 @@ The following tracks run on **independent parallel branches** branched off `deve
   - [x] Produce a self-contained `xcMusic-<version>-win7-x64.zip` release verified on Windows 7 SP1 x64 across audio playback (`WASAPI`/`DirectSound`/`WinMM`), ReplayGain 2.0, AutoDJ `T1`–`T10`, multi-script UTF-16 I/O, Win32 tray/`ITaskbarList3`, compact `1024×768` XGA layout, and native Win32 + Direct3D rendering; merge `feat/win7-port` $\rightarrow$ `develop` $\rightarrow$ `main` and tag **`v1.0.1`**.
 
 ### Track N1 (`feat/lan-mesh`): LAN Library Federation & Hybrid Local/Streamed Mixing
-- [ ] **Milestone N1.1 — Peer Discovery, Pairing & Catalog/MIR Sync (`src/net/`)**:
-  - [ ] Design and implement the versioned `xcMusic` LAN API (`/xcmusic/v1/*` over HTTPS/TLS) with automatic LAN peer discovery (mDNS/DNS-SD or UDP multicast beacon) and explicit peer pairing (PIN + TOFU TLS certificate pinning).
-  - [ ] Extend `xcmusic.db` with `network_peers` and `remote_tracks` (mirroring compact `autodj_analysis` + `autodj_cues` descriptors at ~1–2 KB/track so federated libraries participate in AutoDJ immediately).
-  - [ ] Add `Shared Libraries` peer nodes and a unified `Local + LAN` view to the Media Library Left Tree Navigation with peer status and source indicators.
-- [ ] **Milestone N1.2 — RT-Safe HTTP Range Prefetch Cache & Hybrid AutoDJ Mixing (`src/audio/stream_cache.*`)**:
-  - [ ] Implement a background HTTP byte-range prefetch & bounded LRU disk/RAM cache feeding `TrackDecoder`, guaranteeing the DSP mixing worker and RT audio callback **never** block on network sockets.
-  - [ ] Enable seamless standard playback, Gapless/Crossfade, ReplayGain, and AutoDJ `T1`–`T10` mixing across any combination of local files and LAN-streamed tracks (prefetching incoming Deck B around `in_cue` automatically upon planning).
+- [x] **Milestone N1.1 — TLS 1.3 Foundation (`mbedTLS`), Opt-In Per-Folder Sharing, Discovery & PIN/TOFU Pairing (`src/net/`, `third_party/mbedtls`)**:
+  - [x] Vendor static `mbedTLS 3.6 LTS` (`Apache-2.0`, zero Win8+ PE imports on Windows 7 SP1 `_WIN32_WINNT=0x0601`) in `scripts/setup_deps.sh` + `CMakeLists.txt`, and credit `mbedTLS` in `LICENSE.md` and `About xcMusic`.
+  - [x] Implement opt-in LAN Federation (`lan_enabled` default `Off`) + granular per-folder `"Share on LAN"` checkboxes (`library_folders.share_on_lan` default `0` in `[Manage Library Folders]`).
+  - [x] Implement `NetIdentity`, UDP multicast/broadcast discovery (`239.255.88.67:42870`) + manual `IP:Port` fallback + heartbeat RTT/reliability monitor, in-tree C++20 HTTP/1.1 Keep-Alive & Byte-Range (`206 Partial Content`) transport over TLS 1.3 (`poll()` / `WSAPoll()`), `network_peers` SQLite table, and 6-digit PIN mutual TOFU TLS certificate pairing UI.
+- [ ] **Milestone N1.2 — Incremental Catalog/Owner-MIR Sync, `"Source"` Column, Isolated Stats & Offline Isolation (`src/db/`, `src/ui/`)**:
+  - [ ] Implement revision-based `/xcmusic/v1/catalog/changes` delta sync (serving only `share_on_lan = 1` folders with unshare tombstones, ReplayGain, and **owner-analyzed** compact MIR v5 `remote_autodj_analysis` / `remote_autodj_cues` / `waveform_blob` rows; unanalyzed remote tracks remain standard-playback-only) and `/xcmusic/v1/artwork/<id>`.
+  - [ ] Implement `audio_hash` + `recording_key` multi-source deduplication (`Self > Most Reliable Online Peer > Lossless/Quality tie-breaker`), right-click `"Play From Source -> ..."` override, uncollapsed per-peer views under `Shared Libraries`, and a dedicated Track Table **`Source`** column (`COL_SOURCE`: `"Local"`, `"Peer(s)"`, `"Both"`).
+  - [ ] Enforce strict offline peer non-interference (persisting `remote_tracks` across restarts for instant delta resync while excluding offline-only tracks from unified `Local Media`, `?` search, Shuffle, and AutoDJ Beam Search, and dimming/skipping offline queue/playlist entries cleanly).
+  - [ ] Isolate personal listening stats (`Play Count`, `Played Last`, `History`, `Star Ratings`) strictly to the local machine (`remote_user_stats` + remote-aware `play_history` / `playlist_items` / `session_queue`), and enforce local-only tag editing (opening `"Peer(s)"` tracks in Read-Only Metadata Inspector + `1600px` Album Art Viewer mode).
+- [ ] **Milestone N1.3 — RT-Safe `RemoteTrackCache` & Seamless Hybrid Playback / AutoDJ `T1`–`T10` (`src/audio/`, `src/autodj/`, `tests/test_lan_mesh.cpp`)**:
+  - [ ] Implement a background HTTP `206` byte-range prefetch & bounded LRU `256 KB` sparse chunk cache (`RemoteTrackCache`) feeding `TrackDecoder` (`FLAC`/`WAV`/`MP3`/`AIFF`/`Vorbis`/`Opus`), guaranteeing `ma_data_callback` and `AudioEngine` DSP mixing never block on network sockets.
+  - [ ] Wire `UiAsyncWorker` lookahead `in_cue` pre-staging for remote Deck B / Standard Next tracks, automatic multi-source failover, and a dual-instance TLS 1.3 loopback CTest suite (`tests/test_lan_mesh.cpp`) verified on both Linux and Windows 7 SP1.
 
 ### Track N2 (`feat/wan-gateway`): Self-Hosted WAN Gateway & Android Companion App
 - [ ] **Milestone N2.1 — WAN Gateway Mode, Transcoding & OpenSubsonic Compatibility (`src/net/gateway_*`)**:

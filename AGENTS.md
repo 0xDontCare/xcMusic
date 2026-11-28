@@ -26,7 +26,7 @@ At the start of any new session or subagent task:
 - **Build System**: **CMake** ($\ge 3.25$) + **Ninja**, assisted by helper scripts in `scripts/`.
 - **Key Dependencies**:
   - **System (`pkg-config` / `mingw64-pkg-config`)**: `sdl3` *(Linux)*, `wayland-client` *(Linux)*, `opengl`, `egl` *(Linux)*, `d3d9` *(Win64)*, `libpipewire-0.3`/`libpulse`/`alsa` *(Linux)*, `sqlite3`, `taglib`, `vorbisfile`, `opusfile`, `freetype2`, `fontconfig` *(Linux)*, `rubberband` *(system on Linux, vendored static on Win64)*, `fftw3f`, `libxxhash` *(system on Linux, vendored header-only on Win64)*, `libsystemd` (`sd-bus`, *Linux*).
-  - **Vendored (`third_party/`, fetched via `scripts/setup_deps.sh`)**: `Dear ImGui` (docking branch + `imgui_freetype`, `imgui_impl_sdl3`/`opengl3` on Linux, `imgui_impl_win32`/`dx9`/`dx11` on Win64, without `imgui_demo.cpp`), `miniaudio.h` (including `dr_flac`/`dr_mp3`/`dr_wav`), `stb_image.h`, `xxhash.h` *(used on Win64)*, `rubberband` *(used on Win64)*.
+  - **Vendored (`third_party/`, fetched via `scripts/setup_deps.sh`)**: `Dear ImGui` (docking branch + `imgui_freetype`, `imgui_impl_sdl3`/`opengl3` on Linux, `imgui_impl_win32`/`dx9`/`dx11` on Win64, without `imgui_demo.cpp`), `miniaudio.h` (including `dr_flac`/`dr_mp3`/`dr_wav`), `stb_image.h`, `mbedTLS 3.6 LTS` (`mbedtls_xcm` static TLS 1.3 + X.509 + PSA Crypto), `xxhash.h` *(used on Win64)*, `rubberband` *(used on Win64)*.
 
 ---
 
@@ -62,11 +62,13 @@ xcMusic/
 │   ├── test_autodj.cpp       # MIR Indexer v5, Beam Search, T1-T10 DSP/Planner, Arousal/FX Gating
 │   ├── test_replaygain.cpp   # BS.1770-4 / EBU R128, 4x True-Peak, Per-Album Pooling, Opus R128
 │   ├── test_ui_themes.cpp    # Popup Alignment, Auto-Fit, INI Themes, Fontconfig/WinFonts, Async UI Offload
-│   └── test_mpris.cpp        # MPRIS2 D-Bus / Win32 Tray+Taskbar+Hotkeys & Close-to-Tray
+│   ├── test_mpris.cpp        # MPRIS2 D-Bus / Win32 Tray+Taskbar+Hotkeys & Close-to-Tray
+│   └── test_lan_mesh.cpp     # Dual-Node TLS 1.3 LAN Mesh, UDP Discovery, 6-Digit PIN TOFU & HTTP 206 Range
 └── src/
     ├── main.cpp              # Slim CLI & application entry point (--portable, --db-path, --print-paths)
     ├── core/                 # App version metadata & XDG/AppData/portable database path resolution
     ├── platform/             # Cross-platform UTF-8/UTF-16 FS, Win32 Tray/ITaskbarList3, Win7 DWM Glass
+    ├── net/                  # Static mbedTLS 3.6 TLS 1.3 HTTP/1.1 Range transport, UDP discovery & LAN mesh
     ├── audio/                # miniaudio device I/O, multi-format decoder, Dual-Deck engine, ReplayGain 2.0
     ├── dsp/                  # C17 lock-free SPSC ring buffer, 10-band EQ, LR4 crossover, FFT tap, T5-T10 DSP
     ├── autodj/               # Offline MIR indexer v5 (STFT/ODF/SSM/Key), Beam Search planner, T1-T10 mixer

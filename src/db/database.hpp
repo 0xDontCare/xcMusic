@@ -135,10 +135,37 @@ struct DbTrackRecord {
 };
 
 struct DbFolderRecord {
-    int64_t     folder_id = 0;
+    int64_t     folder_id    = 0;
     std::string path;
-    int64_t     added_at  = 0;
-    int64_t     last_scan = 0;
+    int64_t     added_at     = 0;
+    int64_t     last_scan    = 0;
+    bool        share_on_lan = false; // Track N1: opt-in per-folder LAN sharing (default Off)
+};
+
+struct DbLanNodeConfig {
+    bool        lan_enabled      = false; // Global LAN Federation opt-in (default Off)
+    std::string node_uuid;
+    std::string display_name;
+    uint16_t    https_port       = 42871;
+    uint16_t    discovery_port   = 42870;
+    std::string cert_pem;
+    std::string privkey_pem;
+    std::string cert_fingerprint;
+    int64_t     catalog_revision = 1;
+};
+
+struct DbNetworkPeer {
+    std::string peer_uuid;
+    std::string display_name;
+    std::string last_host;
+    uint16_t    https_port       = 42871;
+    std::string cert_fingerprint; // Pinned lowercase 64-char SHA-256 hex of peer DER cert
+    std::string auth_token_hex;   // Shared 256-bit hex bearer token established during PIN pairing
+    int64_t     paired_at        = 0;
+    int64_t     last_seen_at     = 0;
+    int64_t     last_synced_rev  = 0;
+    int         remote_track_cnt = 0;
+    bool        muted            = false;
 };
 
 struct DbPlaylistRecord {
@@ -235,6 +262,26 @@ public:
     bool remove_library_folder(const std::string& path);
     std::vector<DbFolderRecord> list_library_folders();
     bool update_folder_scan_time(const std::string& path, int64_t scan_time);
+    bool set_library_folder_share_on_lan(const std::string& path, bool share_on_lan);
+    size_t count_shared_local_tracks();
+    bool is_filepath_shared_on_lan(const std::string& filepath);
+
+    // LAN Mesh Node Configuration & Paired Peers (Track N1)
+    bool load_lan_node_config(DbLanNodeConfig& out_cfg);
+    bool save_lan_node_config(const DbLanNodeConfig& cfg);
+    int64_t bump_lan_catalog_revision();
+
+    bool upsert_network_peer(const DbNetworkPeer& peer);
+    std::vector<DbNetworkPeer> list_network_peers();
+    bool get_network_peer(const std::string& peer_uuid, DbNetworkPeer& out_peer);
+    bool update_network_peer_seen(const std::string& peer_uuid,
+                                  const std::string& display_name,
+                                  const std::string& last_host,
+                                  uint16_t https_port,
+                                  int64_t seen_at,
+                                  int remote_track_cnt);
+    bool set_network_peer_muted(const std::string& peer_uuid, bool muted);
+    bool remove_network_peer(const std::string& peer_uuid);
 
     // Tracks CRUD
     bool upsert_track(const DbTrackRecord& rec);
@@ -300,6 +347,7 @@ public:
 private:
     bool execute_sql_unlocked(const char* sql);
     bool upsert_track_unlocked(const DbTrackRecord& rec, sqlite3_stmt* stmt_track, sqlite3_stmt* stmt_mir);
+    int64_t bump_lan_catalog_revision_unlocked();
 
     mutable std::mutex mutex_;
     sqlite3* db_ = nullptr;

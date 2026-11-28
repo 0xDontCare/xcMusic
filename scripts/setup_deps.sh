@@ -75,4 +75,16 @@ else
     echo "[xcMusic] RubberBand already present in third_party/rubberband."
 fi
 
+if [ ! -f "${THIRD_PARTY_DIR}/mbedtls/include/mbedtls/ssl.h" ]; then
+    echo "[xcMusic] Downloading mbedTLS 3.6.2 LTS release archive into third_party/mbedtls..."
+    MBEDTLS_ARCHIVE="/tmp/mbedtls-3.6.2.tar.bz2"
+    curl -fsSL https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2 \
+        -o "${MBEDTLS_ARCHIVE}"
+    mkdir -p "${THIRD_PARTY_DIR}/mbedtls"
+    tar -xjf "${MBEDTLS_ARCHIVE}" --strip-components=1 -C "${THIRD_PARTY_DIR}/mbedtls"
+    rm -f "${MBEDTLS_ARCHIVE}"
+else
+    echo "[xcMusic] mbedTLS already present in third_party/mbedtls."
+fi
+
 echo "[xcMusic] Environment and dependencies are ready."

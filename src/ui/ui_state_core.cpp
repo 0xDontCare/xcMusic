@@ -307,6 +307,7 @@ UiState::~UiState() {
 }
 
 void UiState::stop_background_workers() {
+    lan_service.shutdown();
     async_worker.stop();
     scanner.stop();
     mir_indexer.stop();
@@ -643,19 +644,30 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
     session_persisted_once_ = false;
 
     if (db_manager) {
-        auto folder_recs = db_manager->list_library_folders();
+        watched_folder_records = db_manager->list_library_folders();
         watched_folders.clear();
-        for (const auto& f : folder_recs) {
+        for (const auto& f : watched_folder_records) {
             watched_folders.push_back(f.path);
         }
 
         // If no watched folders exist yet and ~/Music exists, register it automatically
         if (watched_folders.empty() && std::filesystem::is_directory(fs_from_utf8(default_music_dir), ec)) {
             db_manager->add_library_folder(default_music_dir);
-            watched_folders.push_back(default_music_dir);
+            watched_folder_records = db_manager->list_library_folders();
+            for (const auto& f : watched_folder_records) {
+                watched_folders.push_back(f.path);
+            }
         }
 
         reload_from_database();
+
+        // Initialize LAN Mesh Federation service (opt-in: stays stopped unless lan_enabled == true in DB)
+        lan_service.init(db_manager);
+        {
+            DbLanNodeConfig lan_cfg = lan_service.get_node_config_snapshot();
+            std::snprintf(lan_node_name_input, sizeof(lan_node_name_input), "%s", lan_cfg.display_name.c_str());
+            lan_https_port_input = static_cast<int>(lan_cfg.https_port);
+        }
 
         // If library is empty on initial launch and we have watched folders, start background metadata scan.
         // MIR analysis is never forced automatically on startup; users trigger [Analyze MIR] per Mix Pool.
@@ -663,6 +675,7 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
             trigger_library_rescan();
         }
     } else {
+        watched_folder_records.clear();
         rebuild_library_filters();
     }
 
@@ -736,9 +749,10 @@ void UiState::reload_from_database() {
         }
     }
 
-    // Reload watched folders
+    // Reload watched folders (including per-folder Share on LAN opt-in flags)
+    watched_folder_records = db_manager->list_library_folders();
     watched_folders.clear();
-    for (const auto& f : db_manager->list_library_folders()) {
+    for (const auto& f : watched_folder_records) {
         watched_folders.push_back(f.path);
     }
 
@@ -877,6 +891,7 @@ void UiState::add_watched_folder(const std::string& folder_path, bool trigger_sc
 
     if (db_manager) {
         db_manager->add_library_folder(canon);
+        watched_folder_records = db_manager->list_library_folders();
     }
     if (std::find(watched_folders.begin(), watched_folders.end(), canon) == watched_folders.end()) {
         watched_folders.push_back(canon);
@@ -889,11 +904,41 @@ void UiState::add_watched_folder(const std::string& folder_path, bool trigger_sc
 void UiState::remove_watched_folder(const std::string& folder_path) {
     if (db_manager) {
         db_manager->remove_library_folder(folder_path);
+        watched_folder_records = db_manager->list_library_folders();
     }
     watched_folders.erase(
         std::remove(watched_folders.begin(), watched_folders.end(), folder_path),
         watched_folders.end()
     );
+    if (lan_service.is_enabled()) {
+        lan_service.broadcast_discovery_beacon_now();
+    }
+}
+
+void UiState::set_watched_folder_share_on_lan(const std::string& folder_path, bool share_on_lan) {
+    if (db_manager) {
+        db_manager->set_library_folder_share_on_lan(folder_path, share_on_lan);
+        watched_folder_records = db_manager->list_library_folders();
+    } else {
+        for (auto& rec : watched_folder_records) {
+            if (rec.path == folder_path) {
+                rec.share_on_lan = share_on_lan;
+                break;
+            }
+        }
+    }
+    if (lan_service.is_enabled()) {
+        lan_service.broadcast_discovery_beacon_now();
+    }
+}
+
+bool UiState::is_watched_folder_shared_on_lan(const std::string& folder_path) const {
+    for (const auto& rec : watched_folder_records) {
+        if (rec.path == folder_path) {
+            return rec.share_on_lan;
+        }
+    }
+    return false;
 }
 
 void UiState::trigger_library_rescan() {

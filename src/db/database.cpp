@@ -307,10 +307,11 @@ bool DatabaseManager::execute_sql_unlocked(const char* sql) {
 bool DatabaseManager::initialize_schema() {
     static constexpr const char* kSchemaSql = R"SQL(
         CREATE TABLE IF NOT EXISTS library_folders (
-            folder_id   INTEGER PRIMARY KEY AUTOINCREMENT,
-            path        TEXT NOT NULL UNIQUE,
-            added_at    INTEGER NOT NULL,
-            last_scan   INTEGER DEFAULT 0
+            folder_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+            path         TEXT NOT NULL UNIQUE,
+            added_at     INTEGER NOT NULL,
+            last_scan    INTEGER DEFAULT 0,
+            share_on_lan INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS tracks (
@@ -482,6 +483,33 @@ bool DatabaseManager::initialize_schema() {
             track_id INTEGER NOT NULL DEFAULT 0,
             filepath TEXT NOT NULL DEFAULT ''
         );
+
+        CREATE TABLE IF NOT EXISTS lan_node_config (
+            id               INTEGER PRIMARY KEY CHECK (id = 1),
+            lan_enabled      INTEGER NOT NULL DEFAULT 0,
+            node_uuid        TEXT NOT NULL DEFAULT '',
+            display_name     TEXT NOT NULL DEFAULT '',
+            https_port       INTEGER NOT NULL DEFAULT 42871,
+            discovery_port   INTEGER NOT NULL DEFAULT 42870,
+            cert_pem         TEXT NOT NULL DEFAULT '',
+            privkey_pem      TEXT NOT NULL DEFAULT '',
+            cert_fingerprint TEXT NOT NULL DEFAULT '',
+            catalog_revision INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE TABLE IF NOT EXISTS network_peers (
+            peer_uuid        TEXT PRIMARY KEY,
+            display_name     TEXT NOT NULL DEFAULT '',
+            last_host        TEXT NOT NULL DEFAULT '',
+            https_port       INTEGER NOT NULL DEFAULT 42871,
+            cert_fingerprint TEXT NOT NULL,
+            auth_token_hex   TEXT NOT NULL,
+            paired_at        INTEGER NOT NULL DEFAULT 0,
+            last_seen_at     INTEGER NOT NULL DEFAULT 0,
+            last_synced_rev  INTEGER NOT NULL DEFAULT 0,
+            remote_track_cnt INTEGER NOT NULL DEFAULT 0,
+            muted            INTEGER NOT NULL DEFAULT 0
+        );
     )SQL";
 
     if (!execute_sql_unlocked(kSchemaSql)) {
@@ -564,9 +592,31 @@ bool DatabaseManager::initialize_schema() {
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE player_session ADD COLUMN autodj_allow_fx_transitions INTEGER NOT NULL DEFAULT 1;",
                  nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE library_folders ADD COLUMN share_on_lan INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "INSERT OR IGNORE INTO lan_node_config(id, lan_enabled, https_port, discovery_port, catalog_revision) VALUES (1, 0, 42871, 42870, 1);",
+                 nullptr, nullptr, nullptr);
     // Note (Phase 9 / Phase 16): Never force automatic MIR re-analysis on mir_version bumps;
     // v4 tracks remain playable with T1-T4 + T6-T8 while [Analyze MIR] upgrades selected pools to v5.
     return true;
+}
+
+int64_t DatabaseManager::bump_lan_catalog_revision_unlocked() {
+    if (!db_) return 1;
+    sqlite3_exec(db_,
+                 "INSERT INTO lan_node_config(id, catalog_revision) VALUES (1, 2) "
+                 "ON CONFLICT(id) DO UPDATE SET catalog_revision = catalog_revision + 1;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_stmt* stmt = nullptr;
+    int64_t rev = 1;
+    if (sqlite3_prepare_v2(db_, "SELECT catalog_revision FROM lan_node_config WHERE id = 1;",
+                           -1, &stmt, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            rev = sqlite3_column_int64(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+    }
+    return rev;
 }
 
 // =============================================================================
@@ -577,7 +627,7 @@ bool DatabaseManager::add_library_folder(const std::string& path) {
     if (!db_ || path.empty()) return false;
 
     static constexpr const char* kSql =
-        "INSERT OR IGNORE INTO library_folders(path, added_at, last_scan) VALUES (?1, ?2, 0);";
+        "INSERT OR IGNORE INTO library_folders(path, added_at, last_scan, share_on_lan) VALUES (?1, ?2, 0, 0);";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
 
@@ -599,6 +649,9 @@ bool DatabaseManager::remove_library_folder(const std::string& path) {
     sqlite3_bind_text(stmt, 1, path.c_str(), -1, SQLITE_TRANSIENT);
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
+    if (ok) {
+        bump_lan_catalog_revision_unlocked();
+    }
     return ok;
 }
 
@@ -608,16 +661,17 @@ std::vector<DbFolderRecord> DatabaseManager::list_library_folders() {
     if (!db_) return out;
 
     static constexpr const char* kSql =
-        "SELECT folder_id, path, added_at, last_scan FROM library_folders ORDER BY folder_id ASC;";
+        "SELECT folder_id, path, added_at, last_scan, COALESCE(share_on_lan, 0) FROM library_folders ORDER BY folder_id ASC;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return out;
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         DbFolderRecord rec;
-        rec.folder_id = sqlite3_column_int64(stmt, 0);
-        rec.path      = safe_column_text(stmt, 1);
-        rec.added_at  = sqlite3_column_int64(stmt, 2);
-        rec.last_scan = sqlite3_column_int64(stmt, 3);
+        rec.folder_id    = sqlite3_column_int64(stmt, 0);
+        rec.path         = safe_column_text(stmt, 1);
+        rec.added_at     = sqlite3_column_int64(stmt, 2);
+        rec.last_scan    = sqlite3_column_int64(stmt, 3);
+        rec.share_on_lan = (sqlite3_column_int(stmt, 4) != 0);
         out.push_back(std::move(rec));
     }
     sqlite3_finalize(stmt);
@@ -638,6 +692,82 @@ bool DatabaseManager::update_folder_scan_time(const std::string& path, int64_t s
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
     return ok;
+}
+
+bool DatabaseManager::set_library_folder_share_on_lan(const std::string& path, bool share_on_lan) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || path.empty()) return false;
+
+    static constexpr const char* kSql =
+        "UPDATE library_folders SET share_on_lan = ?1 WHERE path = ?2;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+
+    sqlite3_bind_int(stmt, 1, share_on_lan ? 1 : 0);
+    sqlite3_bind_text(stmt, 2, path.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE) && (sqlite3_changes(db_) > 0);
+    sqlite3_finalize(stmt);
+    if (ok) {
+        bump_lan_catalog_revision_unlocked();
+    }
+    return ok;
+}
+
+size_t DatabaseManager::count_shared_local_tracks() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return 0;
+
+    std::vector<std::string> shared_dirs;
+    {
+        sqlite3_stmt* f_stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT path FROM library_folders WHERE COALESCE(share_on_lan, 0) != 0;",
+                               -1, &f_stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(f_stmt) == SQLITE_ROW) {
+                std::string p = safe_column_text(f_stmt, 0);
+                if (!p.empty()) shared_dirs.push_back(std::move(p));
+            }
+            sqlite3_finalize(f_stmt);
+        }
+    }
+    if (shared_dirs.empty()) return 0;
+
+    size_t count = 0;
+    sqlite3_stmt* t_stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT filepath FROM tracks;", -1, &t_stmt, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(t_stmt) == SQLITE_ROW) {
+            std::string fp = safe_column_text(t_stmt, 0);
+            for (const auto& dir : shared_dirs) {
+                if (path_is_within_directory(fp, dir)) {
+                    ++count;
+                    break;
+                }
+            }
+        }
+        sqlite3_finalize(t_stmt);
+    }
+    return count;
+}
+
+bool DatabaseManager::is_filepath_shared_on_lan(const std::string& filepath) {
+    if (filepath.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return false;
+
+    sqlite3_stmt* f_stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT path FROM library_folders WHERE COALESCE(share_on_lan, 0) != 0;",
+                           -1, &f_stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    bool shared = false;
+    while (sqlite3_step(f_stmt) == SQLITE_ROW) {
+        std::string dir = safe_column_text(f_stmt, 0);
+        if (!dir.empty() && path_is_within_directory(filepath, dir)) {
+            shared = true;
+            break;
+        }
+    }
+    sqlite3_finalize(f_stmt);
+    return shared;
 }
 
 // =============================================================================
@@ -777,6 +907,7 @@ bool DatabaseManager::upsert_tracks_batch(const std::vector<DbTrackRecord>& reco
     for (const auto& rec : records) {
         upsert_track_unlocked(rec, stmt_track, stmt_mir);
     }
+    bump_lan_catalog_revision_unlocked();
     bool ok = execute_sql_unlocked("COMMIT;");
 
     if (stmt_mir) sqlite3_finalize(stmt_mir);
@@ -2156,6 +2287,259 @@ bool DatabaseManager::load_session_state(DbSessionState& out_state) {
     }
 
     return true;
+}
+
+// =============================================================================
+// LAN Mesh Node Configuration & Paired Peers (Track N1)
+// =============================================================================
+bool DatabaseManager::load_lan_node_config(DbLanNodeConfig& out_cfg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_cfg = DbLanNodeConfig{};
+    if (!db_) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        SELECT lan_enabled, node_uuid, display_name, https_port, discovery_port,
+               cert_pem, privkey_pem, cert_fingerprint, catalog_revision
+        FROM lan_node_config WHERE id = 1;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+
+    bool found = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        found                    = true;
+        out_cfg.lan_enabled      = (sqlite3_column_int(stmt, 0) != 0);
+        out_cfg.node_uuid        = safe_column_text(stmt, 1);
+        out_cfg.display_name     = safe_column_text(stmt, 2);
+        out_cfg.https_port       = static_cast<uint16_t>(std::clamp(sqlite3_column_int(stmt, 3), 0, 65535));
+        out_cfg.discovery_port   = static_cast<uint16_t>(std::clamp(sqlite3_column_int(stmt, 4), 0, 65535));
+        out_cfg.cert_pem         = safe_column_text(stmt, 5);
+        out_cfg.privkey_pem      = safe_column_text(stmt, 6);
+        out_cfg.cert_fingerprint = safe_column_text(stmt, 7);
+        out_cfg.catalog_revision = std::max<int64_t>(1, sqlite3_column_int64(stmt, 8));
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+bool DatabaseManager::save_lan_node_config(const DbLanNodeConfig& cfg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        INSERT INTO lan_node_config (
+            id, lan_enabled, node_uuid, display_name, https_port, discovery_port,
+            cert_pem, privkey_pem, cert_fingerprint, catalog_revision
+        ) VALUES (
+            1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+        )
+        ON CONFLICT(id) DO UPDATE SET
+            lan_enabled      = excluded.lan_enabled,
+            node_uuid        = excluded.node_uuid,
+            display_name     = excluded.display_name,
+            https_port       = excluded.https_port,
+            discovery_port   = excluded.discovery_port,
+            cert_pem         = excluded.cert_pem,
+            privkey_pem      = excluded.privkey_pem,
+            cert_fingerprint = excluded.cert_fingerprint,
+            catalog_revision = CASE WHEN excluded.catalog_revision > lan_node_config.catalog_revision
+                                    THEN excluded.catalog_revision
+                                    ELSE lan_node_config.catalog_revision END;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+
+    sqlite3_bind_int(stmt, 1, cfg.lan_enabled ? 1 : 0);
+    sqlite3_bind_text(stmt, 2, cfg.node_uuid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, cfg.display_name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, static_cast<int>(cfg.https_port));
+    sqlite3_bind_int(stmt, 5, static_cast<int>(cfg.discovery_port));
+    sqlite3_bind_text(stmt, 6, cfg.cert_pem.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 7, cfg.privkey_pem.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, cfg.cert_fingerprint.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 9, std::max<int64_t>(1, cfg.catalog_revision));
+
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+int64_t DatabaseManager::bump_lan_catalog_revision() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return bump_lan_catalog_revision_unlocked();
+}
+
+bool DatabaseManager::upsert_network_peer(const DbNetworkPeer& peer) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || peer.peer_uuid.empty() || peer.cert_fingerprint.empty() || peer.auth_token_hex.empty()) {
+        return false;
+    }
+
+    static constexpr const char* kSql = R"SQL(
+        INSERT INTO network_peers (
+            peer_uuid, display_name, last_host, https_port, cert_fingerprint, auth_token_hex,
+            paired_at, last_seen_at, last_synced_rev, remote_track_cnt, muted
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+        )
+        ON CONFLICT(peer_uuid) DO UPDATE SET
+            display_name     = excluded.display_name,
+            last_host        = CASE WHEN excluded.last_host != '' THEN excluded.last_host ELSE network_peers.last_host END,
+            https_port       = CASE WHEN excluded.https_port > 0 THEN excluded.https_port ELSE network_peers.https_port END,
+            cert_fingerprint = excluded.cert_fingerprint,
+            auth_token_hex   = excluded.auth_token_hex,
+            paired_at        = CASE WHEN network_peers.paired_at > 0 THEN network_peers.paired_at ELSE excluded.paired_at END,
+            last_seen_at     = CASE WHEN excluded.last_seen_at > 0 THEN excluded.last_seen_at ELSE network_peers.last_seen_at END,
+            last_synced_rev  = CASE WHEN excluded.last_synced_rev > 0 THEN excluded.last_synced_rev ELSE network_peers.last_synced_rev END,
+            remote_track_cnt = CASE WHEN excluded.remote_track_cnt >= 0 THEN excluded.remote_track_cnt ELSE network_peers.remote_track_cnt END,
+            muted            = excluded.muted;
+    )SQL";
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+
+    const int64_t now = current_unix_time();
+    sqlite3_bind_text(stmt, 1, peer.peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, peer.display_name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, peer.last_host.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, static_cast<int>(peer.https_port));
+    sqlite3_bind_text(stmt, 5, peer.cert_fingerprint.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, peer.auth_token_hex.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 7, peer.paired_at > 0 ? peer.paired_at : now);
+    sqlite3_bind_int64(stmt, 8, peer.last_seen_at);
+    sqlite3_bind_int64(stmt, 9, peer.last_synced_rev);
+    sqlite3_bind_int(stmt, 10, peer.remote_track_cnt);
+    sqlite3_bind_int(stmt, 11, peer.muted ? 1 : 0);
+
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+std::vector<DbNetworkPeer> DatabaseManager::list_network_peers() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbNetworkPeer> out;
+    if (!db_) return out;
+
+    static constexpr const char* kSql = R"SQL(
+        SELECT peer_uuid, display_name, last_host, https_port, cert_fingerprint, auth_token_hex,
+               paired_at, last_seen_at, last_synced_rev, remote_track_cnt, muted
+        FROM network_peers
+        ORDER BY LOWER(display_name) ASC, peer_uuid ASC;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        DbNetworkPeer p;
+        p.peer_uuid        = safe_column_text(stmt, 0);
+        p.display_name     = safe_column_text(stmt, 1);
+        p.last_host        = safe_column_text(stmt, 2);
+        p.https_port       = static_cast<uint16_t>(std::clamp(sqlite3_column_int(stmt, 3), 0, 65535));
+        p.cert_fingerprint = safe_column_text(stmt, 4);
+        p.auth_token_hex   = safe_column_text(stmt, 5);
+        p.paired_at        = sqlite3_column_int64(stmt, 6);
+        p.last_seen_at     = sqlite3_column_int64(stmt, 7);
+        p.last_synced_rev  = sqlite3_column_int64(stmt, 8);
+        p.remote_track_cnt = sqlite3_column_int(stmt, 9);
+        p.muted            = (sqlite3_column_int(stmt, 10) != 0);
+        out.push_back(std::move(p));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+bool DatabaseManager::get_network_peer(const std::string& peer_uuid, DbNetworkPeer& out_peer) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_peer = DbNetworkPeer{};
+    if (!db_ || peer_uuid.empty()) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        SELECT peer_uuid, display_name, last_host, https_port, cert_fingerprint, auth_token_hex,
+               paired_at, last_seen_at, last_synced_rev, remote_track_cnt, muted
+        FROM network_peers WHERE peer_uuid = ?1;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+
+    bool found = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        found                     = true;
+        out_peer.peer_uuid        = safe_column_text(stmt, 0);
+        out_peer.display_name     = safe_column_text(stmt, 1);
+        out_peer.last_host        = safe_column_text(stmt, 2);
+        out_peer.https_port       = static_cast<uint16_t>(std::clamp(sqlite3_column_int(stmt, 3), 0, 65535));
+        out_peer.cert_fingerprint = safe_column_text(stmt, 4);
+        out_peer.auth_token_hex   = safe_column_text(stmt, 5);
+        out_peer.paired_at        = sqlite3_column_int64(stmt, 6);
+        out_peer.last_seen_at     = sqlite3_column_int64(stmt, 7);
+        out_peer.last_synced_rev  = sqlite3_column_int64(stmt, 8);
+        out_peer.remote_track_cnt = sqlite3_column_int(stmt, 9);
+        out_peer.muted            = (sqlite3_column_int(stmt, 10) != 0);
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+bool DatabaseManager::update_network_peer_seen(const std::string& peer_uuid,
+                                               const std::string& display_name,
+                                               const std::string& last_host,
+                                               uint16_t https_port,
+                                               int64_t seen_at,
+                                               int remote_track_cnt) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || peer_uuid.empty()) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        UPDATE network_peers
+        SET display_name     = CASE WHEN ?2 != '' THEN ?2 ELSE display_name END,
+            last_host        = CASE WHEN ?3 != '' THEN ?3 ELSE last_host END,
+            https_port       = CASE WHEN ?4 > 0  THEN ?4 ELSE https_port END,
+            last_seen_at     = ?5,
+            remote_track_cnt = CASE WHEN ?6 >= 0 THEN ?6 ELSE remote_track_cnt END
+        WHERE peer_uuid = ?1;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+
+    sqlite3_bind_text(stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, display_name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, last_host.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, static_cast<int>(https_port));
+    sqlite3_bind_int64(stmt, 5, seen_at);
+    sqlite3_bind_int(stmt, 6, remote_track_cnt);
+
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE) && (sqlite3_changes(db_) > 0);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool DatabaseManager::set_network_peer_muted(const std::string& peer_uuid, bool muted) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || peer_uuid.empty()) return false;
+
+    static constexpr const char* kSql = "UPDATE network_peers SET muted = ?2 WHERE peer_uuid = ?1;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, muted ? 1 : 0);
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE) && (sqlite3_changes(db_) > 0);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool DatabaseManager::remove_network_peer(const std::string& peer_uuid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || peer_uuid.empty()) return false;
+
+    static constexpr const char* kSql = "DELETE FROM network_peers WHERE peer_uuid = ?1;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    return ok;
 }
 
 // =============================================================================
