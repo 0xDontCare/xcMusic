@@ -206,8 +206,9 @@ private:
     void handle_artwork_track(uint64_t track_id, HttpResponse& resp);
 
     void discovery_and_heartbeat_loop();
+    void wake_background_loop() noexcept;
     std::string build_discovery_beacon_payload(bool is_reply, uint16_t* out_disc_port = nullptr);
-    void send_discovery_beacon();
+    void send_discovery_beacon(bool refresh_multicast);
     void process_discovery_packet(const std::string& payload,
                                   const std::string& sender_ip,
                                   uint16_t sender_port);

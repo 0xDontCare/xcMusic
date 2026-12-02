@@ -550,6 +550,7 @@ int run_suite_ui_themes() {
             return 0.2126f * r + 0.7152f * g + 0.0722f * b;
         };
         const xcm::ThemePalette win7_pal = xcm::get_theme_palette("windows7_aero", xcm::ThemeId::Windows7Aero, 0, 0.62f);
+        const xcm::ThemePalette wire_pal = xcm::get_theme_palette("wireframe_light", xcm::ThemeId::WireframeLight);
         const uint32_t win7_chrome_a  = (win7_pal.bg_panel   >> 24) & 0xFFu;
         const uint32_t win7_content_a = (win7_pal.bg_content >> 24) & 0xFFu;
         if (!win7_pal.translucent_window || !win7_pal.light_content ||
@@ -558,7 +559,10 @@ int run_suite_ui_themes() {
             calc_luma(win7_pal.bg_content) < 0.85f ||
             calc_luma(win7_pal.text_primary) > 0.25f ||
             calc_luma(win7_pal.text_chrome) < 0.85f ||
-            calc_luma(win7_pal.bg_vis_canvas) > 0.20f) return 1;
+            calc_luma(win7_pal.bg_vis_canvas) < 0.75f ||
+            calc_luma(wire_pal.bg_vis_canvas) < 0.75f ||
+            calc_luma(xcm::spectrogram_heatmap_color(0.0f, wire_pal)) < 0.75f ||
+            calc_luma(xcm::spectrogram_heatmap_color(0.0f, win7_pal)) < 0.75f) return 1;
 
         xcm::DatabaseManager p12_db;
         if (!p12_db.open(":memory:")) return 1;

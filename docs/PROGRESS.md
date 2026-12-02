@@ -5,15 +5,39 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Release `v1.1.0` Completed & Tagged on `main` (Track N1 `feat/lan-mesh` merged into `develop` & `main`: LAN Library Federation, Peer Owner-MIR v5 Sync & RT-Safe Hybrid Local/Streamed AutoDJ `T1`–`T10` Mixing across Linux/Wayland and Windows 7 SP1+ x64)**.
-- **Active Branch**: `develop` (synced with `main` at **`v1.1.0`**).
+- **Current Phase**: **Release `v1.1.1` Completed & Tagged on `main` (Phase 18: LAN Idle CPU Fix & Resource Hardening, Tag-Calibrated MIR, Light/Aero Visualizer Cohesion, Plain-Language Shared Libraries UI, Interactive Pure-HTML/CSS Prototype, Unified `build/<target>/` + `scripts/clean.sh`, and Bundled Local HTML User Manual `docs/manual.html`)**.
+- **Active Branch**: `develop` (synced with `main` at **`v1.1.1`**).
 - **Build Status**:
-  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, `7/7` CTest suites passing) and `Release` (`./scripts/package_linux.sh`, `dist/xcMusic-v1.1.0-linux-x86_64.tar.gz` verified outside repo tree with zero extra runtime `.so` libraries).
-  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, **live Windows 7 SP1 x64 QEMU VM execution: `7/7` suites passing** with exit code `0x00000000`) and `Release` (`./scripts/package_win7.sh`, `dist/xcMusic-v1.1.0-win7-x64.zip` verified with 15 runtime DLLs, 0 `SDL3`/OpenGL/`libvorbisenc` DLLs, and 0 Win8+/UCRT PE imports across 16 PE binaries).
+  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug` -> `build/linux-debug/`, `7/7` CTest suites passing) and `Release` (`./scripts/package_linux.sh` -> `build/linux-release/`, `dist/xcMusic-v1.1.1-linux-x86_64.tar.gz` verified outside repo tree with `manual.html` bundled).
+  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug` -> `build/win64-debug/`, **live Windows 7 SP1 x64 QEMU VM execution: `7/7` suites passing** with exit code `0x00000000`) and `Release` (`./scripts/package_win7.sh` -> `build/win64-release/`, `dist/xcMusic-v1.1.1-win7-x64.zip` verified with `manual.html`, 15 runtime DLLs, and 0 Win8+/UCRT PE imports across 16 PE binaries).
 
 ---
 
 ## Session Log
+
+### Session 35 — 2026-12-02: Release `v1.1.1` (Phase 18) — LAN Idle CPU Fix, Tag-Calibrated MIR, Light/Aero Visualizer Cohesion, Plain-Language LAN UI, Unified `build/` + Clean Tooling & Local HTML User Manual
+- **Completed**:
+  1. **LAN Idle CPU Optimization & Thread-Reaping Fix (`src/db/database.*`, `src/net/net_socket.*`, `src/net/http_tls.cpp`, `src/net/lan_service.*`)**:
+     - Cached `DatabaseManager::count_shared_local_tracks()` (`shared_track_count_valid_` invalidated on DB open/close/folder/track mutations), eliminating `20–60×/sec` UI-frame and `3 s` background full-table `SELECT filepath FROM tracks` + UTF-16 `std::filesystem` traversals whenever a folder had `share_on_lan = 1`.
+     - Added a `15 s` TTL mutex cache to `list_local_ipv4_interfaces()` (+ `invalidate_local_ipv4_cache()`), eliminating `20–60×/sec` `GetAdaptersAddresses()` / `getifaddrs()` kernel ioctls.
+     - Fixed `HttpsServer::worker_threads` handle/stack leak via `WorkerSlot { std::thread; std::atomic<bool> finished; }` reaped on every accept cycle and shutdown, raised accept poll timeout to `500 ms` with instant `tcp_shutdown_both` on `stop()`, added `< 1 ms` loopback `"WAKE"` wakeup to `LanMeshService` (`1000 ms` UDP poll), adapted steady-state discovery beacons (`3 s -> 10 s`, `60 s` multicast refresh) and online heartbeats (`5 s -> 15 s`), and eliminated the scheduler race in `test_audio_dsp`'s concurrent SPSC flush stress test.
+  2. **Tag-Authoritative MIR Extraction & Two-Pass Reference Calibration (`src/db/database.*`, `src/db/library_scanner.cpp`, `src/autodj/indexer.*`, `tests/test_autodj.cpp`)**:
+     - Extended `LibraryScanner::parse_camelot_key_tag()` to parse OpenKey (`1m..12m`, `1d..12d`) and UTF-8 musical `♯`/`♭` alongside Camelot and standard musical keys; added idempotent `tracks.tag_camelot_key` (`DEFAULT -1`) and `tracks.tag_mood` (`MOOD`/`TMOO`) columns.
+     - Introduced `MirTagHints`, `MirCalibrationContext`, and Two-Pass Reference Calibration in `MirIndexer::run_indexing_batch()`: authoritative file/DB tags (`BPM`, `INITIALKEY`, `REPLAYGAIN_TRACK_GAIN`/`R128_TRACK_GAIN`, `MOOD`) govern their own tracks directly while tagged reference tracks deterministically calibrate BPM octave priors/fold windows, Krumhansl major/minor correlation bias (`[-0.12, +0.12]`), and RMS-to-LUFS perceptual loudness offsets (`[-6, +6] dB`) for untagged tracks.
+  3. **Themes, Light/Aero Visualizer Cohesion, De-Jargoned LAN UI & Interactive HTML Template (`themes/`, `src/ui/`, `_temp/UI_prototype.html`, `tests/test_ui_themes.cpp`)**:
+     - Updated `bg_vis_canvas` in `themes/wireframe_light.theme` (`#F7F7F4FF`) and `themes/windows7_aero.theme` (`#F1F7FDFF`) (plus compiled-in fallbacks in `theme_loader.cpp`), added a light-canvas Studio spectrogram ramp and light VU meter troughs in `theme.cpp`, and switched `top_deck.cpp` / `autodj_panel.cpp` label contrast to true canvas luminance.
+     - Rewrote `• Shared Libraries` UI copy in `media_library_panel.cpp`, `title_bar.cpp`, and `modals.cpp` into plain everyday language with technical network details tucked inside a collapsible `Advanced Network Settings` drawer and tooltips.
+     - Upgraded `_temp/UI_prototype.html` into a zero-JavaScript pure HTML/CSS interactive layout reference covering all 4 workspace tabs, all 5 Media Library sub-views, all 6 Visualization Studio modes, and Top Deck `[EQ]`/`[Options]`.
+  4. **Unified `build/` Layout, Clean Tooling & Bundled Local HTML User Manual (`scripts/`, `docs/manual.html`, `src/ui/app_window.*`, `CMakeLists.txt`, `AGENTS.md`)**:
+     - Consolidated `build/`, `build-release/`, `build-win64/`, and `build-win64-release/` under `build/{linux-debug,linux-release,win64-debug,win64-release}/`, added `scripts/clean.sh` (`--linux`, `--win64`, `--dist`, `--vm`, `--all`) and `--clean`/`clean` flags in `build.sh` & `build_win7.sh`, and staged Linux packaging cleanly in `/tmp`.
+     - Authored self-contained local `docs/manual.html` (bundled into both Linux `.tar.gz` and Windows 7 `.zip` packages and `vm_share/stage/`) and wired `Help -> User Manual (HTML)...` (`Shift+F1`) to open it in the user's default browser.
+  5. **Release `v1.1.1` Packaging & Tagging (`src/core/version.hpp`, `CMakeLists.txt`, `packaging/win7/xcmusic.{rc,manifest}`, `main`)**:
+     - Following hands-on verification across Linux and Windows 7 SP1, bumped version metadata to **`v1.1.1`**, verified `Debug` + `ctest` (`7/7` passing) and rebuilt final `dist/xcMusic-v1.1.1-linux-x86_64.tar.gz` and `dist/xcMusic-v1.1.1-win7-x64.zip` packages.
+     - Committed Phase 18 on `develop`, merged `develop` $\rightarrow$ `main` (`--no-ff`), created annotated release tag **`v1.1.1`**, and returned to `develop`.
+- **Immediate Next Steps for Next Session**:
+  1. Branch the next dedicated parallel feature track off `develop`:
+     - **Track L1 (`feat/advanced-library`)**: Many-to-many relational artists/albums/releases schema, multi-release local recording deduplication, opt-in `"Advanced Library Management"` with mandatory destructive-change preview, and cross-system DB + library migration.
+     - **Track N2 (`feat/wan-gateway`)**: Self-hosted WAN gateway (`/xcmusic/v1/*`, Opus transcoding, OpenSubsonic `/rest/*`) & Android companion app.
 
 ### Session 34 — 2026-12-02: Release `v1.1.0` — Merge `feat/lan-mesh` into `develop` & `main`, Version Bump & Dual-OS Release Packaging
 - **Completed**:
@@ -24,7 +48,15 @@
      - Rebuilt and verified Linux `Debug` + `ctest -j6` (`7/7` passing), Windows 7 SP1 `Debug` (`0` warnings), `dist/xcMusic-v1.1.0-linux-x86_64.tar.gz` (`package_linux.sh`), and `dist/xcMusic-v1.1.0-win7-x64.zip` (`package_win7.sh`).
      - Merged `develop` $\rightarrow$ `main` (`--no-ff`), created annotated release tag **`v1.1.0`**, cleaned up the merged `feat/lan-mesh` branch, and checked out `develop`.
 - **Immediate Next Steps for Next Session**:
-  1. Review next roadmap items and upcoming parallel tracks (e.g., Track N2 `feat/wan-gateway` or planned enhancements).
+  1. Implement **Phase 18 (`v1.1.1`)** directly on `develop`:
+     - **LAN Idle CPU Fix & Resource Audit** (`src/net/`, `src/db/`, `src/ui/`): cache `count_shared_local_tracks()` & `local_ipv4_addresses()` instead of per-frame / 3 s full SQLite scans and `GetAdaptersAddresses()` calls, fix `HttpsServer::worker_threads` thread reaping, reduce idle LAN poll wakeups, and audit recent subsystems.
+     - **Tag-Authoritative MIR & Calibration References** (`src/db/library_scanner.*`, `src/autodj/indexer.*`): honor existing standard tags (`INITIALKEY`/`KEY`/`TKEY` and related tags alongside `BPM` & `REPLAYGAIN_*`) and calibrate DSP estimation on untagged tracks using tagged references.
+     - **Themes, Visualizers, LAN Copy & Interactive Prototype** (`themes/`, `src/ui/`, `_temp/UI_prototype.html`): light/Aero visualizer canvas & contrast fixes, plain-language `• Shared Libraries` copy, and pure-HTML/CSS interactive tabs in `_temp/UI_prototype.html`.
+     - **Unified `build/` Root & Clean Scripts** (`scripts/`, `.gitignore`, `AGENTS.md`): consolidate `build*` directories under `build/<target>/` and add clean directives (`scripts/clean.sh` / `--clean`).
+     - **Bundled Local HTML User Manual** (`docs/manual.html`, `Help -> User Manual...`): minimally styled, self-contained local HTML manual opening in the default browser and packaged in both Linux & Windows 7 bundles.
+  2. For subsequent dedicated feature branches off `develop`:
+     - **Track L1 (`feat/advanced-library`)**: Many-to-many artists/albums/releases schema, multi-release local recording deduplication, opt-in `"Advanced Library Management"` with mandatory destructive-change preview, and cross-system DB + library migration.
+     - **Track N2 (`feat/wan-gateway`)**: Self-hosted WAN gateway (`/xcmusic/v1/*`, Opus transcoding, OpenSubsonic `/rest/*`) & Android companion app.
 
 ### Session 33 — 2026-12-02: Track N1 (`feat/lan-mesh`) — Milestone `N1.3`: RT-Safe `RemoteTrackCache`, Multi-Codec TLS 1.3 HTTP `206` Streaming, Hybrid AutoDJ `T1`–`T10` & Multi-Source Failover
 - **Completed**:

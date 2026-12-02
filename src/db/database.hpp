@@ -117,6 +117,8 @@ struct DbTrackRecord {
     bool        has_track_gain  = false;
     float       track_gain_db   = 0.0f;
     float       tag_bpm         = 0.0f; // Explicit BPM tag / override (> 0.0 means authoritative)
+    int         tag_camelot_key = -1;   // Explicit Key tag / override (0..23 authoritative; -1 = untagged)
+    std::string tag_mood;               // Optional standard MOOD / TMOO tag
     int64_t     date_added      = 0;    // Preserved across rescans
     int64_t     last_updated_at = 0;    // Updated on scan or metadata edit
     uint32_t    override_mask   = 0;    // Active DB metadata override bits
@@ -470,8 +472,10 @@ private:
 
     mutable std::mutex mutex_;
     sqlite3* db_ = nullptr;
-    uint64_t session_row_writes_   = 0;
-    uint64_t session_queue_writes_ = 0;
+    uint64_t session_row_writes_        = 0;
+    uint64_t session_queue_writes_      = 0;
+    bool     shared_track_count_valid_  = false;
+    size_t   cached_shared_track_count_ = 0;
 };
 
 } // namespace xcm

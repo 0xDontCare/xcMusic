@@ -24,6 +24,41 @@ namespace xcm {
  *  - 4.3: Classical Mid/Side Ratio + Spectral Flatness (Wiener Entropy) Vocal Activity Detector.
  *  - 4.4: Krumhansl-Kessler 24-Key Harmonic Profiler mapped to Camelot Wheel (0..23).
  */
+/**
+ * Per-track authoritative non-engine file/DB tags honored by MirIndexer.
+ */
+struct MirTagHints {
+    float       bpm_hint            = 0.0f;  // Explicit BPM / TBPM / TEMPO tag (> 0 authoritative)
+    int         key_hint            = -1;    // Explicit INITIALKEY / KEY / TKEY tag (0..23 Camelot; -1 untagged)
+    bool        has_replaygain_db   = false; // Explicit REPLAYGAIN_TRACK_GAIN / R128_TRACK_GAIN tag
+    float       replaygain_track_db = 0.0f;
+    std::string mood_tag;                    // Optional standard MOOD / TMOO tag
+};
+
+/**
+ * Deterministic Zero-ML library calibration priors derived from tagged reference tracks.
+ * Used to improve tempo octave selection, major/minor key balance, and perceptual loudness
+ * mapping on untagged tracks without any machine learning.
+ */
+struct MirCalibrationContext {
+    float  bpm_prior_center_bpm  = 136.0f; // Log-tempo Gaussian prior center (BPM)
+    float  bpm_prior_sigma_oct   = 0.70f;  // Log-tempo prior spread (octaves)
+    float  bpm_fold_min          = 88.0f;  // Octave fold lower bound (BPM)
+    float  bpm_fold_max          = 176.0f; // Octave fold upper bound (BPM)
+    float  major_minor_bias      = 0.0f;   // Clamped [-0.12, +0.12] Krumhansl mode correlation offset
+    float  rms_to_lufs_offset_db = 0.0f;   // Clamped [-6.0, +6.0] dB perceptual loudness calibration offset
+    size_t bpm_ref_count         = 0;
+    size_t key_ref_count         = 0;
+    size_t loudness_ref_count    = 0;
+};
+
+struct MirCalibrationObservation {
+    bool  has_key_obs            = false;
+    float key_major_minor_resid  = 0.0f; // Desired signed mode correction vs unbiased Krumhansl margin
+    bool  has_lufs_obs           = false;
+    float lufs_minus_rms_db      = 0.0f; // (-18 - track_gain_db) - wideband_rms_db
+};
+
 class MirIndexer {
 public:
     MirIndexer() = default;
@@ -31,6 +66,11 @@ public:
 
     MirIndexer(const MirIndexer&) = delete;
     MirIndexer& operator=(const MirIndexer&) = delete;
+
+    /**
+     * Builds initial BPM calibration priors from tracks carrying authoritative tag_bpm.
+     */
+    static MirCalibrationContext build_calibration_from_tracks(const std::vector<DbTrackRecord>& tracks);
 
     /**
      * Analyzes a single audio file on disk (or pre-decoded stereo PCM) and populates
@@ -43,6 +83,14 @@ public:
                                     double* out_audio_duration_sec = nullptr,
                                     float bpm_hint = 0.0f);
 
+    static bool analyze_single_file(uint64_t track_id,
+                                    const std::string& filepath,
+                                    MirTrackAnalysis& out_analysis,
+                                    const MirTagHints& hints,
+                                    const MirCalibrationContext* calibration = nullptr,
+                                    double* out_audio_duration_sec = nullptr,
+                                    MirCalibrationObservation* out_obs = nullptr);
+
     /**
      * Analyzes pre-resampled 44.1 kHz interleaved stereo float PCM [L, R, L, R...] directly.
      */
@@ -51,6 +99,14 @@ public:
                                         size_t num_frames,
                                         MirTrackAnalysis& out_analysis,
                                         float bpm_hint = 0.0f);
+
+    static bool analyze_stereo_pcm_44k1(uint64_t track_id,
+                                        const float* stereo_lr,
+                                        size_t num_frames,
+                                        MirTrackAnalysis& out_analysis,
+                                        const MirTagHints& hints,
+                                        const MirCalibrationContext* calibration = nullptr,
+                                        MirCalibrationObservation* out_obs = nullptr);
 
     /**
      * Resamples interleaved stereo float PCM from src_sample_rate to 44100 Hz.
@@ -67,7 +123,8 @@ public:
      * Optionally outputs continuous major-vs-minor correlation margin (best_major - best_minor).
      */
     static uint8_t classify_krumhansl_camelot_key(const float chroma[12],
-                                                  float* out_major_minor_margin = nullptr);
+                                                  float* out_major_minor_margin = nullptr,
+                                                  float major_minor_bias = 0.0f);
 
     /**
      * Synchronous multi-threaded MIR indexing pass over pending/stale tracks in db.
@@ -112,7 +169,9 @@ private:
                                           std::vector<float>& side_pcm,
                                           double global_rms_accum,
                                           MirTrackAnalysis& out_analysis,
-                                          float bpm_hint);
+                                          const MirTagHints& hints,
+                                          const MirCalibrationContext& calibration,
+                                          MirCalibrationObservation* out_obs);
     size_t run_indexing_batch(DatabaseManager& db, const std::vector<DbTrackRecord>& pending);
 
     std::atomic<bool>   indexing_{false};

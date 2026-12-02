@@ -319,7 +319,9 @@ void AppWindow::render_top_deck_center(float width, float height, const ThemePal
     draw_visualizer_canvas(dl, vis_min, vis_max, state_, pal, state_.mini_vis_mode, 24);
 
     const char* vis_label = (state_.mini_vis_mode == MiniVisMode::Spectrum) ? "Spectrum (Click)" : "Scope (Click)";
-    const ImU32 vis_lbl_col = pal.light_content ? IM_COL32(184, 212, 238, 220) : pal.text_secondary;
+    const ImVec4 vbg = ImGui::ColorConvertU32ToFloat4(pal.bg_vis_canvas);
+    const float vis_lum = 0.299f * vbg.x + 0.587f * vbg.y + 0.114f * vbg.z;
+    const ImU32 vis_lbl_col = (vis_lum < 0.35f && pal.light_content) ? IM_COL32(184, 212, 238, 220) : pal.text_secondary;
     dl->AddText(ImVec2(vis_min.x + 6.0f * s, vis_min.y + 5.0f * s), vis_lbl_col, vis_label);
 
     ImGui::SetCursorPos(ImVec2(clk_w + 14.0f * s, 42.0f * s));

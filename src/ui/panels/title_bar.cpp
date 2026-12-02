@@ -116,8 +116,8 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
             if (ImGui::MenuItem("Manage Library Folders...", "Ctrl+L")) {
                 state_.show_manage_library_modal = true;
             }
-            if (ImGui::MenuItem("LAN Library Sharing & Peers...",
-                                state_.lan_service.is_enabled() ? "Active" : "Off")) {
+            if (ImGui::MenuItem("Shared Libraries (Local Network)...",
+                                state_.lan_service.is_enabled() ? "On" : "Off")) {
                 state_.workspace_tab = WorkspaceTab::MediaLibrary;
                 state_.library_nav   = LibraryNavNode::SharedLibraries;
                 state_.mark_session_dirty();
@@ -189,8 +189,8 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
             }
             ImGui::Separator();
             ImGui::MenuItem("Close [X] to System Tray", nullptr, &state_.close_to_tray);
-            if (ImGui::MenuItem("LAN Library Federation & Peers...",
-                                state_.lan_service.is_enabled() ? "Online" : "Off",
+            if (ImGui::MenuItem("Shared Libraries (Local Network)...",
+                                state_.lan_service.is_enabled() ? "On" : "Off",
                                 state_.workspace_tab == WorkspaceTab::MediaLibrary &&
                                 state_.library_nav == LibraryNavNode::SharedLibraries)) {
                 state_.workspace_tab = WorkspaceTab::MediaLibrary;
@@ -334,6 +334,10 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
     {
         auto [a_min, a_max] = anchor_top(4);
         if (begin_aligned_dropdown("Menu_Help", a_min, a_max, false)) {
+            if (ImGui::MenuItem("User Manual (HTML)...", "Shift+F1")) {
+                open_user_manual();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("Keyboard Shortcuts...", "?")) {
                 state_.show_shortcuts_modal = true;
             }

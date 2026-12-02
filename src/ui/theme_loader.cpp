@@ -284,7 +284,7 @@ ThemeDefinition ThemeRegistry::make_builtin_default(ThemeId id) {
             d.bg_content            = IM_COL32(255, 255, 255, 255);
             d.bg_content_alt        = IM_COL32(244, 245, 242, 255);
             d.bg_recessed           = IM_COL32(255, 255, 255, 255);
-            d.bg_vis_canvas         = IM_COL32(19,  24,  32,  255);
+            d.bg_vis_canvas         = IM_COL32(247, 247, 244, 255);
             d.bg_header             = IM_COL32(230, 230, 226, 255);
             d.bg_active_tab         = IM_COL32(210, 218, 230, 255);
             d.bg_selection          = IM_COL32(210, 218, 230, 255);
@@ -299,9 +299,9 @@ ThemeDefinition ThemeRegistry::make_builtin_default(ThemeId id) {
             d.text_on_accent        = IM_COL32(255, 255, 255, 255);
             d.accent_primary        = IM_COL32(25,  95,  185, 255);
             d.accent_secondary      = IM_COL32(40,  135, 95,  255);
-            d.vis_bar_low           = IM_COL32(35,  105, 190, 255);
-            d.vis_bar_high          = IM_COL32(56,  178, 226, 255);
-            d.vis_peak              = IM_COL32(210, 45,  45,  255);
+            d.vis_bar_low           = IM_COL32(27,  90,  166, 255);
+            d.vis_bar_high          = IM_COL32(36,  143, 189, 255);
+            d.vis_peak              = IM_COL32(200, 35,  35,  255);
             break;
 
         case ThemeId::Windows7Aero:
@@ -315,7 +315,7 @@ ThemeDefinition ThemeRegistry::make_builtin_default(ThemeId id) {
             d.bg_content            = IM_COL32(247, 251, 255, 250);
             d.bg_content_alt        = IM_COL32(236, 244, 252, 250);
             d.bg_recessed           = IM_COL32(233, 243, 252, 244);
-            d.bg_vis_canvas         = IM_COL32(14,  27,  43,  255);
+            d.bg_vis_canvas         = IM_COL32(241, 247, 253, 255);
             d.bg_header             = IM_COL32(42,  90,  136, 112);
             d.bg_active_tab         = IM_COL32(75,  148, 214, 196);
             d.bg_selection          = IM_COL32(196, 229, 255, 255);
@@ -330,9 +330,9 @@ ThemeDefinition ThemeRegistry::make_builtin_default(ThemeId id) {
             d.text_on_accent        = IM_COL32(11,  25,  40,  255);
             d.accent_primary        = IM_COL32(43,  146, 228, 255);
             d.accent_secondary      = IM_COL32(36,  176, 130, 255);
-            d.vis_bar_low           = IM_COL32(56,  168, 240, 255);
-            d.vis_bar_high          = IM_COL32(150, 238, 255, 255);
-            d.vis_peak              = IM_COL32(255, 214, 96,  255);
+            d.vis_bar_low           = IM_COL32(26,  116, 200, 255);
+            d.vis_bar_high          = IM_COL32(43,  168, 216, 255);
+            d.vis_peak              = IM_COL32(217, 107, 24,  255);
             d.metrics.window_rounding    = 4.0f;
             d.metrics.child_rounding     = 3.0f;
             d.metrics.frame_rounding     = 4.0f;

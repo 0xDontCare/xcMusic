@@ -1159,6 +1159,125 @@ int run_suite_autodj() {
         }
     }
     std::printf("  [OK] Phase 16 AutoDJ (MIR v5, v4 Compat, M/S Carve, Freeverb, Brake/Backspin, Riser, Chop, T1-T10 Matrix & FX Gating)\n");
+
+    // 7. Phase 18: Tag-Authoritative MIR Extraction (OpenKey/Camelot/Unicode Key, ReplayGain, Mood) & Reference Calibration
+    {
+        // 7a. Key parser coverage: Camelot, OpenKey (1m..12m / 1d..12d), Musical, Unicode sharp/flat
+        if (xcm::LibraryScanner::parse_camelot_key_tag("8A") != 7 ||
+            xcm::LibraryScanner::parse_camelot_key_tag("08B") != 19 ||
+            xcm::LibraryScanner::parse_camelot_key_tag("1m") != 7 ||   // 1m = Am = 8A
+            xcm::LibraryScanner::parse_camelot_key_tag("1d") != 19 ||  // 1d = C  = 8B
+            xcm::LibraryScanner::parse_camelot_key_tag("6m") != 0 ||   // 6m = Abm = 1A
+            xcm::LibraryScanner::parse_camelot_key_tag("6d") != 12 ||  // 6d = B  = 1B
+            xcm::LibraryScanner::parse_camelot_key_tag("12m") != 6 ||  // 12m = Dm = 7A
+            xcm::LibraryScanner::parse_camelot_key_tag("C\xE2\x99\xAFm") != 11 || // C♯m = 12A
+            xcm::LibraryScanner::parse_camelot_key_tag("B\xE2\x99\xAD") != 17) {  // B♭ = 6B
+            std::fprintf(stderr, "[FAIL] Phase 18 key tag parser failed Camelot/OpenKey/Unicode cases.\n");
+            return 1;
+        }
+
+        // 7b. Authoritative key_hint, ReplayGain LUFS calibration, Mood nudge & calibration observation
+        constexpr size_t kP18Frames = 44100 * 6;
+        std::vector<float> pcm(kP18Frames * 2, 0.0f);
+        constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+        for (size_t i = 0; i < kP18Frames; ++i) {
+            const double t = static_cast<double>(i) / 44100.0;
+            // Quiet A-minor triad (A3 + C4 + E4) + 120 BPM clicks
+            const float tone = 0.06f * (std::sin(kTwoPi * 220.0 * t) +
+                                        std::sin(kTwoPi * 261.63 * t) +
+                                        std::sin(kTwoPi * 329.63 * t));
+            const double beat_phase = std::fmod(t, 0.5);
+            const float kick = (beat_phase < 0.04) ? (0.18f * std::sin(kTwoPi * 60.0 * beat_phase)) : 0.0f;
+            pcm[2 * i]     = tone + kick;
+            pcm[2 * i + 1] = tone + kick;
+        }
+
+        xcm::MirTagHints hints_calm{};
+        hints_calm.bpm_hint            = 120.0f;
+        hints_calm.key_hint            = 19;    // 8B (C Major) authoritative override over A-minor audio
+        hints_calm.has_replaygain_db   = true;
+        hints_calm.replaygain_track_db = 4.0f;  // Quiet track (-22 LUFS)
+        hints_calm.mood_tag            = "Calm Dark";
+
+        xcm::MirTrackAnalysis ana_calm;
+        xcm::MirCalibrationObservation obs_calm;
+        if (!xcm::MirIndexer::analyze_stereo_pcm_44k1(9001, pcm.data(), kP18Frames, ana_calm,
+                                                      hints_calm, nullptr, &obs_calm) ||
+            ana_calm.camelot_key != 19 ||
+            !obs_calm.has_key_obs || !obs_calm.has_lufs_obs) {
+            std::fprintf(stderr, "[FAIL] Phase 18 authoritative key/RG MIR analysis failed (key=%u).\n",
+                         static_cast<unsigned>(ana_calm.camelot_key));
+            return 1;
+        }
+        for (const auto& c : ana_calm.cues) {
+            if (c.camelot_key != 19) {
+                std::fprintf(stderr, "[FAIL] Phase 18 cue camelot_key was not anchored to authoritative key_hint.\n");
+                return 1;
+            }
+        }
+
+        xcm::MirTagHints hints_hype{};
+        hints_hype.bpm_hint            = 120.0f;
+        hints_hype.key_hint            = 19;
+        hints_hype.has_replaygain_db   = true;
+        hints_hype.replaygain_track_db = -10.0f; // Loud mastered track (-8 LUFS)
+        hints_hype.mood_tag            = "Energetic Happy";
+
+        xcm::MirTrackAnalysis ana_hype;
+        if (!xcm::MirIndexer::analyze_stereo_pcm_44k1(9002, pcm.data(), kP18Frames, ana_hype,
+                                                      hints_hype, nullptr, nullptr) ||
+            !(ana_hype.global_energy > ana_calm.global_energy + 0.20f) ||
+            !(ana_hype.arousal > ana_calm.arousal + 0.15f) ||
+            !(ana_hype.valence > ana_calm.valence + 0.15f)) {
+            std::fprintf(stderr, "[FAIL] Phase 18 ReplayGain/Mood MIR calibration did not separate quiet/calm vs loud/energetic.\n");
+            return 1;
+        }
+
+        // 7c. Library BPM calibration prior shifts tempo fold window for slow-tagged collections
+        std::vector<xcm::DbTrackRecord> slow_lib(10);
+        for (auto& r : slow_lib) r.tag_bpm = 84.0f;
+        const xcm::MirCalibrationContext slow_cal = xcm::MirIndexer::build_calibration_from_tracks(slow_lib);
+        if (slow_cal.bpm_ref_count != 10 ||
+            slow_cal.bpm_prior_center_bpm >= 95.0f ||
+            slow_cal.bpm_fold_min >= 80.0f) {
+            std::fprintf(stderr, "[FAIL] Phase 18 BPM calibration prior did not adapt to tagged 84 BPM library (center=%.1f, fold_min=%.1f).\n",
+                         slow_cal.bpm_prior_center_bpm, slow_cal.bpm_fold_min);
+            return 1;
+        }
+
+        // 7d. End-to-end DB tag_camelot_key persistence & Two-Pass batch calibration
+        fs::path p18_dir = tmp_dir / "p18_tag_cal";
+        fs::create_directories(p18_dir);
+        fs::path p18_ref = p18_dir / "ref_tagged.wav";
+        fs::path p18_unt = p18_dir / "untagged.wav";
+        write_test_wav_file(p18_ref.string(), 44100, 5000, 124.0f, true);
+        write_test_wav_file(p18_unt.string(), 44100, 5000, 124.0f, true);
+
+        xcm::DatabaseManager p18_db;
+        if (!p18_db.open(":memory:")) return 1;
+        xcm::DbTrackRecord rec_ref{};
+        xcm::DbTrackRecord rec_unt{};
+        if (!xcm::LibraryScanner::scan_single_file(p18_ref.string(), rec_ref) ||
+            !xcm::LibraryScanner::scan_single_file(p18_unt.string(), rec_unt)) return 1;
+        rec_ref.tag_camelot_key = 14; // 3B (Db major)
+        rec_ref.camelot_key     = 14;
+        rec_ref.has_track_gain  = true;
+        rec_ref.track_gain_db   = -6.0f;
+        rec_ref.tag_mood        = "Upbeat";
+        if (!p18_db.upsert_tracks_batch({rec_ref, rec_unt})) return 1;
+
+        xcm::MirIndexer p18_mir;
+        if (p18_mir.analyze_pending_sync(p18_db, true) != 2) return 1;
+        xcm::DbTrackRecord loaded_ref{};
+        if (!p18_db.load_track_by_id(rec_ref.track_id, loaded_ref) ||
+            loaded_ref.tag_camelot_key != 14 ||
+            loaded_ref.camelot_key != 14 ||
+            loaded_ref.tag_mood != "Upbeat") {
+            std::fprintf(stderr, "[FAIL] Phase 18 DB tag_camelot_key/tag_mood preservation across MIR failed.\n");
+            return 1;
+        }
+    }
+    std::printf("  [OK] Phase 18 Tag-Authoritative MIR (Camelot/OpenKey/Unicode Key, ReplayGain LUFS, Mood & Two-Pass Calibration)\n");
     return 0;
 }
 

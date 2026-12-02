@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -212,8 +213,41 @@ std::string get_local_hostname() {
     return "xcMusic-Node";
 }
 
-std::vector<LocalIpv4Interface> list_local_ipv4_interfaces() {
+namespace {
+
+struct Ipv4InterfaceCache {
+    std::mutex                             mtx;
+    std::vector<LocalIpv4Interface>        entries;
+    std::chrono::steady_clock::time_point  fetched_at{};
+    bool                                   valid = false;
+};
+
+Ipv4InterfaceCache& ipv4_interface_cache() {
+    static Ipv4InterfaceCache cache;
+    return cache;
+}
+
+} // namespace
+
+void invalidate_local_ipv4_cache() noexcept {
+    auto& cache = ipv4_interface_cache();
+    std::lock_guard<std::mutex> lk(cache.mtx);
+    cache.valid = false;
+}
+
+std::vector<LocalIpv4Interface> list_local_ipv4_interfaces(bool force_refresh) {
     ensure_network_initialized();
+
+    const auto now = std::chrono::steady_clock::now();
+    {
+        auto& cache = ipv4_interface_cache();
+        std::lock_guard<std::mutex> lk(cache.mtx);
+        if (!force_refresh && cache.valid &&
+            (now - cache.fetched_at) < std::chrono::seconds(15)) {
+            return cache.entries;
+        }
+    }
+
     std::vector<LocalIpv4Interface> result;
 #ifdef _WIN32
     ULONG buf_len = 16384;
@@ -318,6 +352,13 @@ std::vector<LocalIpv4Interface> list_local_ipv4_interfaces() {
         ::freeifaddrs(ifaddr);
     }
 #endif
+    {
+        auto& cache = ipv4_interface_cache();
+        std::lock_guard<std::mutex> lk(cache.mtx);
+        cache.entries    = result;
+        cache.fetched_at = std::chrono::steady_clock::now();
+        cache.valid      = true;
+    }
     return result;
 }
 

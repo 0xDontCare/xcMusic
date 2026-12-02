@@ -23,11 +23,19 @@ fi
 
 ARCH="$(uname -m)"
 BUNDLE_NAME="xcMusic-${VERSION_STR}-linux-${ARCH}"
-BUILD_DIR="${PROJECT_ROOT}/build-release"
+BUILD_DIR="${PROJECT_ROOT}/build/linux-release"
 DIST_DIR="${PROJECT_ROOT}/dist"
-STAGE_DIR="${DIST_DIR}/${BUNDLE_NAME}"
+WORK_TMP="$(mktemp -d /tmp/xcmusic_pkg_linux_XXXXXX)"
+STAGE_DIR="${WORK_TMP}/${BUNDLE_NAME}"
 TARBALL_PATH="${DIST_DIR}/${BUNDLE_NAME}.tar.gz"
 SHA256_PATH="${TARBALL_PATH}.sha256"
+
+cleanup_all() {
+    rm -rf "${WORK_TMP}" "${VERIFY_ROOT:-}"
+}
+trap cleanup_all EXIT
+
+mkdir -p "${DIST_DIR}"
 
 echo "============================================================================="
 echo "[package] Building portable Linux bundle: ${BUNDLE_NAME}"
@@ -161,7 +169,7 @@ EOF
 # 5. Create compressed portable tarball + SHA-256 checksum
 mkdir -p "${DIST_DIR}"
 rm -f "${TARBALL_PATH}" "${SHA256_PATH}"
-tar -C "${DIST_DIR}" -czf "${TARBALL_PATH}" "${BUNDLE_NAME}"
+tar -C "${WORK_TMP}" -czf "${TARBALL_PATH}" "${BUNDLE_NAME}"
 (
     cd "${DIST_DIR}"
     sha256sum "${BUNDLE_NAME}.tar.gz" > "${BUNDLE_NAME}.tar.gz.sha256"
@@ -177,16 +185,12 @@ echo "[package] Created ${TARBALL_PATH} (${TAR_SIZE})"
 echo "-----------------------------------------------------------------------------"
 echo "[verify] Running automated post-package verification outside repo tree..."
 VERIFY_ROOT="$(mktemp -d /tmp/xcmusic_pkg_verify_XXXXXX)"
-cleanup_verify() {
-    rm -rf "${VERIFY_ROOT}"
-}
-trap cleanup_verify EXIT
 
 tar -C "${VERIFY_ROOT}" -xzf "${TARBALL_PATH}"
 EXTRACTED="${VERIFY_ROOT}/${BUNDLE_NAME}"
 
 # 6a. Bundle layout & zero test binaries check
-for req in xcMusic run_xcmusic.sh install_desktop.sh configure_firewall.sh xcmusic.xml xcMusic.desktop LICENSE.md README-PORTABLE.txt \
+for req in xcMusic run_xcmusic.sh install_desktop.sh configure_firewall.sh xcmusic.xml xcMusic.desktop LICENSE.md manual.html README-PORTABLE.txt \
            assets/icons/xcmusic.svg assets/icons/xcmusic.png \
            themes/classic_dark.theme themes/winamp_retro.theme themes/amber_crt.theme \
            themes/wireframe_light.theme themes/windows7_aero.theme; do

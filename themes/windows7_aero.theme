@@ -16,7 +16,7 @@ bg_panel = #18365222
 bg_content = #F7FBFFFA
 bg_content_alt = #ECF4FCFA
 bg_recessed = #E9F3FCF4
-bg_vis_canvas = #0E1B2BFF
+bg_vis_canvas = #F1F7FDFF
 bg_header = #2A5A8870
 bg_active_tab = #4B94D6C4
 bg_selection = #C4E5FFFF
@@ -31,9 +31,9 @@ text_chrome_secondary = #D4EAFDF6
 text_on_accent = #0B1928FF
 accent_primary = #2B92E4FF
 accent_secondary = #24B082FF
-vis_bar_low = #38A8F0FF
-vis_bar_high = #96EEFFFF
-vis_peak = #FFD660FF
+vis_bar_low = #1A74C8FF
+vis_bar_high = #2BA8D8FF
+vis_peak = #D96B18FF
 
 [metrics]
 window_rounding = 4.0

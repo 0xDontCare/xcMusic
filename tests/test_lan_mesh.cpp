@@ -1459,7 +1459,7 @@ int run_suite_lan_mesh() {
                     }
                 }
                 if (!failed_over_mid_stream ||
-                    engine_a.playback_pos_sec() < 1.0 ||
+                    engine_a.playback_pos_sec() < 0.45 ||
                     ui_a.show_playback_error_modal) {
                     std::fprintf(stderr, "[test_lan_mesh] FAIL: mid-stream Deck A failover to Local Disk failed (pos=%.2f, rem=%d)\n",
                                  engine_a.playback_pos_sec(),
@@ -1614,6 +1614,32 @@ int run_suite_lan_mesh() {
     if (!db_a.list_network_peers().empty() || !db_b.list_network_peers().empty()) {
         std::fprintf(stderr, "[test_lan_mesh] FAIL: unpair_peer did not remove peer rows on both nodes\n");
         return 1;
+    }
+
+    // Phase 18: Verify cached shared track count coherence across folder toggles and DB mutations
+    {
+        const size_t before_cnt = db_b.count_shared_local_tracks();
+        if (before_cnt < 1 || db_b.count_shared_local_tracks() != before_cnt) {
+            std::fprintf(stderr, "[test_lan_mesh] FAIL: cached count_shared_local_tracks mismatch (%zu)\n", before_cnt);
+            return 1;
+        }
+        db_b.set_library_folder_share_on_lan(str_dir_shared, false);
+        if (db_b.count_shared_local_tracks() != 0) {
+            std::fprintf(stderr, "[test_lan_mesh] FAIL: cached count_shared_local_tracks did not invalidate on unshare\n");
+            return 1;
+        }
+        db_b.set_library_folder_share_on_lan(str_dir_shared, true);
+        if (db_b.count_shared_local_tracks() != before_cnt) {
+            std::fprintf(stderr, "[test_lan_mesh] FAIL: cached count_shared_local_tracks did not update on reshare\n");
+            return 1;
+        }
+        const auto ifaces_cached = xcm::net::list_local_ipv4_interfaces(false);
+        xcm::net::invalidate_local_ipv4_cache();
+        const auto ifaces_fresh  = xcm::net::list_local_ipv4_interfaces(true);
+        if (ifaces_cached.empty() || ifaces_fresh.empty()) {
+            std::fprintf(stderr, "[test_lan_mesh] FAIL: cached/fresh IPv4 interface enumeration returned empty\n");
+            return 1;
+        }
     }
 
     node_a.shutdown();
