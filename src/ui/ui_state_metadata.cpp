@@ -44,9 +44,15 @@ void UiState::open_metadata_editor(const std::vector<int>& track_indices) {
         if (!t.in_library || t.track_id == 0) {
             ed.all_targets_tracked = false;
         }
-        if (t.tag_bpm <= 0.0f && t.mir_status == 1 && t.mir_bpm > 0.0f) {
+        if (t.is_remote_only()) {
+            ed.is_read_only_remote = true;
+        }
+        if (!t.is_remote_only() && t.tag_bpm <= 0.0f && t.mir_status == 1 && t.mir_bpm > 0.0f) {
             ed.any_missing_bpm_with_mir = true;
         }
+    }
+    if (ed.is_read_only_remote) {
+        ed.any_missing_bpm_with_mir = false;
     }
 
     const UiTrack& first = all_tracks[ed.target_track_indices.front()];
@@ -136,6 +142,10 @@ void UiState::open_metadata_editor(const std::vector<int>& track_indices) {
 void UiState::metadata_editor_copy_mir_bpm() {
     auto& ed = metadata_editor;
     if (ed.target_track_indices.empty()) return;
+    if (ed.is_read_only_remote) {
+        ed.error_msg = "Remote LAN peer tracks are read-only (tag editing is limited to local library files).";
+        return;
+    }
 
     if (ed.target_track_indices.size() == 1) {
         const UiTrack& t = all_tracks[ed.target_track_indices[0]];
@@ -178,6 +188,10 @@ void UiState::metadata_editor_calculate_replaygain(ReplayGainScanMode mode) {
     auto& ed = metadata_editor;
     if (ed.target_track_indices.empty()) {
         ed.error_msg = "No target track(s) selected.";
+        return;
+    }
+    if (ed.is_read_only_remote) {
+        ed.error_msg = "ReplayGain calculation & tag writing are limited to local library files.";
         return;
     }
 
@@ -499,6 +513,26 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
     }
 
     const bool is_batch = (ed.target_track_indices.size() > 1);
+    if (ed.is_read_only_remote) {
+        if (ed.dirty_field_mask != 0u || ed.copy_mir_bpm_batch_pending ||
+            ed.batch_track_gains_pending || ed.batch_album_gains_pending ||
+            mode != MetadataSaveMode::DatabaseOnly) {
+            ed.error_msg = "Tag editing is disabled for remote LAN peer tracks (local personal rating only).";
+            return false;
+        }
+        if (ed.rating_dirty) {
+            for (int tidx : ed.target_track_indices) {
+                set_track_rating(tidx, ed.rating);
+            }
+            ed.rating_dirty = false;
+            ed.rating_multi_value = false;
+            ed.status_msg = "Saved local personal rating (remote LAN file tags are read-only).";
+            library_status_msg = ed.status_msg;
+            return true;
+        }
+        ed.status_msg = "Read-only remote track inspector (no local rating changes).";
+        return true;
+    }
     uint32_t active_mask = ed.dirty_field_mask;
     if (!is_batch && active_mask == 0u && !ed.rating_dirty &&
         !ed.copy_mir_bpm_batch_pending && !ed.batch_track_gains_pending && !ed.batch_album_gains_pending) {
@@ -841,7 +875,7 @@ bool UiState::metadata_editor_apply_save(MetadataSaveMode mode) {
 
 bool UiState::metadata_editor_clear_db_overrides() {
     auto& ed = metadata_editor;
-    if (!db_manager || !ed.all_targets_tracked || ed.target_track_indices.empty()) {
+    if (ed.is_read_only_remote || !db_manager || !ed.all_targets_tracked || ed.target_track_indices.empty()) {
         return false;
     }
     for (int tidx : ed.target_track_indices) {

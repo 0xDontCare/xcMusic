@@ -63,6 +63,49 @@ else()
 endif()
 
 # -----------------------------------------------------------------------------
+# Third-Party Static Target: Mbed TLS 3.6 LTS (TLS 1.3 + X.509 + PSA Crypto)
+# -----------------------------------------------------------------------------
+set(MBEDTLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls")
+if(NOT EXISTS "${MBEDTLS_DIR}/include/mbedtls/ssl.h")
+    message(FATAL_ERROR "Mbed TLS not found in third_party/mbedtls. Run ./scripts/setup_deps.sh first.")
+endif()
+
+file(GLOB _MBEDTLS_SRCS CONFIGURE_DEPENDS "${MBEDTLS_DIR}/library/*.c")
+add_library(mbedtls_xcm STATIC
+    ${_MBEDTLS_SRCS}
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/net/mbedtls_win7_entropy.c"
+)
+
+target_include_directories(mbedtls_xcm SYSTEM PUBLIC
+    "${MBEDTLS_DIR}/include"
+)
+target_include_directories(mbedtls_xcm PRIVATE
+    "${MBEDTLS_DIR}/library"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_compile_definitions(mbedtls_xcm PUBLIC
+    "MBEDTLS_USER_CONFIG_FILE=\"net/mbedtls_xcm_config.h\""
+)
+target_compile_options(mbedtls_xcm PRIVATE -O1 -fno-strict-aliasing -w)
+
+if(WIN32)
+    target_compile_definitions(mbedtls_xcm PUBLIC
+        _WIN32_WINNT=0x0601
+        WINVER=0x0601
+    )
+    target_link_libraries(mbedtls_xcm PUBLIC
+        Threads::Threads
+        ws2_32
+        advapi32
+    )
+else()
+    target_link_libraries(mbedtls_xcm PUBLIC
+        Threads::Threads
+    )
+endif()
+
+# -----------------------------------------------------------------------------
 # Third-Party Static Target: Dear ImGui
 #   - Linux:   SDL3 + OpenGL 3.3 / 2.1 + FreeType
 #   - Windows: Native Win32 HWND + Direct3D 9 (D3D11 WARP fallback) + FreeType
@@ -151,6 +194,7 @@ add_library(xcmusic_core STATIC
     src/core/app_paths.cpp
     src/dsp/dsp_primitives.c
     src/dsp/fft_analyzer.cpp
+    src/audio/remote_track_cache.cpp
     src/audio/decoder.cpp
     src/audio/audio_engine.cpp
     src/audio/replaygain_scanner.cpp
@@ -159,6 +203,12 @@ add_library(xcmusic_core STATIC
     src/autodj/mixer.cpp
     src/db/database.cpp
     src/db/library_scanner.cpp
+    src/net/mini_json.cpp
+    src/net/net_socket.cpp
+    src/net/net_identity.cpp
+    src/net/http_tls.cpp
+    src/net/lan_firewall.cpp
+    src/net/lan_service.cpp
     src/ui/ui_async_worker.cpp
     src/ui/ui_state_core.cpp
     src/ui/ui_state_search.cpp
@@ -200,6 +250,7 @@ target_compile_options(xcmusic_core PRIVATE
 
 target_link_libraries(xcmusic_core PUBLIC
     imgui
+    mbedtls_xcm
     Threads::Threads
     PkgConfig::SQLITE3
     PkgConfig::TAGLIB
@@ -235,6 +286,8 @@ if(WIN32)
         imm32
         version
         setupapi
+        ws2_32
+        iphlpapi
     )
 else()
     target_link_libraries(xcmusic_core PUBLIC
@@ -316,11 +369,22 @@ if(NOT WIN32)
             DESTINATION .
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcmusic.xml")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcmusic.xml"
+            DESTINATION .
+        )
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/run_xcmusic.sh" AND
        EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/install_desktop.sh")
         install(PROGRAMS
             "${CMAKE_CURRENT_SOURCE_DIR}/packaging/run_xcmusic.sh"
             "${CMAKE_CURRENT_SOURCE_DIR}/packaging/install_desktop.sh"
+            DESTINATION .
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/configure_firewall.sh")
+        install(PROGRAMS
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/configure_firewall.sh"
             DESTINATION .
         )
     endif()
@@ -341,6 +405,7 @@ if(XCMUSIC_BUILD_TESTS)
         tests/test_replaygain.cpp
         tests/test_ui_themes.cpp
         tests/test_mpris.cpp
+        tests/test_lan_mesh.cpp
     )
 
     target_include_directories(xcMusic_tests PRIVATE
@@ -358,12 +423,18 @@ if(XCMUSIC_BUILD_TESTS)
         xcmusic_core
     )
 
+    pkg_check_modules(VORBISENC IMPORTED_TARGET vorbisenc)
+    if(VORBISENC_FOUND)
+        target_compile_definitions(xcMusic_tests PRIVATE XCMUSIC_HAS_VORBISENC=1)
+        target_link_libraries(xcMusic_tests PRIVATE PkgConfig::VORBISENC)
+    endif()
+
     if(MINGW)
         # Override -mwindows inherited from sdl3.pc so test output flows to console/pipes
         target_link_options(xcMusic_tests PRIVATE "-mconsole")
     endif()
 
-    set(_XCMUSIC_SUITES db_library audio_dsp autodj replaygain ui_themes mpris)
+    set(_XCMUSIC_SUITES db_library audio_dsp autodj replaygain ui_themes mpris lan_mesh)
     foreach(_suite IN LISTS _XCMUSIC_SUITES)
         add_test(
             NAME ${_suite}

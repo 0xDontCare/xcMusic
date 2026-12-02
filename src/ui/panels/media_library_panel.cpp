@@ -51,12 +51,24 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
         for (const auto& t : state_.all_tracks) {
             if (t.in_library) local_media_cnt++;
         }
-        char local_lbl[64], pl_lbl[64], hist_lbl[64];
+        const auto paired_peers = state_.lan_service.list_paired_peers_status();
+        size_t online_peers = 0;
+        for (const auto& p : paired_peers) {
+            if (p.online) ++online_peers;
+        }
+        char local_lbl[64], lan_lbl[64], pl_lbl[64], hist_lbl[64];
         std::snprintf(local_lbl, sizeof(local_lbl), "• Local Media (%zu)", local_media_cnt);
+        if (state_.lan_service.is_enabled()) {
+            std::snprintf(lan_lbl, sizeof(lan_lbl), "• Shared Libraries (%zu/%zu)",
+                          online_peers, paired_peers.size());
+        } else {
+            std::snprintf(lan_lbl, sizeof(lan_lbl), "• Shared Libraries (Off)");
+        }
         std::snprintf(pl_lbl,    sizeof(pl_lbl),    "• Playlists (%zu)",   state_.playlists.size());
         std::snprintf(hist_lbl,  sizeof(hist_lbl),  "• History (%zu)",     state_.history_records.size());
 
         nav_item(local_lbl, LibraryNavNode::LocalMedia);
+        nav_item(lan_lbl,   LibraryNavNode::SharedLibraries);
         nav_item(pl_lbl,    LibraryNavNode::Playlists);
         nav_item("• Devices / Portables", LibraryNavNode::Devices);
         nav_item(hist_lbl,  LibraryNavNode::History);
@@ -536,6 +548,7 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
                         ImGui::TableSetupColumn("Composer",     col_flags_for(COL_COMPOSER),     145.0f * s, COL_COMPOSER);
                         ImGui::TableSetupColumn("Extension",    col_flags_for(COL_EXTENSION),    68.0f * s,  COL_EXTENSION);
                         ImGui::TableSetupColumn("Date Added",   col_flags_for(COL_DATE_ADDED),   126.0f * s, COL_DATE_ADDED);
+                        ImGui::TableSetupColumn("Source",       col_flags_for(COL_SOURCE),       66.0f * s,  COL_SOURCE);
 
                         // Measure full-table longest entry (not just clipper-visible rows) when auto-fitting columns
                         apply_full_table_autofit(ImGui::GetCurrentTable(), [&](int col_idx) {
@@ -711,6 +724,44 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
                                         case COL_DATE_ADDED: {
                                             std::string ts = UiState::format_timestamp(t.date_added);
                                             ImGui::TextUnformatted(ts.c_str());
+                                            break;
+                                        }
+                                        case COL_SOURCE: {
+                                            const char* slbl = t.source_label();
+                                            if (t.source_kind == TrackSourceKind::Both) {
+                                                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
+                                                                   "%s", slbl);
+                                            } else if (t.source_kind == TrackSourceKind::PeersOnly) {
+                                                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
+                                                                   "%s", slbl);
+                                            } else {
+                                                ImGui::TextUnformatted(slbl);
+                                            }
+                                            if (ImGui::IsItemHovered() && !t.remote_sources.empty()) {
+                                                ImGui::BeginTooltip();
+                                                if (t.source_kind == TrackSourceKind::Both) {
+                                                    ImGui::Text("Source: Local Disk + %zu LAN Peer(s)", t.remote_sources.size());
+                                                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                                                                       "Active Source: %s",
+                                                                       t.active_source_peer_uuid.empty()
+                                                                           ? "Local Disk (Self — Preferred)"
+                                                                           : "LAN Peer Override");
+                                                } else {
+                                                    ImGui::Text("Source: %zu Online LAN Peer(s)", t.remote_sources.size());
+                                                }
+                                                ImGui::Separator();
+                                                for (const auto& rs : t.remote_sources) {
+                                                    ImGui::BulletText("%s  [%s %d kbps | %.0fms | %.0f%%]",
+                                                                      rs.peer_name.c_str(),
+                                                                      rs.codec_type.c_str(),
+                                                                      rs.bitrate_kbps,
+                                                                      rs.ewma_rtt_ms,
+                                                                      rs.reliability_score * 100.0f);
+                                                }
+                                                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                                                                   "Right-click row -> Play From Source to override.");
+                                                ImGui::EndTooltip();
+                                            }
                                             break;
                                         }
                                         default:
@@ -929,14 +980,26 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
                             render_track_context_menu(TrackContextSource::Playlist, {tidx}, tidx);
                             ImGui::EndPopup();
                         }
+                        if (t.is_offline_remote) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, pal.text_secondary);
+                        }
                         ImGui::TableSetColumnIndex(1);
-                        ImGui::TextUnformatted(t.title.c_str());
+                        if (t.is_offline_remote) {
+                            ImGui::Text("[Offline: %s] %s",
+                                        t.offline_peer_name.empty() ? "LAN Peer" : t.offline_peer_name.c_str(),
+                                        t.title.c_str());
+                        } else {
+                            ImGui::TextUnformatted(t.title.c_str());
+                        }
                         ImGui::TableSetColumnIndex(2);
                         ImGui::TextUnformatted(t.artist.c_str());
                         ImGui::TableSetColumnIndex(3);
                         ImGui::TextUnformatted(t.album.c_str());
                         ImGui::TableSetColumnIndex(4);
                         ImGui::TextUnformatted(UiState::format_time(t.duration_sec).c_str());
+                        if (t.is_offline_remote) {
+                            ImGui::PopStyleColor();
+                        }
                         ImGui::PopID();
                     }
                     ImGui::EndTable();
@@ -1031,6 +1094,484 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
                 }
                 ImGui::EndTable();
             }
+
+        } else if (state_.library_nav == LibraryNavNode::SharedLibraries) {
+            // =================================================================
+            // SHARED LIBRARIES / LAN FEDERATION & PEER PAIRING (Track N1)
+            // =================================================================
+            const float hdr_h = std::round(32.0f * s);
+            ImGui::SetCursorPos(ImVec2(10.0f * s, std::floor((hdr_h - ImGui::GetFontSize()) * 0.5f)));
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
+                               "LAN Library Federation & Mutual TLS 1.3 Peer Pairing");
+            dl->AddLine(ImVec2(cp0.x, cp0.y + hdr_h),
+                        ImVec2(cp0.x + kContentWidth, cp0.y + hdr_h), pal.border_strong, 1.0f);
+
+            ImGui::SetCursorPos(ImVec2(0.0f, hdr_h));
+            ImGui::BeginChild("##SharedLanScroll", ImVec2(kContentWidth, height - hdr_h),
+                              ImGuiChildFlags_None, ImGuiWindowFlags_AlwaysVerticalScrollbar);
+            ImGui::SetCursorPos(ImVec2(12.0f * s, 10.0f * s));
+            ImGui::BeginGroup();
+
+            bool lan_on = state_.lan_service.is_enabled();
+            if (ImGui::Checkbox("Enable LAN Library Federation (Opt-In HTTPS / TLS 1.3 + UDP Discovery)", &lan_on)) {
+                std::string err;
+                if (!state_.lan_service.set_enabled(lan_on, &err)) {
+                    state_.lan_ui_status_msg = "Failed to start LAN service: " + err;
+                } else {
+                    state_.lan_ui_status_msg = lan_on
+                        ? "LAN Federation enabled on HTTPS port " + std::to_string(state_.lan_service.bound_https_port()) + "."
+                        : "LAN Federation stopped (all local sockets closed).";
+                }
+            }
+
+            const DbLanNodeConfig node_cfg = state_.lan_service.get_node_config_snapshot();
+            size_t shared_folder_cnt = 0;
+            for (const auto& f : state_.watched_folder_records) {
+                if (f.share_on_lan) ++shared_folder_cnt;
+            }
+            const size_t shared_track_cnt = state_.lan_service.local_shared_track_count();
+
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                               "Shared Folders: %zu / %zu opt-in  |  Exposed Local Tracks: %zu  |  Catalog Rev: %lld",
+                               shared_folder_cnt, state_.watched_folder_records.size(),
+                               shared_track_cnt, static_cast<long long>(node_cfg.catalog_revision));
+            ImGui::SameLine(0.0f, 12.0f * s);
+            if (ImGui::SmallButton("[Manage Shared Folders...]")) {
+                state_.show_manage_library_modal = true;
+            }
+
+            if (lan_on) {
+                std::string ips_joined;
+                for (const auto& ip : state_.lan_service.local_ipv4_addresses()) {
+                    if (!ips_joined.empty()) ips_joined += ", ";
+                    ips_joined += ip + ":" + std::to_string(state_.lan_service.bound_https_port());
+                }
+                std::string short_fp = (node_cfg.cert_fingerprint.size() >= 16)
+                                           ? (node_cfg.cert_fingerprint.substr(0, 8) + ".." +
+                                              node_cfg.cert_fingerprint.substr(node_cfg.cert_fingerprint.size() - 8))
+                                           : "(generating)";
+                ImGui::Text("Listening Endpoints: %s   |   TLS SHA-256: %s",
+                            ips_joined.c_str(), short_fp.c_str());
+
+                const net::LanFirewallStatus fw = state_.lan_service.get_firewall_status();
+                if (fw.can_configure && !fw.verified_working) {
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(320.0f * s, kContentWidth - 28.0f * s));
+                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                                       "First-Time Linux Setup: Allow inbound %u/udp & %u/tcp in firewalld if LAN peers cannot see this PC.",
+                                       static_cast<unsigned int>(state_.lan_service.bound_discovery_port()),
+                                       static_cast<unsigned int>(state_.lan_service.bound_https_port()));
+                    ImGui::PopTextWrapPos();
+
+                    ImGui::BeginDisabled(fw.busy);
+                    if (ImGui::SmallButton("[Allow in Firewall (One-Time)...]")) {
+                        state_.lan_service.allow_ports_in_firewall_async();
+                    }
+                    ImGui::EndDisabled();
+                    if (!fw.cli_fix_cmd.empty()) {
+                        ImGui::SameLine(0.0f, 8.0f * s);
+                        if (ImGui::SmallButton("[Copy sudo Command]")) {
+                            ImGui::SetClipboardText(fw.cli_fix_cmd.c_str());
+                            state_.lan_ui_status_msg = "Copied firewall-cmd rule to clipboard.";
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("%s", fw.cli_fix_cmd.c_str());
+                        }
+                    }
+                    ImGui::SameLine(0.0f, 8.0f * s);
+                    if (ImGui::SmallButton("[Already Configured / Dismiss]")) {
+                        state_.lan_service.dismiss_firewall_tip();
+                    }
+                }
+                if (!fw.last_action_msg.empty()) {
+                    ImGui::TextColored((!fw.verified_working && !fw.busy)
+                                           ? ImVec4(0.95f, 0.45f, 0.35f, 1.0f)
+                                           : ImVec4(0.30f, 0.88f, 0.48f, 1.0f),
+                                       "%s", fw.last_action_msg.c_str());
+                }
+            }
+
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Node Name:");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(190.0f * s);
+            ImGui::InputText("##LanNodeName", state_.lan_node_name_input, sizeof(state_.lan_node_name_input));
+            ImGui::SameLine();
+            if (ImGui::Button("[Save Name]")) {
+                state_.lan_service.set_display_name(state_.lan_node_name_input);
+                DbLanNodeConfig snap = state_.lan_service.get_node_config_snapshot();
+                std::snprintf(state_.lan_node_name_input, sizeof(state_.lan_node_name_input), "%s", snap.display_name.c_str());
+                state_.lan_ui_status_msg = "Updated node display name to '" + snap.display_name + "'.";
+            }
+            ImGui::SameLine(0.0f, 14.0f * s);
+            ImGui::Text("HTTPS Port:");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(85.0f * s);
+            ImGui::InputInt("##LanHttpsPort", &state_.lan_https_port_input, 0, 0);
+            state_.lan_https_port_input = std::clamp(state_.lan_https_port_input, 1024, 65535);
+            ImGui::SameLine();
+            if (ImGui::Button("[Apply Port]")) {
+                std::string perr;
+                if (state_.lan_service.set_configured_https_port(
+                        static_cast<uint16_t>(state_.lan_https_port_input), &perr)) {
+                    state_.lan_ui_status_msg = "Configured HTTPS port to " + std::to_string(state_.lan_https_port_input) + ".";
+                } else {
+                    state_.lan_ui_status_msg = "Port bind failed: " + perr;
+                }
+            }
+            if (lan_on) {
+                const net::LanFirewallStatus fw_btn = state_.lan_service.get_firewall_status();
+                if (fw_btn.can_configure && fw_btn.verified_working) {
+                    ImGui::SameLine(0.0f, 10.0f * s);
+                    ImGui::BeginDisabled(fw_btn.busy);
+                    if (ImGui::Button("[Firewall Setup...]")) {
+                        state_.lan_service.allow_ports_in_firewall_async();
+                    }
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Re-run one-time Linux firewalld Polkit authorization (only needed if you switched network zones).");
+                    }
+                }
+            }
+
+            if (!state_.lan_ui_status_msg.empty()) {
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
+                                   "%s", state_.lan_ui_status_msg.c_str());
+            }
+
+            // 1. Incoming 6-Digit PIN Prompt Banner (when another peer initiates pairing)
+            net::IncomingPairPrompt incoming;
+            if (state_.lan_service.get_incoming_pair_prompt(incoming)) {
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
+                                   "Incoming Pairing Request from '%s' (%s) — %ds left:",
+                                   incoming.client_name.c_str(), incoming.client_ip.c_str(),
+                                   incoming.seconds_remaining);
+                std::string pretty_pin = (incoming.pin_6digits.size() == 6)
+                                             ? (incoming.pin_6digits.substr(0, 3) + " " + incoming.pin_6digits.substr(3, 3))
+                                             : incoming.pin_6digits;
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
+                                   "   6-Digit Pairing PIN:  [ %s ]", pretty_pin.c_str());
+                ImGui::SameLine(0.0f, 16.0f * s);
+                if (ImGui::SmallButton("[Reject / Cancel]")) {
+                    state_.lan_service.cancel_incoming_pair_prompt();
+                }
+            }
+
+            // 2. Outgoing 6-Digit PIN Entry Card (when we clicked [Pair...] on a peer)
+            net::OutgoingPairSession out_sess = state_.lan_service.get_outgoing_pair_session();
+            if (out_sess.busy || out_sess.awaiting_pin || !out_sess.error_msg.empty() || !out_sess.status_msg.empty()) {
+                ImGui::Spacing();
+                ImGui::Separator();
+                if (!out_sess.status_msg.empty()) {
+                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
+                                       "%s", out_sess.status_msg.c_str());
+                }
+                if (!out_sess.error_msg.empty()) {
+                    ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                                       "%s", out_sess.error_msg.c_str());
+                }
+                if (out_sess.awaiting_pin) {
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::Text("Enter 6-Digit PIN shown on '%s':", out_sess.peer_name.c_str());
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(110.0f * s);
+                    bool enter_pressed = ImGui::InputTextWithHint(
+                        "##LanPairPinInput", "000000",
+                        state_.lan_pair_pin_input, sizeof(state_.lan_pair_pin_input),
+                        ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue);
+                    ImGui::SameLine();
+                    if ((ImGui::Button("[Verify & Pair]") || enter_pressed) && !out_sess.busy) {
+                        state_.lan_service.complete_outgoing_pairing_async(state_.lan_pair_pin_input);
+                        state_.lan_pair_pin_input[0] = '\0';
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("[Cancel]")) {
+                        state_.lan_service.cancel_outgoing_pairing();
+                        state_.lan_pair_pin_input[0] = '\0';
+                    }
+                }
+            }
+
+            // 3. Paired LAN Peers Table
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Paired LAN Peers (Mutual TOFU TLS Pinned):");
+            ImGui::SameLine(0.0f, 12.0f * s);
+            if (ImGui::SmallButton("[Ping Peers Now]")) {
+                state_.lan_service.trigger_immediate_heartbeat();
+            }
+
+            const auto paired_list = state_.lan_service.list_paired_peers_status();
+            const float tbl_w = std::max(320.0f * s, kContentWidth - 28.0f * s);
+            if (paired_list.empty()) {
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                                   "No paired LAN peers yet. Enable LAN Federation above to discover or connect to peers.");
+            } else if (ImGui::BeginTable("##PairedLanPeersTable", 7,
+                                         ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuter,
+                                         ImVec2(tbl_w, 0.0f))) {
+                ImGui::TableSetupColumn("Peer Name",     ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Status / RTT",  ImGuiTableColumnFlags_WidthFixed, 160.0f * s);
+                ImGui::TableSetupColumn("Endpoint",      ImGuiTableColumnFlags_WidthFixed, 140.0f * s);
+                ImGui::TableSetupColumn("Cached Tracks", ImGuiTableColumnFlags_WidthFixed, 95.0f * s);
+                ImGui::TableSetupColumn("Mute",          ImGuiTableColumnFlags_WidthFixed, 46.0f * s);
+                ImGui::TableSetupColumn("Catalog",       ImGuiTableColumnFlags_WidthFixed, 76.0f * s);
+                ImGui::TableSetupColumn("Action",        ImGuiTableColumnFlags_WidthFixed, 74.0f * s);
+                ImGui::TableHeadersRow();
+
+                std::string unpair_uuid;
+                for (int pi = 0; pi < static_cast<int>(paired_list.size()); ++pi) {
+                    const auto& p = paired_list[pi];
+                    ImGui::PushID(pi);
+                    ImGui::TableNextRow();
+
+                    ImGui::TableSetColumnIndex(0);
+                    const bool is_sel_peer = (state_.selected_shared_peer_uuid == p.peer_uuid);
+                    if (is_sel_peer) {
+                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
+                                           "> %s", p.display_name.c_str());
+                    } else {
+                        ImGui::TextUnformatted(p.display_name.c_str());
+                    }
+                    if (ImGui::IsItemHovered() && !p.cert_fingerprint.empty()) {
+                        ImGui::SetTooltip("UUID: %s\nSynced Revision: %lld / %lld\nPinned Cert SHA-256: %s",
+                                          p.peer_uuid.c_str(),
+                                          static_cast<long long>(p.last_synced_rev),
+                                          static_cast<long long>(p.catalog_revision),
+                                          p.cert_fingerprint.c_str());
+                    }
+
+                    ImGui::TableSetColumnIndex(1);
+                    if (p.muted) {
+                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary), "Muted (Hidden)");
+                    } else if (p.online) {
+                        ImGui::TextColored(ImVec4(0.30f, 0.88f, 0.48f, 1.0f),
+                                           "Online (%.0fms, %.0f%%)",
+                                           p.ewma_rtt_ms, p.reliability_score * 100.0f);
+                    } else {
+                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                                           p.shared_tracks > 0 ? "Offline (DB Kept)" : "Offline");
+                    }
+
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::Text("%s:%u", p.host.c_str(), static_cast<unsigned int>(p.https_port));
+
+                    ImGui::TableSetColumnIndex(3);
+                    ImGui::Text("%d", p.shared_tracks);
+
+                    ImGui::TableSetColumnIndex(4);
+                    bool muted = p.muted;
+                    if (ImGui::Checkbox("##MutePeer", &muted)) {
+                        state_.lan_service.set_peer_muted(p.peer_uuid, muted);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Temporarily hide this peer from unified Local Media, Search, Shuffle & AutoDJ without unpairing.");
+                    }
+
+                    ImGui::TableSetColumnIndex(5);
+                    if (ImGui::SmallButton("[Browse]")) {
+                        state_.selected_shared_peer_uuid = p.peer_uuid;
+                        state_.selected_shared_peer_track_row = 0;
+                        state_.refresh_shared_peer_browser();
+                    }
+
+                    ImGui::TableSetColumnIndex(6);
+                    if (ImGui::SmallButton("[Unpair]")) {
+                        unpair_uuid = p.peer_uuid;
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+                if (!unpair_uuid.empty()) {
+                    state_.lan_service.unpair_peer_async(unpair_uuid);
+                }
+
+                // Uncollapsed Per-Peer Catalog Browser & Offline Cache Management
+                const net::PairedPeerStatus* sel_peer = nullptr;
+                for (const auto& p : paired_list) {
+                    if (p.peer_uuid == state_.selected_shared_peer_uuid) {
+                        sel_peer = &p;
+                        break;
+                    }
+                }
+                if (!sel_peer && !paired_list.empty()) {
+                    state_.selected_shared_peer_uuid = paired_list.front().peer_uuid;
+                    state_.refresh_shared_peer_browser();
+                    sel_peer = &paired_list.front();
+                }
+
+                if (sel_peer) {
+                    ImGui::Spacing();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
+                                       "Peer Catalog: %s (%zu cached tracks — %s)",
+                                       sel_peer->display_name.c_str(),
+                                       state_.shared_peer_browser_tracks.size(),
+                                       sel_peer->muted ? "Muted / Excluded from Unified Search"
+                                                       : (sel_peer->online ? "Online & Merged into Local Media"
+                                                                           : "Offline — Kept in DB, Excluded from Search/AutoDJ"));
+                    ImGui::SameLine(0.0f, 10.0f * s);
+                    if (sel_peer->online && !sel_peer->muted) {
+                        if (ImGui::SmallButton("[Force Full Resync]")) {
+                            state_.lan_service.clear_peer_cached_catalog(sel_peer->peer_uuid, true);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Clears local cached catalog for this peer and immediately re-pulls all shared tracks & MIR v5 descriptors.");
+                        }
+                    } else {
+                        ImGui::BeginDisabled(state_.shared_peer_browser_tracks.empty());
+                        if (ImGui::SmallButton("[Clear Cached Catalog]")) {
+                            state_.lan_service.clear_peer_cached_catalog(sel_peer->peer_uuid, false);
+                            state_.refresh_shared_peer_browser();
+                        }
+                        ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip("Wipes cached remote_tracks & MIR descriptors for this offline/muted peer while keeping the pairing intact.");
+                        }
+                    }
+
+                    if (!state_.shared_peer_browser_tracks.empty() &&
+                        ImGui::BeginTable("##SharedPeerCatalogTable", 6,
+                                          ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+                                          ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuter |
+                                          ImGuiTableFlags_Resizable,
+                                          ImVec2(tbl_w, 175.0f * s))) {
+                        ImGui::TableSetupScrollFreeze(0, 1);
+                        ImGui::TableSetupColumn("#",      ImGuiTableColumnFlags_WidthFixed, 38.0f * s);
+                        ImGui::TableSetupColumn("Title",  ImGuiTableColumnFlags_WidthStretch, 1.8f);
+                        ImGui::TableSetupColumn("Artist", ImGuiTableColumnFlags_WidthStretch, 1.3f);
+                        ImGui::TableSetupColumn("Album",  ImGuiTableColumnFlags_WidthStretch, 1.3f);
+                        ImGui::TableSetupColumn("Stream / MIR", ImGuiTableColumnFlags_WidthFixed, 150.0f * s);
+                        ImGui::TableSetupColumn("Length", ImGuiTableColumnFlags_WidthFixed, 58.0f * s);
+                        ImGui::TableHeadersRow();
+
+                        ImGuiListClipper pclip;
+                        pclip.Begin(static_cast<int>(state_.shared_peer_browser_tracks.size()));
+                        while (pclip.Step()) {
+                            for (int r = pclip.DisplayStart; r < pclip.DisplayEnd; ++r) {
+                                const auto& rt = state_.shared_peer_browser_tracks[r];
+                                ImGui::TableNextRow();
+                                ImGui::PushID(r);
+                                if (!sel_peer->online || sel_peer->muted) {
+                                    ImGui::PushStyleColor(ImGuiCol_Text, pal.text_secondary);
+                                }
+                                ImGui::TableSetColumnIndex(0);
+                                char rnum[16];
+                                std::snprintf(rnum, sizeof(rnum), "%d", r + 1);
+                                if (ImGui::Selectable(rnum, state_.selected_shared_peer_track_row == r,
+                                                      ImGuiSelectableFlags_SpanAllColumns |
+                                                      ImGuiSelectableFlags_AllowDoubleClick)) {
+                                    state_.selected_shared_peer_track_row = r;
+                                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                                        sel_peer->online && !sel_peer->muted) {
+                                        state_.play_shared_peer_browser_row(r, false);
+                                    }
+                                }
+                                if (ImGui::BeginPopupContextItem("PeerCatRowCtx")) {
+                                    state_.selected_shared_peer_track_row = r;
+                                    if (ImGui::MenuItem("Play From This Peer", nullptr, false,
+                                                        sel_peer->online && !sel_peer->muted)) {
+                                        state_.play_shared_peer_browser_row(r, false);
+                                    }
+                                    if (ImGui::MenuItem("Enqueue", nullptr, false,
+                                                        sel_peer->online && !sel_peer->muted)) {
+                                        state_.play_shared_peer_browser_row(r, true);
+                                    }
+                                    ImGui::EndPopup();
+                                }
+                                ImGui::TableSetColumnIndex(1);
+                                ImGui::TextUnformatted(rt.title.empty() ? rt.filename.c_str() : rt.title.c_str());
+                                ImGui::TableSetColumnIndex(2);
+                                ImGui::TextUnformatted(rt.artist.c_str());
+                                ImGui::TableSetColumnIndex(3);
+                                ImGui::TextUnformatted(rt.album.c_str());
+                                ImGui::TableSetColumnIndex(4);
+                                ImGui::Text("%s %dk | %s",
+                                            rt.codec_type.c_str(),
+                                            rt.bitrate_kbps,
+                                            rt.mir_status == 1 ? "MIR OK" : "No MIR");
+                                ImGui::TableSetColumnIndex(5);
+                                ImGui::TextUnformatted(UiState::format_time(rt.duration_sec).c_str());
+                                if (!sel_peer->online || sel_peer->muted) {
+                                    ImGui::PopStyleColor();
+                                }
+                                ImGui::PopID();
+                            }
+                        }
+                        ImGui::EndTable();
+                    }
+                }
+            }
+
+            // 4. Discovered Nearby Unpaired Peers + Manual IP:Port Connect
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Discovered Nearby Peers (UDP Multicast / Subnet Broadcast):");
+            ImGui::SameLine(0.0f, 12.0f * s);
+            if (ImGui::SmallButton("[Broadcast Discovery Beacon]")) {
+                state_.lan_service.broadcast_discovery_beacon_now();
+            }
+
+            const auto disc_list = state_.lan_service.list_discovered_unpaired_peers();
+            if (disc_list.empty()) {
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                                   lan_on ? "Listening for unpaired xcMusic instances on LAN..."
+                                          : "Enable LAN Federation to discover nearby peers automatically.");
+            } else if (ImGui::BeginTable("##DiscoveredLanPeersTable", 4,
+                                         ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuter,
+                                         ImVec2(tbl_w, 0.0f))) {
+                ImGui::TableSetupColumn("Discovered Peer", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Endpoint",        ImGuiTableColumnFlags_WidthFixed, 155.0f * s);
+                ImGui::TableSetupColumn("Shared Tracks",   ImGuiTableColumnFlags_WidthFixed, 100.0f * s);
+                ImGui::TableSetupColumn("Action",          ImGuiTableColumnFlags_WidthFixed, 90.0f * s);
+                ImGui::TableHeadersRow();
+
+                for (int di = 0; di < static_cast<int>(disc_list.size()); ++di) {
+                    const auto& d = disc_list[di];
+                    ImGui::PushID(1000 + di);
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextUnformatted(d.display_name.c_str());
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::Text("%s:%u", d.host.c_str(), static_cast<unsigned int>(d.https_port));
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::Text("%d", d.shared_tracks);
+                    ImGui::TableSetColumnIndex(3);
+                    if (ImGui::SmallButton("[Pair...]")) {
+                        state_.lan_pair_pin_input[0] = '\0';
+                        state_.lan_service.begin_outgoing_pairing_async(d.host, d.https_port);
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+
+            ImGui::Spacing();
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Manual Peer (IP or IP:Port):");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(210.0f * s);
+            bool manual_enter = ImGui::InputTextWithHint(
+                "##LanManualPeer", "192.168.1.50:42871",
+                state_.lan_manual_peer_input, sizeof(state_.lan_manual_peer_input),
+                ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            if (ImGui::Button("[Connect & Pair...]") || manual_enter) {
+                std::string host;
+                uint16_t port = net::kDefaultHttpsPort;
+                if (net::parse_host_port(state_.lan_manual_peer_input, net::kDefaultHttpsPort, host, port)) {
+                    state_.lan_pair_pin_input[0] = '\0';
+                    state_.lan_service.begin_outgoing_pairing_async(host, port);
+                } else {
+                    state_.lan_ui_status_msg = "Invalid host:port format (example: 192.168.1.50:42871).";
+                }
+            }
+
+            ImGui::Dummy(ImVec2(1.0f, 12.0f * s));
+            ImGui::EndGroup();
+            ImGui::EndChild();
 
         } else {
             // =================================================================

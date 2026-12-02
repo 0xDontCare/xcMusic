@@ -256,6 +256,9 @@ float measure_track_table_column_width(const UiState& state, int col_id) {
                 w = ImGui::CalcTextSize(s.c_str()).x;
                 break;
             }
+            case COL_SOURCE:
+                w = ImGui::CalcTextSize(t.source_label()).x;
+                break;
             default:
                 break;
         }

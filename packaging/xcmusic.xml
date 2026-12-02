@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>xcMusic LAN Federation</short>
+  <description>Allows xcMusic LAN peer discovery (UDP 42870) and mutual TLS 1.3 pairing/audio streaming (TCP 42871).</description>
+  <port protocol="udp" port="42870"/>
+  <port protocol="tcp" port="42871"/>
+</service>

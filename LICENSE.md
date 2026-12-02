@@ -21,7 +21,7 @@ This program is distributed in the hope that it will be useful, but WITHOUT ANY 
 | **TagLib** | `LGPL-2.1-or-later` / `MPL-1.1` | https://github.com/taglib/taglib |
 | **libvorbis & libogg** | `BSD-3-Clause` | https://gitlab.xiph.org/xiph/vorbis |
 | **opusfile & libopus** | `BSD-3-Clause` | https://gitlab.xiph.org/xiph/opusfile |
-| **libFLAC** | `BSD-3-Clause` | https://github.com/xiph/flac |
+| **Mbed TLS (`3.6 LTS`)** | `Apache-2.0` | https://github.com/Mbed-TLS/mbedtls |
 | **FreeType 2** | `FTL` / `GPL-2.0-or-later` | https://gitlab.freedesktop.org/freetype/freetype |
 | **Rubber Band Library** | `GPL-2.0-or-later` (compat via GPLv3 §13) | https://github.com/breakfastquay/rubberband |
 | **FFTW3 (`fftw3f`)** | `GPL-2.0-or-later` (compat via GPLv3 §13) | https://github.com/FFTW/fftw3 |

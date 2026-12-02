@@ -675,35 +675,37 @@ int run_suite_db_library() {
     }
     std::printf("  [OK] Phase 8 Active Queue Expansion (Multi-Sel, Untracked Persist, Cached Playback, Sort/Crop/Path)\n");
 
-    // 5. Patch v0.5.1: Legacy 29->28 Column Layout Migration
+    // 5. Track N1: Pre-N1 28->29 Column Layout Migration (appends COL_SOURCE = 28 cleanly)
     {
         xcm::DbTableLayout leg_layout;
-        leg_layout.visibility_mask = (1ULL << 0) | (1ULL << 3) | (1ULL << 4);
-        leg_layout.sort_col_id     = 4;
+        leg_layout.visibility_mask = (1ULL << xcm::COL_TITLE) | (1ULL << xcm::COL_ARTIST);
+        leg_layout.sort_col_id     = xcm::COL_ARTIST;
         leg_layout.sort_ascending  = false;
-        leg_layout.column_order.resize(29);
-        leg_layout.column_widths.resize(29, 80.0f);
-        for (int c = 0; c < 29; ++c) leg_layout.column_order[c] = static_cast<int16_t>(c);
-        leg_layout.column_widths[3] = 245.0f;
+        leg_layout.column_order.resize(28);
+        leg_layout.column_widths.resize(28, 80.0f);
+        for (int c = 0; c < 28; ++c) leg_layout.column_order[c] = static_cast<int16_t>(c);
+        leg_layout.column_widths[xcm::COL_TITLE] = 245.0f;
 
         xcm::DatabaseManager mig_db;
         if (!mig_db.open(":memory:")) return 1;
         xcm::DbSessionState leg_s;
-        leg_s.sort_column_idx     = 4;
+        leg_s.sort_column_idx     = xcm::COL_ARTIST;
         leg_s.sort_ascending      = false;
         leg_s.tracks_table_layout = leg_layout.serialize();
         mig_db.save_session_state(leg_s);
 
         xcm::UiState mig_ui;
         mig_ui.init_defaults(nullptr, &mig_db);
-        if (xcm::COL_COUNT != 28 ||
-            mig_ui.tracks_table_layout.column_order.size() != 28 ||
-            mig_ui.tracks_table_layout.column_widths.size() != 28 ||
+        if (xcm::COL_COUNT != 29 ||
+            mig_ui.tracks_table_layout.column_order.size() != 29 ||
+            mig_ui.tracks_table_layout.column_widths.size() != 29 ||
+            mig_ui.tracks_table_layout.column_order[28] != xcm::COL_SOURCE ||
             std::fabs(mig_ui.tracks_table_layout.column_widths[xcm::COL_TITLE] - 245.0f) > 0.1f ||
             mig_ui.sort_column_idx != xcm::COL_ARTIST ||
             !mig_ui.is_column_visible(xcm::COL_TITLE) ||
-            !mig_ui.is_column_visible(xcm::COL_ARTIST)) {
-            std::fprintf(stderr, "[FAIL] v0.5.1 legacy 29->28 column layout migration failed.\n");
+            !mig_ui.is_column_visible(xcm::COL_ARTIST) ||
+            !mig_ui.is_column_visible(xcm::COL_SOURCE)) {
+            std::fprintf(stderr, "[FAIL] Pre-N1 28->29 COL_SOURCE column layout migration failed.\n");
             return 1;
         }
     }

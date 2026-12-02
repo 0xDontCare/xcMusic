@@ -82,14 +82,21 @@ struct AppWindowTestAccessor {
             LibraryNavNode::LocalMedia,
             LibraryNavNode::Playlists,
             LibraryNavNode::Devices,
-            LibraryNavNode::History
+            LibraryNavNode::History,
+            LibraryNavNode::SharedLibraries
         };
         const auto& loaded_themes = ThemeRegistry::instance().themes();
 
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < 18; ++i) {
             if (i < 2) {
                 win.state_.workspace_tab = WorkspaceTab::MediaLibrary;
                 win.state_.library_nav   = LibraryNavNode::LocalMedia;
+            } else if (i == 16 || i == 17) {
+                win.state_.workspace_tab = WorkspaceTab::MediaLibrary;
+                win.state_.library_nav   = LibraryNavNode::SharedLibraries;
+                if (i == 17) {
+                    win.state_.show_manage_library_modal = true;
+                }
             } else if (i >= 4 && i < 10) {
                 win.state_.workspace_tab = WorkspaceTab::Visualizations;
                 win.state_.full_vis_mode = static_cast<FullVisMode>(i - 4);

@@ -403,6 +403,19 @@ bool UiState::matches_search_query(const UiTrack& t, const ParsedSearchQuery& pa
             ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.filename, v);
         } else if (f == "filepath" || f == "path") {
             ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.filepath, v);
+        } else if (f == "source" || f == "location") {
+            if (op == SearchCompareOp::Eq) {
+                std::string nv = lower_strip_key(v);
+                if (nv == "local" || nv == "localonly") {
+                    ok = (t.source_kind == TrackSourceKind::LocalOnly);
+                } else if (nv == "both" || nv == "shared") {
+                    ok = (t.source_kind == TrackSourceKind::Both);
+                } else if (nv == "peer" || nv == "peers" || nv == "peer(s)" || nv == "lan" || nv == "remote") {
+                    ok = (t.source_kind == TrackSourceKind::PeersOnly);
+                } else {
+                    ok = equals_case_insensitive(t.source_label(), v);
+                }
+            }
         }
         // Relational numeric fields (Phase 15)
         else if (f == "year" || f == "date") {

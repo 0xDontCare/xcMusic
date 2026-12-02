@@ -299,10 +299,13 @@ void AppWindow::render_top_deck_center(float width, float height, const ThemePal
     std::string clock_readout = elapsed_str + " / " + total_str;
     dl->AddText(ImVec2(clk_min.x + 10.0f * s, clk_min.y + 36.0f * s), pal.accent_primary, clock_readout.c_str());
 
+    const bool is_buffering = (state_.audio_engine && state_.audio_engine->is_remote_buffering());
     const char* status_badge = state_.seek_bar_dragging
                                    ? "[SEEKING]"
-                                   : (state_.playback_status == PlaybackStatus::Playing) ? "[PLAYING]" :
-                                     (state_.playback_status == PlaybackStatus::Paused)  ? "[PAUSED]"  : "[STOPPED]";
+                                   : is_buffering
+                                         ? "[BUFFERING]"
+                                         : (state_.playback_status == PlaybackStatus::Playing) ? "[PLAYING]" :
+                                           (state_.playback_status == PlaybackStatus::Paused)  ? "[PAUSED]"  : "[STOPPED]";
     dl->AddText(ImVec2(clk_min.x + 22.0f * s, clk_min.y + 64.0f * s), pal.accent_secondary, status_badge);
 
     ImGui::SetCursorPos(ImVec2(8.0f * s, 42.0f * s));

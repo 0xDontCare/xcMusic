@@ -34,6 +34,28 @@ bool write_calibrated_sine_wav(const std::string& path,
                                double freq_hz,
                                double peak_amp);
 
+bool write_test_aiff_file(const std::string& path,
+                          int sample_rate,
+                          int duration_ms,
+                          double freq_hz = 440.0);
+
+bool write_test_flac_file(const std::string& path,
+                          int sample_rate,
+                          int duration_ms,
+                          double freq_hz = 440.0);
+
+bool write_test_mp3_file(const std::string& path,
+                         int duration_ms);
+
+bool write_test_opus_file(const std::string& path,
+                          int duration_ms,
+                          double freq_hz = 440.0);
+
+bool write_test_vorbis_file(const std::string& path,
+                            int sample_rate,
+                            int duration_ms,
+                            double freq_hz = 440.0);
+
 bool write_test_png_2x2(const std::string& path);
 
 bool write_test_checkerboard_png(const std::string& path, int width, int height);
@@ -45,5 +67,6 @@ int run_suite_autodj();
 int run_suite_replaygain();
 int run_suite_ui_themes();
 int run_suite_mpris();
+int run_suite_lan_mesh();
 
 } // namespace xcm::test
