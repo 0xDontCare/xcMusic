@@ -481,6 +481,10 @@ bool LibraryScanner::scan_single_file(const std::string& filepath,
         DatabaseManager::normalize_for_hash(out_rec.artist));
     out_rec.album_hash  = DatabaseManager::compute_string_hash32(
         DatabaseManager::normalize_for_hash(out_rec.album));
+    out_rec.recording_key = DatabaseManager::compute_recording_key(
+        out_rec.artist, out_rec.album, out_rec.disc_num, out_rec.track_num, out_rec.title);
+    out_rec.audio_hash    = DatabaseManager::compute_audio_hash_file(
+        out_rec.filepath, out_rec.codec_type, out_rec.duration_sec, out_rec.file_size);
 
     return true;
 }
@@ -879,6 +883,148 @@ bool LibraryScanner::extract_cover_art_rgba(const std::string& filepath,
     out_rgba   = std::move(dec.rgba);
     if (out_art_uri) {
         *out_art_uri = std::move(dec.art_uri);
+    }
+    return true;
+}
+
+bool LibraryScanner::has_cover_art_fast(const std::string& filepath) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path fpath = fs_from_utf8(filepath);
+    if (filepath.empty() || !fs::exists(fpath, ec)) return false;
+
+    TagLib::FileRef fref = open_taglib_fileref(filepath);
+    if (!fref.isNull() && fref.tag()) {
+        auto pictures = fref.tag()->complexProperties("PICTURE");
+        for (const auto& pic_map : pictures) {
+            auto it = pic_map.find("data");
+            if (it != pic_map.end() && !it->second.toByteVector().isEmpty()) {
+                return true;
+            }
+        }
+    }
+
+    const fs::path dir = fpath.parent_path();
+    static constexpr const char* kCoverNames[] = {
+        "cover.jpg", "cover.jpeg", "cover.png",
+        "folder.jpg", "folder.jpeg", "folder.png",
+        "front.jpg", "front.png", "album.jpg", "album.png",
+        "Cover.jpg", "Folder.jpg"
+    };
+    for (const char* name : kCoverNames) {
+        fs::path c = dir / name;
+        if (fs::exists(c, ec) && fs::is_regular_file(c, ec)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool LibraryScanner::extract_raw_cover_art_bytes(const std::string& filepath,
+                                                 std::vector<uint8_t>& out_bytes,
+                                                 std::string& out_mime,
+                                                 CoverArtSource& out_source) {
+    out_bytes.clear();
+    out_mime.clear();
+    out_source = CoverArtSource::None;
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path fpath = fs_from_utf8(filepath);
+    if (filepath.empty() || !fs::exists(fpath, ec)) return false;
+
+    auto sniff_image_mime = [](const uint8_t* p, size_t n) -> std::string {
+        if (n >= 8 && p[0] == 0x89 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G') return "image/png";
+        if (n >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF)             return "image/jpeg";
+        if (n >= 4 && p[0] == 'G'  && p[1] == 'I'  && p[2] == 'F')              return "image/gif";
+        if (n >= 2 && p[0] == 'B'  && p[1] == 'M')                              return "image/bmp";
+        return "application/octet-stream";
+    };
+
+    TagLib::FileRef fref = open_taglib_fileref(filepath);
+    if (!fref.isNull() && fref.tag()) {
+        auto pictures = fref.tag()->complexProperties("PICTURE");
+        for (const auto& pic_map : pictures) {
+            auto it = pic_map.find("data");
+            if (it != pic_map.end()) {
+                TagLib::ByteVector bv = it->second.toByteVector();
+                if (!bv.isEmpty()) {
+                    out_bytes.resize(bv.size());
+                    std::memcpy(out_bytes.data(), bv.data(), bv.size());
+                    out_mime   = sniff_image_mime(out_bytes.data(), out_bytes.size());
+                    out_source = CoverArtSource::Embedded;
+                    return true;
+                }
+            }
+        }
+    }
+
+    const fs::path dir = fpath.parent_path();
+    static constexpr const char* kCoverNames[] = {
+        "cover.jpg", "cover.jpeg", "cover.png",
+        "folder.jpg", "folder.jpeg", "folder.png",
+        "front.jpg", "front.png", "album.jpg", "album.png",
+        "Cover.jpg", "Folder.jpg"
+    };
+    for (const char* name : kCoverNames) {
+        fs::path candidate = dir / name;
+        if (fs::exists(candidate, ec) && fs::is_regular_file(candidate, ec)) {
+            if (std::FILE* fp = fopen_utf8(fs_to_utf8(candidate), "rb")) {
+                std::fseek(fp, 0, SEEK_END);
+                long sz = std::ftell(fp);
+                if (sz > 0 && sz <= 32 * 1024 * 1024L) {
+                    std::fseek(fp, 0, SEEK_SET);
+                    out_bytes.resize(static_cast<size_t>(sz));
+                    if (std::fread(out_bytes.data(), 1, out_bytes.size(), fp) == out_bytes.size()) {
+                        std::fclose(fp);
+                        out_mime   = sniff_image_mime(out_bytes.data(), out_bytes.size());
+                        out_source = CoverArtSource::Folder;
+                        return true;
+                    }
+                    out_bytes.clear();
+                }
+                std::fclose(fp);
+            }
+        }
+    }
+    return false;
+}
+
+bool LibraryScanner::decode_cover_art_from_memory(const uint8_t* raw_bytes,
+                                                  size_t raw_len,
+                                                  int max_dim,
+                                                  CoverArtSource source,
+                                                  const std::string& source_label,
+                                                  CoverArtDecoded& out,
+                                                  bool resolve_art_uri) {
+    out = CoverArtDecoded{};
+    if (!raw_bytes || raw_len == 0 || raw_len > 32u * 1024u * 1024u) {
+        return false;
+    }
+
+    int w = 0, h = 0, comp = 0;
+    unsigned char* pixels = stbi_load_from_memory(
+        reinterpret_cast<const stbi_uc*>(raw_bytes),
+        static_cast<int>(raw_len),
+        &w, &h, &comp, 4);
+    if (!pixels) {
+        return false;
+    }
+
+    bool ok = decode_rgba_and_downsample(pixels, w, h, max_dim, out.width, out.height, out.rgba);
+    stbi_image_free(pixels);
+    if (!ok) {
+        out = CoverArtDecoded{};
+        return false;
+    }
+
+    out.ok              = true;
+    out.original_width  = w;
+    out.original_height = h;
+    out.source          = source;
+    out.source_label    = source_label.empty() ? "LAN Peer" : source_label;
+    if (resolve_art_uri) {
+        out.art_uri = cache_embedded_cover_bytes(reinterpret_cast<const char*>(raw_bytes), raw_len);
     }
     return true;
 }

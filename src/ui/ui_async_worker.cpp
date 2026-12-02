@@ -1,8 +1,37 @@
 #include "ui/ui_async_worker.hpp"
 #include "audio/audio_engine.hpp"
+#include "db/database.hpp"
 #include "db/library_scanner.hpp"
+#include "net/lan_service.hpp"
+
+#include <algorithm>
 
 namespace xcm {
+
+namespace {
+
+bool extract_cover_local_or_lan(const std::string& filepath,
+                                int max_dim,
+                                CoverArtDecoded& out,
+                                bool resolve_art_uri,
+                                net::LanMeshService* lan_svc) {
+    std::string peer_uuid;
+    uint64_t remote_tid = 0;
+    if (DatabaseManager::parse_remote_stream_uri(filepath, peer_uuid, remote_tid)) {
+        if (!lan_svc) return false;
+        std::vector<uint8_t> raw_bytes;
+        std::string mime;
+        if (!lan_svc->fetch_peer_artwork(peer_uuid, remote_tid, raw_bytes, &mime) || raw_bytes.empty()) {
+            return false;
+        }
+        return LibraryScanner::decode_cover_art_from_memory(
+            raw_bytes.data(), raw_bytes.size(), max_dim,
+            CoverArtSource::Embedded, "LAN Peer Artwork", out, resolve_art_uri);
+    }
+    return LibraryScanner::extract_cover_art(filepath, max_dim, out, resolve_art_uri);
+}
+
+} // namespace
 
 UiAsyncWorker::~UiAsyncWorker() {
     stop();
@@ -152,11 +181,21 @@ std::optional<AsyncCoverResult> UiAsyncWorker::take_viewer_cover_result() {
 uint64_t UiAsyncWorker::enqueue_preload_next(AudioEngine* engine,
                                              int target_qpos,
                                              const std::string& filepath,
-                                             float replaygain_db) {
+                                             float replaygain_db,
+                                             double duration_hint_sec,
+                                             std::vector<std::string> fallback_filepaths) {
     std::lock_guard<std::mutex> lock(mutex_);
     ensure_started_unlocked();
     const uint64_t gen = ++preload_next_gen_;
-    pending_preload_next_ = PreloadNextRequest{gen, engine, target_qpos, filepath, replaygain_db};
+    PreloadNextRequest req{};
+    req.gen                = gen;
+    req.engine             = engine;
+    req.target_qpos        = target_qpos;
+    req.filepath           = filepath;
+    req.replaygain_db      = replaygain_db;
+    req.duration_hint_sec  = duration_hint_sec;
+    req.fallback_filepaths = std::move(fallback_filepaths);
+    pending_preload_next_  = std::move(req);
     completed_preload_next_.reset();
     cv_.notify_one();
     return gen;
@@ -302,7 +341,20 @@ void UiAsyncWorker::worker_loop() {
                 still_fresh_before = (!stop_requested_ && out.gen == preload_next_gen_);
             }
             if (still_fresh_before && pre_req->engine && !pre_req->filepath.empty()) {
-                out.ok = pre_req->engine->preload_next_queue_track(pre_req->filepath, pre_req->replaygain_db);
+                out.ok = pre_req->engine->preload_next_queue_track(
+                    pre_req->filepath, pre_req->replaygain_db, pre_req->duration_hint_sec);
+                if (!out.ok && !pre_req->fallback_filepaths.empty()) {
+                    for (const std::string& fb : pre_req->fallback_filepaths) {
+                        if (fb.empty() || fb == pre_req->filepath) continue;
+                        if (pre_req->engine->preload_next_queue_track(
+                                fb, pre_req->replaygain_db, pre_req->duration_hint_sec)) {
+                            out.ok          = true;
+                            out.failed_over = true;
+                            out.filepath    = fb;
+                            break;
+                        }
+                    }
+                }
             }
             bool should_clear_stale = false;
             {
@@ -337,21 +389,55 @@ void UiAsyncWorker::worker_loop() {
                     }
                     if (still_fresh) {
                         if (adj_req->already_loaded_b_id == next_b_id) {
-                            out.deck_b_loaded    = true;
-                            out.loaded_deck_b_id = next_b_id;
-                        } else if (adj_req->engine->load_deck_b(
-                                       pn_b->filepath, pn_b->nominal_bpm,
-                                       pn_b->global_camelot_key, pn_b->duration_sec)) {
-                            float rg_db = 0.0f;
-                            if (auto it = adj_req->track_rg_db_map.find(next_b_id);
-                                it != adj_req->track_rg_db_map.end()) {
-                                rg_db = it->second;
+                            out.deck_b_loaded     = true;
+                            out.loaded_deck_b_id  = next_b_id;
+                            out.loaded_deck_b_uri = pn_b->filepath;
+                        } else {
+                            // Pre-stage Deck B at exact in_cue (and full T2 loop window) outside deck_mutex_
+                            const double prestage_sec = std::max(0.0, out.plan.command.in_cue.timestamp_sec);
+                            double prestage_win = 6.0;
+                            if (out.plan.command.template_id == TRANS_T2_INTRO_BEAT_LOOP_ROLL) {
+                                const double b_beat = 60.0 / std::clamp<double>(pn_b->nominal_bpm, 60.0, 200.0);
+                                const uint32_t bars = (out.plan.command.in_cue.phrase_length_bars >= 4) ? 4U : 2U;
+                                prestage_win = std::clamp(static_cast<double>(bars * 4U) * b_beat + 4.0, 6.0, 12.0);
                             }
-                            adj_req->engine->set_deck_b_replaygain_db(rg_db);
-                            adj_req->engine->set_deck_b_beat_grid(
-                                pn_b->nominal_bpm, pn_b->beat_timestamps, pn_b->is_downbeat);
-                            out.deck_b_loaded    = true;
-                            out.loaded_deck_b_id = next_b_id;
+
+                            std::vector<std::string> candidates;
+                            candidates.push_back(pn_b->filepath);
+                            if (auto fit = adj_req->track_fallback_uris.find(next_b_id);
+                                fit != adj_req->track_fallback_uris.end()) {
+                                for (const std::string& fb : fit->second) {
+                                    if (!fb.empty() && fb != pn_b->filepath) {
+                                        candidates.push_back(fb);
+                                    }
+                                }
+                            }
+
+                            bool loaded_ok = false;
+                            for (size_t ci = 0; ci < candidates.size(); ++ci) {
+                                if (adj_req->engine->load_deck_b(
+                                        candidates[ci], pn_b->nominal_bpm,
+                                        pn_b->global_camelot_key, pn_b->duration_sec,
+                                        prestage_sec, prestage_win)) {
+                                    float rg_db = 0.0f;
+                                    if (auto it = adj_req->track_rg_db_map.find(next_b_id);
+                                        it != adj_req->track_rg_db_map.end()) {
+                                        rg_db = it->second;
+                                    }
+                                    adj_req->engine->set_deck_b_replaygain_db(rg_db);
+                                    adj_req->engine->set_deck_b_beat_grid(
+                                        pn_b->nominal_bpm, pn_b->beat_timestamps, pn_b->is_downbeat);
+                                    out.deck_b_loaded      = true;
+                                    out.deck_b_failed_over = (ci > 0);
+                                    out.loaded_deck_b_id   = next_b_id;
+                                    out.loaded_deck_b_uri  = candidates[ci];
+                                    loaded_ok              = true;
+                                    break;
+                                }
+                            }
+                            if (!loaded_ok) {
+                                out.deck_b_load_failed = true;
+                            }
                         }
                     }
                 }
@@ -366,7 +452,8 @@ void UiAsyncWorker::worker_loop() {
             out.gen = view_req->gen;
             if (!view_req->filepath.empty()) {
                 CoverArtDecoded dec{};
-                if (LibraryScanner::extract_cover_art(view_req->filepath, view_req->max_dim, dec, false)) {
+                if (extract_cover_local_or_lan(view_req->filepath, view_req->max_dim, dec, false,
+                                               lan_service_.load(std::memory_order_acquire))) {
                     out.ok              = true;
                     out.width           = dec.width;
                     out.height          = dec.height;
@@ -386,7 +473,8 @@ void UiAsyncWorker::worker_loop() {
             out.gen = cov_req->gen;
             if (!cov_req->filepath.empty()) {
                 CoverArtDecoded dec{};
-                if (LibraryScanner::extract_cover_art(cov_req->filepath, cov_req->max_dim, dec, true)) {
+                if (extract_cover_local_or_lan(cov_req->filepath, cov_req->max_dim, dec, true,
+                                               lan_service_.load(std::memory_order_acquire))) {
                     out.ok              = true;
                     out.width           = dec.width;
                     out.height          = dec.height;
@@ -407,7 +495,8 @@ void UiAsyncWorker::worker_loop() {
             out.gen = ed_req->gen;
             if (!ed_req->filepath.empty()) {
                 CoverArtDecoded dec{};
-                if (LibraryScanner::extract_cover_art(ed_req->filepath, ed_req->max_dim, dec, false)) {
+                if (extract_cover_local_or_lan(ed_req->filepath, ed_req->max_dim, dec, false,
+                                               lan_service_.load(std::memory_order_acquire))) {
                     out.ok              = true;
                     out.width           = dec.width;
                     out.height          = dec.height;

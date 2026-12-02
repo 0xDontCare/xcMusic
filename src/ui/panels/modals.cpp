@@ -32,14 +32,39 @@ void AppWindow::render_modals(const ThemePalette& pal) {
                                "No watched folders configured yet.");
         } else {
             std::string folder_to_remove;
-            for (int i = 0; i < static_cast<int>(state_.watched_folders.size()); ++i) {
-                ImGui::PushID(i);
-                ImGui::BulletText("%s", state_.watched_folders[i].c_str());
-                ImGui::SameLine(0.0f, 12.0f * s);
-                if (ImGui::SmallButton("[- Remove]")) {
-                    folder_to_remove = state_.watched_folders[i];
+            if (ImGui::BeginTable("##WatchedFoldersTable", 3,
+                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuter,
+                                  ImVec2(560.0f * s, 0.0f))) {
+                ImGui::TableSetupColumn("Directory Path", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Share on LAN",   ImGuiTableColumnFlags_WidthFixed, 108.0f * s);
+                ImGui::TableSetupColumn("Action",         ImGuiTableColumnFlags_WidthFixed, 86.0f * s);
+                ImGui::TableHeadersRow();
+
+                for (int i = 0; i < static_cast<int>(state_.watched_folders.size()); ++i) {
+                    const std::string& fpath = state_.watched_folders[i];
+                    ImGui::PushID(i);
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(fpath.c_str());
+
+                    ImGui::TableSetColumnIndex(1);
+                    bool share_lan = state_.is_watched_folder_shared_on_lan(fpath);
+                    if (ImGui::Checkbox("##ShareOnLan", &share_lan)) {
+                        state_.set_watched_folder_share_on_lan(fpath, share_lan);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Opt-in: When LAN Federation is enabled, only folders with\n"
+                                          "'Share on LAN' checked are exposed to paired LAN peers.");
+                    }
+
+                    ImGui::TableSetColumnIndex(2);
+                    if (ImGui::SmallButton("[- Remove]")) {
+                        folder_to_remove = fpath;
+                    }
+                    ImGui::PopID();
                 }
-                ImGui::PopID();
+                ImGui::EndTable();
             }
             if (!folder_to_remove.empty()) {
                 state_.remove_watched_folder(folder_to_remove);
@@ -93,7 +118,73 @@ void AppWindow::render_modals(const ThemePalette& pal) {
         if (ImGui::Button("Close", ImVec2(120.0f * s, 24.0f * s))) {
             ImGui::CloseCurrentPopup();
         }
+        ImGui::SameLine();
+        if (ImGui::Button("[LAN Sharing & Peers...]", ImVec2(190.0f * s, 24.0f * s))) {
+            state_.workspace_tab = WorkspaceTab::MediaLibrary;
+            state_.library_nav   = LibraryNavNode::SharedLibraries;
+            state_.mark_session_dirty();
+            ImGui::CloseCurrentPopup();
+        }
         ImGui::EndPopup();
+    }
+
+    // =========================================================================
+    // INCOMING LAN PAIRING 6-DIGIT PIN PROMPT (Auto-shown when a peer requests pairing)
+    // =========================================================================
+    {
+        net::IncomingPairPrompt incoming;
+        bool has_incoming = state_.lan_service.get_incoming_pair_prompt(incoming);
+        std::string challenge_key = has_incoming ? (incoming.client_uuid + "|" + incoming.pin_6digits) : std::string();
+        const bool on_lan_pane = (state_.workspace_tab == WorkspaceTab::MediaLibrary &&
+                                  state_.library_nav == LibraryNavNode::SharedLibraries);
+        if (has_incoming && !on_lan_pane && state_.lan_dismissed_challenge_uuid != challenge_key &&
+            !ImGui::IsPopupOpen("Incoming LAN Pairing Request")) {
+            ImGui::OpenPopup("Incoming LAN Pairing Request");
+        }
+        if (!has_incoming) {
+            state_.lan_dismissed_challenge_uuid.clear();
+        }
+        if (ImGui::BeginPopupModal("Incoming LAN Pairing Request", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (!has_incoming) {
+                ImGui::CloseCurrentPopup();
+            } else {
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_primary),
+                                   "LAN Peer Pairing Request");
+                ImGui::Separator();
+                ImGui::Text("Peer '%s' (%s) wants to pair with this xcMusic library.",
+                            incoming.client_name.c_str(), incoming.client_ip.c_str());
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                                   "Enter this 6-digit PIN on '%s' within %d seconds:",
+                                   incoming.client_name.c_str(), incoming.seconds_remaining);
+                ImGui::Spacing();
+                std::string pretty_pin = (incoming.pin_6digits.size() == 6)
+                                             ? (incoming.pin_6digits.substr(0, 3) + " " + incoming.pin_6digits.substr(3, 3))
+                                             : incoming.pin_6digits;
+                ImGui::SetWindowFontScale(1.65f);
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
+                                   "   [ %s ]   ", pretty_pin.c_str());
+                ImGui::SetWindowFontScale(1.0f);
+                ImGui::Spacing();
+                ImGui::Separator();
+                if (ImGui::Button("[Open Shared Libraries]", ImVec2(180.0f * s, 24.0f * s))) {
+                    state_.lan_dismissed_challenge_uuid = challenge_key;
+                    state_.workspace_tab = WorkspaceTab::MediaLibrary;
+                    state_.library_nav   = LibraryNavNode::SharedLibraries;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("[Reject / Cancel]", ImVec2(140.0f * s, 24.0f * s))) {
+                    state_.lan_service.cancel_incoming_pair_prompt();
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("[Hide Popup]", ImVec2(110.0f * s, 24.0f * s))) {
+                    state_.lan_dismissed_challenge_uuid = challenge_key;
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::EndPopup();
+        }
     }
 
     // =========================================================================
@@ -240,6 +331,7 @@ void AppWindow::render_modals(const ThemePalette& pal) {
             {"FreeType 2",         "Dynamic multilingual Unicode font rasterization",    "FTL / GPLv2+",     "https://freetype.org/"},
             {"Rubber Band",        "Real-time time-stretching & pitch-shifting DSP",     "GPL-2.0-or-later", "https://breakfastquay.com/rubberband/"},
             {"FFTW3 (fftw3f)",     "Fast Fourier Transform for spectrum & MIR STFT",     "GPL-2.0-or-later", "https://www.fftw.org/"},
+            {"Mbed TLS",           "TLS 1.3 & X.509 mutual TOFU crypto for LAN federation", "Apache-2.0",    "https://github.com/Mbed-TLS/mbedtls"},
             {"xxHash",             "64-bit deterministic track_id hashing (xxHash64)",   "BSD-2-Clause",     "https://github.com/Cyan4973/xxHash"},
 #ifndef _WIN32
             {"systemd (sd-bus)",   "MPRIS2 D-Bus media player service integration",      "LGPL-2.1+",        "https://github.com/systemd/systemd"},
@@ -373,6 +465,7 @@ void AppWindow::render_search_help_modal(const ThemePalette& pal) {
         {"ext / extension",               "Exact file extension (leading dot optional)",                                     "?ext=\"flac\" or ?ext=\".mp3\""},
         {"filename",                      "Exact filename including extension",                                              "?filename=\"01_Track.flac\""},
         {"filepath / path",               "Exact full canonical file path on disk",                                          "?path=\"/music/track.flac\""},
+        {"source / location",             "Availability source: Local, Both, or Peer(s) / LAN",                              "?source=\"Both\" or ?source=\"LAN\""},
         {"year / date  [=, <, <=, >, >=]","Release year (unset year=0 excluded from < / <=)",                                "?year=<2017 or ?year>=2010"},
         {"track / tracknum / tracknumber","Track number on disc (supports =, <, <=, >, >=)",                                 "?track<=3 or ?track=2"},
         {"disc / discnum / discnumber",   "Disc number (supports =, <, <=, >, >=)",                                          "?disc>=2 or ?disc=1"},
@@ -533,7 +626,10 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
         }
     }
 
-    if (ed.all_targets_tracked) {
+    if (ed.is_read_only_remote) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
+                           "[LAN Peer Track(s) — Read-Only Metadata Inspector (Tag Writing Disabled; Local Personal Rating Enabled)]");
+    } else if (ed.all_targets_tracked) {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
                            "%s", any_overrides
                                      ? "[Tracked Library File(s) — DB Overrides Active]"
@@ -549,6 +645,7 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
     const float field_w = std::max(180.0f * s, avail_w - 135.0f * s);
     const float footer_reserve = 92.0f * s;
     const float body_h = std::max(180.0f * s, ImGui::GetContentRegionAvail().y - footer_reserve);
+    const ImGuiInputTextFlags ro_flags = ed.is_read_only_remote ? ImGuiInputTextFlags_ReadOnly : ImGuiInputTextFlags_None;
 
     auto hint_for = [&](uint32_t bit, const char* normal_hint) -> const char* {
         if (is_batch && (ed.multi_value_mask & bit) && !(ed.dirty_field_mask & bit)) {
@@ -562,7 +659,7 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
         ImGui::Text("%-14s", label);
         ImGui::SameLine(125.0f * s);
         ImGui::SetNextItemWidth(field_w);
-        if (ImGui::InputTextWithHint(id, hint_for(bit, hint), buf, buf_sz)) {
+        if (ImGui::InputTextWithHint(id, hint_for(bit, hint), buf, buf_sz, ro_flags) && !ed.is_read_only_remote) {
             ed.dirty_field_mask |= bit;
             ed.multi_value_mask &= ~bit;
         }
@@ -592,7 +689,7 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
             const float num_w = std::max(60.0f * s, (field_w - 135.0f * s) / 3.0f);
             ImGui::SetNextItemWidth(num_w);
             if (ImGui::InputTextWithHint("##EdYear", hint_for(OVR_YEAR, "Year"), ed.year_str, sizeof(ed.year_str),
-                                         ImGuiInputTextFlags_CharsDecimal)) {
+                                         ImGuiInputTextFlags_CharsDecimal | ro_flags) && !ed.is_read_only_remote) {
                 ed.dirty_field_mask |= OVR_YEAR;
                 ed.multi_value_mask &= ~OVR_YEAR;
             }
@@ -601,7 +698,7 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
             ImGui::SameLine();
             ImGui::SetNextItemWidth(num_w);
             if (ImGui::InputTextWithHint("##EdTrk", hint_for(OVR_TRACK_NUM, "#"), ed.track_num_str, sizeof(ed.track_num_str),
-                                         ImGuiInputTextFlags_CharsDecimal)) {
+                                         ImGuiInputTextFlags_CharsDecimal | ro_flags) && !ed.is_read_only_remote) {
                 ed.dirty_field_mask |= OVR_TRACK_NUM;
                 ed.multi_value_mask &= ~OVR_TRACK_NUM;
             }
@@ -610,16 +707,16 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
             ImGui::SameLine();
             ImGui::SetNextItemWidth(num_w);
             if (ImGui::InputTextWithHint("##EdDisc", hint_for(OVR_DISC_NUM, "1"), ed.disc_num_str, sizeof(ed.disc_num_str),
-                                         ImGuiInputTextFlags_CharsDecimal)) {
+                                         ImGuiInputTextFlags_CharsDecimal | ro_flags) && !ed.is_read_only_remote) {
                 ed.dirty_field_mask |= OVR_DISC_NUM;
                 ed.multi_value_mask &= ~OVR_DISC_NUM;
             }
 
-            // Rating selector (persisted in SQLite tracks table)
+            // Rating selector (persisted locally in tracks or isolated remote_user_stats)
             ImGui::AlignTextToFramePadding();
-            ImGui::Text("%-14s", "Rating:");
+            ImGui::Text("%-14s", ed.is_read_only_remote ? "Local Rating:" : "Rating:");
             ImGui::SameLine(125.0f * s);
-            ImGui::BeginDisabled(!ed.all_targets_tracked);
+            ImGui::BeginDisabled(!ed.all_targets_tracked && !ed.is_read_only_remote);
             for (int r = 0; r <= 5; ++r) {
                 ImGui::PushID(r);
                 char r_btn[16];
@@ -646,7 +743,7 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
             ImGui::Text("%-14s", "Comment:");
             ImGui::SameLine(125.0f * s);
             if (ImGui::InputTextMultiline("##EdComment", ed.comment, sizeof(ed.comment),
-                                          ImVec2(field_w, 72.0f * s))) {
+                                          ImVec2(field_w, 72.0f * s), ro_flags) && !ed.is_read_only_remote) {
                 ed.dirty_field_mask |= OVR_COMMENT;
                 ed.multi_value_mask &= ~OVR_COMMENT;
             }
@@ -669,7 +766,8 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
             ImGui::Text("%-14s", "BPM (Tag):");
             ImGui::SameLine(125.0f * s);
             ImGui::SetNextItemWidth(130.0f * s);
-            if (ImGui::InputTextWithHint("##EdBpm", hint_for(OVR_TAG_BPM, "e.g. 124.0"), ed.bpm_str, sizeof(ed.bpm_str))) {
+            if (ImGui::InputTextWithHint("##EdBpm", hint_for(OVR_TAG_BPM, "e.g. 124.0"), ed.bpm_str, sizeof(ed.bpm_str), ro_flags) &&
+                !ed.is_read_only_remote) {
                 ed.dirty_field_mask |= OVR_TAG_BPM;
                 ed.multi_value_mask &= ~OVR_TAG_BPM;
                 ed.copy_mir_bpm_batch_pending = false;
@@ -694,9 +792,10 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
                 }
                 return true;
             };
-            const bool can_copy_mir = single_trk
-                                          ? (single_trk->mir_status == 1 && single_trk->mir_bpm > 0.0f && is_blank_str(ed.bpm_str))
-                                          : ed.any_missing_bpm_with_mir;
+            const bool can_copy_mir = !ed.is_read_only_remote &&
+                                      (single_trk
+                                           ? (single_trk->mir_status == 1 && single_trk->mir_bpm > 0.0f && is_blank_str(ed.bpm_str))
+                                           : ed.any_missing_bpm_with_mir);
             ImGui::SetCursorPosX(125.0f * s);
             ImGui::BeginDisabled(!can_copy_mir);
             if (ImGui::Button("[Copy MIR nominal_bpm to BPM Tag]")) {
@@ -705,18 +804,20 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                 ImGui::SetTooltip("Copies AutoDJ MIR-estimated nominal_bpm into the BPM Tag field\n"
-                                  "(available when BPM Tag is empty and MIR analysis has completed).");
+                                  "(available on local library tracks when BPM Tag is empty and MIR analysis has completed).");
             }
 
             ImGui::AlignTextToFramePadding();
             ImGui::Text("%-14s", "Key (Camelot):");
             ImGui::SameLine(125.0f * s);
             ImGui::SetNextItemWidth(130.0f * s);
-            if (ImGui::InputTextWithHint("##EdKey", hint_for(OVR_CAMELOT_KEY, "e.g. 8A or Am"), ed.key_str, sizeof(ed.key_str))) {
+            if (ImGui::InputTextWithHint("##EdKey", hint_for(OVR_CAMELOT_KEY, "e.g. 8A or Am"), ed.key_str, sizeof(ed.key_str), ro_flags) &&
+                !ed.is_read_only_remote) {
                 ed.dirty_field_mask |= OVR_CAMELOT_KEY;
                 ed.multi_value_mask &= ~OVR_CAMELOT_KEY;
             }
             ImGui::SameLine();
+            ImGui::BeginDisabled(ed.is_read_only_remote);
             ImGui::SetNextItemWidth(115.0f * s);
             if (ImGui::BeginCombo("##EdKeyCombo", "Pick Key...")) {
                 if (ImGui::Selectable("(Clear Key)", false)) {
@@ -734,6 +835,7 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
                 }
                 ImGui::EndCombo();
             }
+            ImGui::EndDisabled();
 
             ImGui::Separator();
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
@@ -747,7 +849,8 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
             const char* trk_gain_hint = ed.batch_track_gains_pending
                                             ? "<calculated per-track gains ready — click Save>"
                                             : hint_for(OVR_TRACK_GAIN, "e.g. -6.42 (blank to clear)");
-            if (ImGui::InputTextWithHint("##EdTrkGain", trk_gain_hint, ed.track_gain_str, sizeof(ed.track_gain_str))) {
+            if (ImGui::InputTextWithHint("##EdTrkGain", trk_gain_hint, ed.track_gain_str, sizeof(ed.track_gain_str), ro_flags) &&
+                !ed.is_read_only_remote) {
                 ed.dirty_field_mask |= OVR_TRACK_GAIN;
                 ed.multi_value_mask &= ~OVR_TRACK_GAIN;
                 ed.batch_track_gains_pending = false;
@@ -768,7 +871,8 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
                                             ? "<calculated per-album gains ready — click Save>"
                                             : hint_for(OVR_ALBUM_GAIN, "e.g. -5.80 (blank to clear)");
             if (ImGui::InputTextWithHint("##EdAlbGain", alb_gain_hint,
-                                         ed.album_gain_str, sizeof(ed.album_gain_str))) {
+                                         ed.album_gain_str, sizeof(ed.album_gain_str), ro_flags) &&
+                !ed.is_read_only_remote) {
                 ed.dirty_field_mask |= OVR_ALBUM_GAIN;
                 ed.multi_value_mask &= ~OVR_ALBUM_GAIN;
                 ed.batch_album_gains_pending = false;
@@ -785,7 +889,7 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
             // Standalone EBU R128 / ITU-R BS.1770-4 ReplayGain 2.0 Scanner Actions + Live Progress
             const bool rg_busy = state_.replaygain_scanner.is_scanning();
             ImGui::SetCursorPosX(125.0f * s);
-            ImGui::BeginDisabled(rg_busy || ed.target_track_indices.empty());
+            ImGui::BeginDisabled(ed.is_read_only_remote || rg_busy || ed.target_track_indices.empty());
             if (ImGui::Button("[Calculate Track Gain]")) {
                 state_.metadata_editor_calculate_replaygain(ReplayGainScanMode::TrackOnly);
             }
@@ -944,50 +1048,61 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.vis_peak), "Error: %s", ed.error_msg.c_str());
     } else if (!ed.status_msg.empty()) {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary), "%s", ed.status_msg.c_str());
+    } else if (ed.is_read_only_remote) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
+                           "Read-Only Inspector: remote tags stay on the owning peer. Personal star rating is stored locally.");
     } else {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary),
                            "Choose where to save changes: Database override, Audio File tags, or Both.");
     }
 
-    // Bottom Save Mode Bar: [Save to Database] [Write to File] [Save Both] [Close]
+    // Bottom Save Mode Bar: [Save to Database / Save Local Rating] [Write to File] [Save Both] [Close]
     const bool rg_scanning = state_.replaygain_scanner.is_scanning();
-    ImGui::BeginDisabled(!ed.all_targets_tracked || rg_scanning);
-    if (ImGui::Button("[Save to Database]", ImVec2(150.0f * s, 26.0f * s))) {
+    const bool can_save_db = ed.is_read_only_remote ? ed.rating_dirty : (ed.all_targets_tracked && !rg_scanning);
+    ImGui::BeginDisabled(!can_save_db);
+    if (ImGui::Button(ed.is_read_only_remote ? "[Save Local Rating]" : "[Save to Database]",
+                      ImVec2(155.0f * s, 26.0f * s))) {
         state_.metadata_editor_apply_save(MetadataSaveMode::DatabaseOnly);
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("%s", rg_scanning
-                                    ? "Wait for ReplayGain scan to finish (or cancel it) before saving."
-                                    : (ed.all_targets_tracked
-                                           ? "Save edits to xcmusic.db override layer without touching files on disk\n(preserved across library rescans)."
-                                           : "Disabled: only tracked library files can save metadata to the database."));
+        ImGui::SetTooltip("%s", ed.is_read_only_remote
+                                    ? "Saves your personal star rating locally on this machine without modifying the remote peer."
+                                    : (rg_scanning
+                                           ? "Wait for ReplayGain scan to finish (or cancel it) before saving."
+                                           : (ed.all_targets_tracked
+                                                  ? "Save edits to xcmusic.db override layer without touching files on disk\n(preserved across library rescans)."
+                                                  : "Disabled: only tracked library files can save metadata to the database.")));
     }
 
     ImGui::SameLine();
-    ImGui::BeginDisabled(rg_scanning);
+    ImGui::BeginDisabled(ed.is_read_only_remote || rg_scanning);
     if (ImGui::Button("[Write to File]", ImVec2(130.0f * s, 26.0f * s))) {
         state_.metadata_editor_apply_save(MetadataSaveMode::FileOnly);
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("%s", rg_scanning
-                                    ? "Wait for ReplayGain scan to finish (or cancel it) before writing to files."
-                                    : "Write tags permanently to audio file(s) via TagLib::FileRef::save()\nand refresh mtime, file size, playback stream, UI, and MPRIS2.");
+        ImGui::SetTooltip("%s", ed.is_read_only_remote
+                                    ? "Disabled: tag editing is limited to local library files only."
+                                    : (rg_scanning
+                                           ? "Wait for ReplayGain scan to finish (or cancel it) before writing to files."
+                                           : "Write tags permanently to audio file(s) via TagLib::FileRef::save()\nand refresh mtime, file size, playback stream, UI, and MPRIS2."));
     }
 
     ImGui::SameLine();
-    ImGui::BeginDisabled(!ed.all_targets_tracked || rg_scanning);
+    ImGui::BeginDisabled(ed.is_read_only_remote || !ed.all_targets_tracked || rg_scanning);
     if (ImGui::Button("[Save Both]", ImVec2(120.0f * s, 26.0f * s))) {
         state_.metadata_editor_apply_save(MetadataSaveMode::Both);
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("%s", rg_scanning
-                                    ? "Wait for ReplayGain scan to finish (or cancel it) before saving."
-                                    : (ed.all_targets_tracked
-                                           ? "Write tags permanently to audio file(s) AND synchronize xcmusic.db."
-                                           : "Disabled: only tracked library files support Save Both."));
+        ImGui::SetTooltip("%s", ed.is_read_only_remote
+                                    ? "Disabled: tag editing is limited to local library files only."
+                                    : (rg_scanning
+                                           ? "Wait for ReplayGain scan to finish (or cancel it) before saving."
+                                           : (ed.all_targets_tracked
+                                                  ? "Write tags permanently to audio file(s) AND synchronize xcmusic.db."
+                                                  : "Disabled: only tracked library files support Save Both.")));
     }
 
     ImGui::SameLine();

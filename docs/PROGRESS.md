@@ -5,15 +5,113 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Release `v1.0.1` (Track W Windows 7 SP1+ x64 Native Port & Dual-OS Optimization) — Merged & Tagged** (`develop` and `main` at `v1.0.1`, ready for `Track N1` or `Track N2`).
-- **Active Branch**: `develop` (`main` tagged at `v1.0.1`; `feat/win7-port` merged).
+- **Current Phase**: **Release `v1.1.0` Completed & Tagged on `main` (Track N1 `feat/lan-mesh` merged into `develop` & `main`: LAN Library Federation, Peer Owner-MIR v5 Sync & RT-Safe Hybrid Local/Streamed AutoDJ `T1`–`T10` Mixing across Linux/Wayland and Windows 7 SP1+ x64)**.
+- **Active Branch**: `develop` (synced with `main` at **`v1.1.0`**).
 - **Build Status**:
-  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, 6/6 CTest suites passing) and `Release` (`./scripts/package_linux.sh`, `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz` verified outside repo tree).
-  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, 6/6 `xcMusic_tests.exe` suites passing natively inside the Windows 7 SP1 x64 QEMU/KVM VM and confirmed on real legacy Windows 7 hardware) and `Release` (`./scripts/package_win7.sh`, `dist/xcMusic-v1.0.1-win7-x64.zip` at `5.9 MB` verified with 0 `SDL3`/OpenGL DLLs, 0 Win8+/UCRT PE imports, and **`32.68 MB` Working Set / `21.68 MB` Private Commit**).
+  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, `7/7` CTest suites passing) and `Release` (`./scripts/package_linux.sh`, `dist/xcMusic-v1.1.0-linux-x86_64.tar.gz` verified outside repo tree with zero extra runtime `.so` libraries).
+  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, **live Windows 7 SP1 x64 QEMU VM execution: `7/7` suites passing** with exit code `0x00000000`) and `Release` (`./scripts/package_win7.sh`, `dist/xcMusic-v1.1.0-win7-x64.zip` verified with 15 runtime DLLs, 0 `SDL3`/OpenGL/`libvorbisenc` DLLs, and 0 Win8+/UCRT PE imports across 16 PE binaries).
 
 ---
 
 ## Session Log
+
+### Session 34 — 2026-12-02: Release `v1.1.0` — Merge `feat/lan-mesh` into `develop` & `main`, Version Bump & Dual-OS Release Packaging
+- **Completed**:
+  1. **Branch Integration & `v1.1.0` Version Bump (`src/core/version.hpp`, `CMakeLists.txt`, `packaging/win7/xcmusic.{rc,manifest}`, `docs/*`)**:
+     - Following real-LAN verification of Track N1 (`N1.1`–`N1.3`), committed remaining Track N1 changes on `feat/lan-mesh` and merged `feat/lan-mesh` (`--no-ff`) into `develop`.
+     - Bumped application and Windows resource metadata to **`v1.1.0`** (`1.1.0`, build date `2026-12-02`) and updated `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, and `docs/PROGRESS.md` to promote LAN Library Federation & Hybrid Local/Streamed Mixing to mainline `develop` and `main`.
+  2. **Full Dual-OS Release Verification & Tagging (`dist/`, `main`)**:
+     - Rebuilt and verified Linux `Debug` + `ctest -j6` (`7/7` passing), Windows 7 SP1 `Debug` (`0` warnings), `dist/xcMusic-v1.1.0-linux-x86_64.tar.gz` (`package_linux.sh`), and `dist/xcMusic-v1.1.0-win7-x64.zip` (`package_win7.sh`).
+     - Merged `develop` $\rightarrow$ `main` (`--no-ff`), created annotated release tag **`v1.1.0`**, cleaned up the merged `feat/lan-mesh` branch, and checked out `develop`.
+- **Immediate Next Steps for Next Session**:
+  1. Review next roadmap items and upcoming parallel tracks (e.g., Track N2 `feat/wan-gateway` or planned enhancements).
+
+### Session 33 — 2026-12-02: Track N1 (`feat/lan-mesh`) — Milestone `N1.3`: RT-Safe `RemoteTrackCache`, Multi-Codec TLS 1.3 HTTP `206` Streaming, Hybrid AutoDJ `T1`–`T10` & Multi-Source Failover
+- **Completed**:
+  1. **TLS 1.3 Keep-Alive & Instant Cancellation (`src/net/http_tls.*`, `src/net/lan_service.*`)**:
+     - Increased HTTP/1.1 Keep-Alive request cap (`kMaxKeepAliveReqs = 512`) and added thread-safe `HttpsClientConnection::abort_io()` (`std::atomic<intptr_t> active_fd` + `tcp_shutdown_both`) so closing or skipping a remote track cancels blocked TLS/socket I/O in `< 1 ms`.
+     - Added `PairedPeerEndpoint`, `LanMeshService::resolve_paired_peer_endpoint()`, and `LanMeshService::report_peer_stream_result()` to feed live streaming RTT and failure feedback directly into peer reliability scoring.
+  2. **RT-Safe `RemoteTrackCache` & Multi-Codec Remote `TrackDecoder` (`src/audio/remote_track_cache.*`, `src/audio/decoder.*`, `CMakeLists.txt`)**:
+     - Implemented `RemoteTrackCache` (`src/audio/remote_track_cache.{hpp,cpp}`): dedicated background TLS 1.3 Keep-Alive HTTP `206 Partial Content` prefetcher populating a bounded `256 KB` sparse chunked LRU (`32` chunks / `8 MB` default max, `4`-chunk / `1 MB` lookahead, chunk `0` + active lookahead pinned against eviction, eager last-chunk fetch for fast container duration probing, transparent idle-close reconnect retries, `8 s` idle socket release, fatal HTTP `401`/`403`/`404`/`416` propagation, and `ScopedDspNonBlocking` RAII guard).
+     - Unified magic-byte codec probing via `probe_magic_signature_reader()` and added `open_remote()` / `open_uri()` across all 3 `TrackDecoder` backends (`ma_decoder_init_vfs` standard-layout `RemoteMaVfs` for `FLAC`/`WAV`/`AIFF`/`MP3` — skipping remote MP3 full-file frame scan when `duration_hint_sec` is supplied — plus `ov_open_callbacks` for Ogg Vorbis and `op_open_callbacks` for Ogg Opus).
+     - Linked optional `vorbisenc` exclusively to `xcMusic_tests` (`XCMUSIC_HAS_VORBISENC=1`) for synthetic Ogg Vorbis verification without adding any runtime dependency to production `xcMusic`.
+  3. **RT-Safe `AudioEngine`, `UiAsyncWorker` `in_cue` Pre-Staging, `[BUFFERING]` Badge & Multi-Source Failover (`src/audio/audio_engine.*`, `src/ui/ui_async_worker.*`, `src/ui/ui_state*`, `src/ui/panels/top_deck.cpp`)**:
+     - Wired `AudioEngine::set_lan_service()` and deterministic ordered teardown (`async_worker.stop()` $\rightarrow$ `audio_engine->detach_lan_service()` $\rightarrow$ `lan_service.shutdown()`) in `UiState::stop_background_workers()`.
+     - Opened and pre-staged remote decoders outside `deck_mutex_` across `load_track()`, `load_deck_b(..., prestage_in_cue_sec, prestage_window_sec)`, and `preload_next_queue_track(..., duration_hint_sec)`.
+     - Wrapped `render_dsp_block()` in `ScopedDspNonBlocking(true)` and gated remote codec/mixer calls behind `is_remote_ready_for_dsp(128 KB)` (`256 KB` near `out_cue` for `T7` capture), surfacing a Top Deck `[BUFFERING]` Digital Clock badge during transient network stalls without blocking `ma_data_callback` or emitting false EOF.
+     - Implemented `build_playback_source_candidates()`, `apply_resolved_source_uri()`, and `attempt_deck_a_failover()` (preserving exact `deck_a_failed_uri_` + playback position across concurrent `reload_from_database()` updates) for seamless automatic failover (`Peer -> Alternative Peer / Local Disk`) on initial load, mid-stream Deck A disconnect, async standard next-track preload, and AutoDJ Deck B `in_cue` (+ `T2` BeatLooper window) pre-staging.
+  4. **Comprehensive Dual-OS Verification (`tests/test_helpers.*`, `tests/test_lan_mesh.cpp`)**:
+     - Added pure C++ cross-platform synthetic encoders for `AIFF`, `FLAC`, `MP3` (with ID3v2.3 header), `Ogg Opus`, and `Ogg Vorbis` in `tests/test_helpers.*`.
+     - Expanded `tests/test_lan_mesh.cpp` Section 7 (`7A`–`7E`) verifying `RemoteTrackCache` LRU/non-blocking/error invariants, all 6 audio codecs over TLS 1.3 Keep-Alive HTTP `206`, hybrid `Local -> LAN` Gapless & `LAN -> Local` Crossfade continuity, all 10 hybrid `Local <-> LAN` AutoDJ templates (`T1`–`T10`), and automatic multi-source failover across initial load, mid-stream Deck A drop, async next preload, and AutoDJ Deck B.
+     - Verified cleanly on **Linux** (`Debug` `7/7` CTest + `Release` `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz`) and **Windows 7 SP1 x64** (`Debug` + **live Win7 SP1 QEMU VM `7/7` suites passing** + `Release` `dist/xcMusic-v1.0.1-win7-x64.zip`).
+- **Immediate Next Steps for Next Session**:
+  1. Conduct live hands-on multi-machine LAN testing (e.g., Fedora Linux $\leftrightarrow$ Windows 7 SP1 hardware) with `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz` and `dist/xcMusic-v1.0.1-win7-x64.zip` across hybrid Local/LAN playback, seeking, Gapless/Crossfade, AutoDJ `T1`–`T10`, and mid-stream failover.
+  2. Commit the Track N1 (`N1.2` + firewall fixes + `N1.3`) work on `feat/lan-mesh`; once hands-on LAN testing is signed off, bump version (e.g., `v1.1.0`), merge `feat/lan-mesh` $\rightarrow$ `develop` $\rightarrow$ `main`, and tag the release.
+  3. Optionally begin **Track N2 (`feat/wan-gateway`)** (self-hosted WAN gateway + Opus transcoding + OpenSubsonic compatibility + Android companion app).
+
+### Session 32 — 2026-12-02: Track N1 (`feat/lan-mesh`) — Milestone `N1.2`: Incremental Catalog & Owner-MIR v5 Sync, `COL_SOURCE`, Isolated Stats & Offline Peer Non-Interference
+- **Completed**:
+  1. **Unified SQLite Schema & Revision-Based Delta Catalog / Owner-MIR v5 / Artwork Sync (`src/db/database.*`, `src/db/library_scanner.*`, `src/net/lan_service.*`)**:
+     - Added idempotent schema migrations for `tracks.{audio_hash, recording_key, lan_updated_rev}`, `lan_deleted_tracks`, `remote_tracks` (keyed by `(peer_uuid, remote_track_id)` with deterministic `synthetic_track_id`), `remote_autodj_analysis`, `remote_autodj_cues`, `remote_user_stats`, `remote_play_history`, and `playlist_remote_items`.
+     - Implemented tag-header-invariant `compute_audio_hash_file()` (skipping ID3v2/ID3v1/APEv2, FLAC metadata blocks, WAV RIFF headers, Ogg Vorbis/Opus comment pages, and MP4 atoms before hashing `3 × 64 KB` payload windows) and `compute_recording_key()`.
+     - Implemented authenticated `GET /xcmusic/v1/catalog/changes?since_rev=<N>&after_id=<ID>&limit=<L>` and `GET /xcmusic/v1/artwork/<track_id>` (serving strictly `share_on_lan = 1` folders with `403` enforcement, unshare/delete tombstones, ReplayGain, and Base64-packed owner MIR v5 `beats_blob`, `480 B` `waveform_blob`, and `16` structural cues), plus automatic background delta sync on `LanMeshService` heartbeats and `UiAsyncWorker` `256px`/`1600px` LAN artwork decoding.
+  2. **Multi-Source Deduplication, `"Source"` Column (`COL_SOURCE = 28`), Source Override & `Shared Libraries` Browser (`src/ui/`)**:
+     - Added Track Table column `COL_SOURCE = 28` (`COL_COUNT = 29`, migrating `28`-column `DbTableLayout` blobs cleanly, sortable, auto-fittable, and searchable via `?source="Local"`, `?source="Both"`, `?source="LAN"`/`"Peer(s)"`).
+     - Collapsed duplicate tracks across local disk and online peers (`Self > Reliability Score > Lossless Codec > Bitrate`), added right-click **`Play From Source -> ...`** override, enforced the **Owner-Only MIR Rule** (unanalyzed remote tracks never enter local `[Analyze MIR]` queues or block ready AutoDJ pools while owner-analyzed remote tracks join `AutoDjPlanner` seamlessly), and added an uncollapsed per-peer catalog browser + `[Force Full Resync]` / `[Clear Cached Catalog]` in `• Shared Libraries`.
+  3. **Offline Peer Non-Interference, Strict Personal Stats Isolation & Read-Only Metadata Inspector (`src/ui/`, `tests/test_lan_mesh.cpp`)**:
+     - Persisted `remote_tracks` & `remote_autodj_*` across restarts for instant delta resync while strictly excluding offline/muted peers' tracks from unified `Local Media`, `?` search, Shuffle, and `AutoDjPlanner`, and rendering/skipping offline queue/playlist items cleanly as `[Offline: <Peer>]`.
+     - Stripped owner `rating`/`play_count`/`last_played_at` on export, stored local personal ratings/plays/history in `remote_user_stats` & `remote_play_history` (with globally monotonic `history_id` ordering), and enforced **Read-Only Metadata Inspector** mode on `"Peer(s)"` tracks (blocking tag/ReplayGain writes while keeping local personal star ratings & `1600px` Album Art Viewer active).
+     - Expanded `tests/test_db_library.cpp` and `tests/test_lan_mesh.cpp`, verifying `7/7` CTest suites (`100%` passing) and clean Linux + Windows 7 SP1 x64 builds (`0` warnings).
+- **Immediate Next Steps for Next Session**:
+  1. Implement **Milestone `N1.3`** (`src/audio/remote_track_cache.*`, `src/audio/decoder.*`, `src/audio/audio_engine.*`, `src/ui/ui_async_worker.*`, `tests/test_lan_mesh.cpp`):
+     - RT-safe `RemoteTrackCache` (`256 KB` sparse chunked LRU + background HTTP `206` Keep-Alive byte-range prefetcher) feeding `TrackDecoder` (`FLAC`/`WAV`/`MP3`/`AIFF`/`Vorbis`/`Opus`) with zero network/blocking I/O on the `miniaudio` RT callback.
+     - `UiAsyncWorker` AutoDJ Deck B `in_cue` pre-staging, multi-source failover (`Peer -> Alternative Peer / Local`), and end-to-end hybrid local/LAN AutoDJ `T1`–`T10` mixing verification on Linux & Windows 7 SP1.
+
+### Session 31 — 2026-12-01: Track N1 (`feat/lan-mesh`) — Fix Spurious / Self-Closing Linux Polkit Prompts on Fedora `server.policy.choice`
+- **Completed**:
+  1. **Root-Caused All Three Linux Polkit Symptoms (`org.fedoraproject.FirewallD1.server.policy.choice` + `firewalld` `decorators.py`)**:
+     - On Fedora spins where `/usr/share/polkit-1/actions/org.fedoraproject.FirewallD1.policy` symlinks to `server.policy.choice`, `org.fedoraproject.FirewallD1.config.info` (`--list-ports`, `--query-service`, `--get-target`) requires `auth_admin_keep`, and `firewalld`'s D-Bus decorator hardcodes `AllowUserInteraction = 1`.
+     - Consequently: (a) our `25 s` periodic background `query_local_lan_firewall()` kept triggering Polkit popups whenever `auth_admin_keep` wasn't cached; (b) calling 3 sequential `PK_ACTION_CONFIG_INFO` commands + `pkexec` + a post-`pkexec` unprivileged re-query triggered multiple prompts; and (c) `timeout_ms = 1500` (`1.5 s`) sent `SIGKILL` to `firewall-cmd` while Polkit was open, abruptly closing each prompt after ~1.5 seconds.
+  2. **100% Zero-Startup/Background-Prompt Architecture (`src/net/lan_firewall.*`, `src/net/lan_service.*`, `src/db/database.*`, `packaging/configure_firewall.sh`)**:
+     - Eliminated **all** startup and background `firewall-cmd` / `pkcheck` subprocesses (`--get-target` was a permanent-config option requiring `PK_ACTION_CONFIG = auth_admin_keep` even on `desktop.policy.choice`, causing a startup Polkit prompt whenever silent read passed).
+     - Startup now performs only a passive `access()` check (`get_passive_linux_firewall_capabilities()` — **0** subprocesses, **0** D-Bus/Polkit calls). Polkit (`pkexec`) is invoked **solely** when the user explicitly clicks `[Allow in Firewall (One-Time)...]` (or `[Firewall Setup...]`), running zone enumeration + runtime/`--permanent` port rules inside a single `uid=0` shell (`300 s` wait) and persisting `lan_node_config.firewall_ack_sig` in `xcmusic.db` (also auto-set as soon as any LAN peer communicates).
+     - Updated `packaging/configure_firewall.sh` to re-exec once as root for `allow`/`remove` and gate `--status` port listing with `pkcheck`.
+     - Re-verified `7/7` CTest suites (`2.69 s`) and rebuilt `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz`.
+- **Immediate Next Steps for Next Session**:
+  1. Confirm zero spurious Polkit prompts on Fedora 44 (`192.168.1.30` $\leftrightarrow$ `192.168.1.32`), then proceed with **Milestone `N1.2`** & **Milestone `N1.3`**.
+
+### Session 30 — 2026-11-29: Track N1 (`feat/lan-mesh`) — Real-LAN Linux `firewalld` Polkit Helper & Multi-NIC Discovery Hardening
+- **Completed**:
+  1. **Diagnosed Real-Hardware Fedora 44 $\leftrightarrow$ Windows 7 Discovery & Pairing Asymmetry**:
+     - Identified why Windows 7 saw Fedora's outbound UDP beacons while Fedora saw nothing from Windows 7 and Windows 7's pairing attempt failed with `"Connection timed out or refused"`: unlike Windows Firewall (which prompts interactively on first `bind()`), Fedora's stateful **`firewalld`** silently blocks unsolicited inbound `42870/udp` (discovery) and `42871/tcp` (TLS 1.3 pairing/streaming) when the active NetworkManager connection uses a restricted zone (`public`/`home`/`work`), while permitting outbound packets.
+  2. **Non-Blocking Linux Firewall Detector, One-Click Polkit Allowance & Portable Helper (`src/net/lan_firewall.*`, `packaging/configure_firewall.sh`, `packaging/xcmusic.xml`, `src/ui/panels/media_library_panel.cpp`)**:
+     - Implemented `query_local_lan_firewall()` & `allow_lan_ports_via_polkit()` on a dedicated background thread (zero UI or UDP-loop stalls, safe `fork`+`execvp` without shell injection), inspecting active non-virtual `firewalld` zones (`public`, `FedoraWorkstation`, etc., ignoring `libvirt`/`docker`) and range/exact port lists.
+     - Added an inline warning banner in `• Shared Libraries` with **`[Allow in Firewall (Polkit)...]`** (single desktop Polkit prompt applying both immediate runtime & `--permanent` `firewall-cmd` rules, then immediately broadcasting a discovery beacon), **`[Copy sudo Command]`**, and **`[Re-check Firewall]`**, plus bundled `configure_firewall.sh` (`firewalld` + `ufw`) and `xcmusic.xml` in `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz`.
+  3. **Multi-NIC Multicast, Win7 Subnet Prefix & Unicast Echo Hardening (`src/net/net_socket.*`, `src/net/lan_service.*`, `tests/test_lan_mesh.cpp`)**:
+     - Joined `IP_ADD_MEMBERSHIP` (`239.255.88.67`) and transmitted `IP_MULTICAST_IF` beacons across **every** UP non-loopback IPv4 interface (preventing `virbr0` / VM bridges from hijacking multicast), sorted physical LAN IPs ahead of virtual bridges in `Listening Endpoints:`, added `GAA_FLAG_INCLUDE_PREFIX` + `/24` fallback + `255.255.255.255` broadcast on Windows 7, added rate-limited direct unicast UDP discovery echo replies (`"reply": true`), increased LAN `connect_timeout_ms` to `3000 ms`, and added specific socket error diagnostics (`refused` vs `firewall blocked` vs `timed out`).
+     - Verified `7/7` CTest suites (`100%` passing) and rebuilt both `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz` and `dist/xcMusic-v1.0.1-win7-x64.zip`.
+- **Immediate Next Steps for Next Session**:
+  1. Confirm live Fedora 44 $\leftrightarrow$ Windows 7 real-LAN discovery & 6-digit PIN pairing after allowing `42870/udp` and `42871/tcp` in `firewalld`.
+  2. Implement **Milestone `N1.2`** (incremental `/xcmusic/v1/catalog/changes` + owner MIR v5 + `/artwork/<id>` sync, `COL_SOURCE` deduplication, offline exclusion, isolated `remote_user_stats`, and Read-Only Metadata Inspector) followed by **Milestone `N1.3`** (`RemoteTrackCache`).
+
+### Session 29 — 2026-11-28: Track N1 (`feat/lan-mesh`) — Milestone `N1.1`: Static `mbedTLS 3.6 LTS`, Opt-In Per-Folder Sharing, UDP Discovery & 6-Digit PIN TOFU Pairing
+- **Completed**:
+  1. **Dual-OS Crypto Audit & Static `mbedTLS 3.6.2 LTS` Integration (`scripts/setup_deps.sh`, `CMakeLists.txt`, `src/net/mbedtls_xcm_config.h`, `src/net/mbedtls_win7_entropy.c`, `LICENSE.md`)**:
+     - Audited `mingw64-openssl` (`3.2.4`), identifying its Windows 8+ `api-ms-win-core-path-l1-1-0.dll` import, and vendored static **`mbedTLS 3.6.2 LTS`** (`Apache-2.0`, credited in `LICENSE.md` and `About xcMusic`).
+     - Configured `MBEDTLS_THREADING_C` + `MBEDTLS_THREADING_PTHREAD`, implemented Win7-native `CryptAcquireContextW` + `CryptGenRandom` (`advapi32.dll`) hardware entropy polling (`0` `bcrypt.dll` / `BCryptGenRandom` imports), and compiled `mbedtls_xcm` with `-O1 -fno-strict-aliasing` (avoiding a strict-aliasing union miscompilation in Fedora 44's pre-release `mingw64-gcc 16.2.1` inside PSA key-slot management).
+  2. **Unified SQLite Schema & Per-Folder `"Share on LAN"` Opt-In (`src/db/database.*`, `src/ui/panels/modals.cpp`, `src/ui/ui_state*`)**:
+     - Added idempotent `library_folders.share_on_lan` (`DEFAULT 0`), `lan_node_config` (persistent `node_uuid`, ECDSA P-256 PEM cert/key, SHA-256 DER fingerprint, `lan_enabled` default `Off`, ports, and monotonically bumped `catalog_revision`), and `network_peers` (paired peer endpoints, pinned `cert_fingerprint`, 256-bit `auth_token_hex`, sync revisions, and `muted` state).
+     - Added per-folder `[x] Share on LAN` opt-in checkboxes in `Manage Media Library` and enforced the share boundary at both `count_shared_local_tracks()` and `/xcmusic/v1/stream/<id>` (`403 Forbidden` on unshared folders).
+  3. **In-Tree TLS 1.3 HTTP/1.1 Byte-Range Transport, UDP Discovery & 6-Digit PIN Pairing (`src/net/`, `src/ui/panels/{media_library_panel,title_bar,modals}.cpp`)**:
+     - Implemented `mini_json`, cross-platform `net_socket` (`poll()` / `WSAPoll()`, `getifaddrs()` / `GetAdaptersAddresses()`, multicast `239.255.88.67:42870` + subnet/loopback broadcast), `net_identity` (ECDSA P-256 self-signed X.509 v3 cert + HMAC-SHA256 mutual TOFU proofs), `http_tls` (multi-threaded HTTP/1.1 Keep-Alive + RFC 9110 `206 Partial Content` streaming Range server & client over TLS 1.3), and `LanMeshService` (`/hello`, `/pair/request`, `/pair/verify` with 3-attempt lockout, `/ping` EWMA RTT & reliability tracker, `/unpair`, and `/stream/<id>`).
+     - Added `• Shared Libraries` (`LibraryNavNode::SharedLibraries`), `Options -> LAN Library Federation & Peers...`, and automatic Incoming 6-Digit PIN popup prompts.
+  4. **Dual-OS Loopback Verification (`tests/test_lan_mesh.cpp`, `tests/test_ui_themes.cpp`)**:
+     - Added the 7th CTest suite (`lan_mesh`) verifying `MiniJson`, `NetIdentity`, default-Off `share_on_lan` isolation, UDP beacon discovery, TLS 1.3 `/hello`, MITM cert-pin mismatch rejection, 3-strike wrong-PIN lockout, full 6-digit PIN mutual TOFU pairing, `/ping` RTT/reliability scoring, Keep-Alive HTTP `206` byte-range & suffix streaming (`403` on private folders, `416` on invalid ranges), offline transition, silent restart reconnection, and mutual unpairing across both Linux (`7/7` passing) and the live Windows 7 SP1 x64 QEMU VM (`7/7` passing).
+- **Immediate Next Steps for Next Session**:
+  1. Implement **Milestone `N1.2`** on `feat/lan-mesh`:
+     - Revision-based `/xcmusic/v1/catalog/changes` delta sync (`remote_tracks`, `remote_autodj_analysis`, `remote_autodj_cues` + `waveform_blob` for owner-analyzed tracks, plus unshare tombstones) and `/xcmusic/v1/artwork/<id>`.
+     - Multi-source `audio_hash` + `recording_key` deduplication (`Self > Reliable Online Peer > Lossless/Quality`), `COL_SOURCE = 28` (`"Local"`, `"Peer(s)"`, `"Both"`) + `"Play From Source -> ..."`, strict offline-peer exclusion from unified Search/Shuffle/AutoDJ, isolated local `remote_user_stats` + remote-aware History/Playlists/Queue, and Read-Only Metadata Inspector mode.
+  2. Implement **Milestone `N1.3`** (`RemoteTrackCache` `256 KB` sparse chunked LRU + `TrackDecoder` callbacks + `UiAsyncWorker` AutoDJ Deck B `in_cue` pre-staging + hybrid local/LAN AutoDJ `T1`–`T10` verification).
 
 ### Session 28 — 2026-11-27: Release `v1.0.1` — Merge `feat/win7-port` into `develop` & `main`, Version Bump & Dual-OS Release Packaging
 - **Completed**:

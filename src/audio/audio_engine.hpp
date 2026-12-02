@@ -18,6 +18,19 @@ struct ma_device;
 
 namespace xcm {
 
+namespace net { class LanMeshService; }
+
+struct RemoteStreamTelemetry {
+    bool     deck_a_remote       = false;
+    bool     deck_a_buffering    = false;
+    size_t   deck_a_cached_bytes = 0;
+    uint64_t deck_a_total_bytes  = 0;
+    bool     deck_b_remote       = false;
+    bool     deck_b_ready        = false;
+    size_t   deck_b_cached_bytes = 0;
+    uint64_t deck_b_total_bytes  = 0;
+};
+
 struct Eq10Params {
     bool  enabled                         = true;
     float preamp_db                       = 0.0f;
@@ -50,6 +63,16 @@ public:
 
     void shutdown();
 
+    /**
+     * Binds or cleanly detaches the LAN Mesh service used to stream `xcm://peer/...` URIs.
+     * Call detach_lan_service() before shutting down LanMeshService so all active remote
+     * cache prefetch threads stop and join before LanMeshService is destroyed.
+     */
+    void set_lan_service(net::LanMeshService* svc) noexcept {
+        lan_service_.store(svc, std::memory_order_release);
+    }
+    void detach_lan_service() noexcept;
+
     static uint32_t compute_period_size_frames(float sample_rate, int buffer_latency_ms) noexcept;
     static size_t   compute_target_queued_frames(float sample_rate,
                                                  int buffer_latency_ms,
@@ -74,11 +97,16 @@ public:
 
     /**
      * Loads a verified audio track into Deck B (incoming deck for Dual-Deck crossfading / AutoDJ).
+     * When `prestage_in_cue_sec >= 0` on a remote LAN stream, pre-seeks and pre-stages
+     * `prestage_window_sec` of audio into RemoteTrackCache OUTSIDE deck_mutex_ so AutoDJ
+     * transition engagement hits RAM with zero network blocking.
      */
     bool load_deck_b(const std::string& filepath,
                      float nominal_bpm = 126.0f,
                      uint8_t camelot_key = 8,
-                     double duration_hint_sec = 240.0);
+                     double duration_hint_sec = 240.0,
+                     double prestage_in_cue_sec = -1.0,
+                     double prestage_window_sec = 6.0);
 
     /**
      * Configures the extracted MIR beat grids on Deck A and Deck B for the Master Beat Clock.
@@ -135,7 +163,9 @@ public:
     float standard_crossfade_sec() const noexcept {
         return standard_crossfade_sec_.load(std::memory_order_relaxed);
     }
-    bool  preload_next_queue_track(const std::string& filepath, float replaygain_db);
+    bool  preload_next_queue_track(const std::string& filepath,
+                                   float replaygain_db,
+                                   double duration_hint_sec = 0.0);
     void  clear_next_queue_track();
     bool  consume_queue_next_promoted() noexcept {
         return queue_next_promoted_.exchange(false, std::memory_order_acq_rel);
@@ -143,6 +173,20 @@ public:
     bool  is_standard_crossfade_active() const noexcept {
         return std_xfade_active_.load(std::memory_order_relaxed);
     }
+
+    // Remote LAN streaming telemetry & failover triggers (Milestone N1.3)
+    bool is_remote_buffering() const noexcept {
+        return remote_buffering_.load(std::memory_order_acquire);
+    }
+    bool consume_deck_a_stream_failed(double* out_failed_pos_sec = nullptr,
+                                      std::string* out_failed_uri = nullptr);
+    bool consume_deck_b_stream_failed() noexcept {
+        return deck_b_stream_failed_.exchange(false, std::memory_order_acq_rel);
+    }
+    bool consume_queue_next_stream_failed() noexcept {
+        return queue_next_stream_failed_.exchange(false, std::memory_order_acq_rel);
+    }
+    RemoteStreamTelemetry remote_stream_telemetry() const;
 
     AutoDjTelemetry autodj_telemetry() const;
 
@@ -301,10 +345,19 @@ private:
     double                std_xfade_elapsed_sec_ = 0.0;
     double                std_xfade_dur_sec_     = 0.0;
     std::atomic<bool>     deck_a_eof_draining_{false};
-    std::atomic<double>   playback_pos_sec_{0.0};
-    std::atomic<double>   track_duration_sec_{0.0};
-    std::atomic<bool>     track_finished_{false};
-    std::atomic<bool>     visualizer_active_{true};
+    std::atomic<double>               playback_pos_sec_{0.0};
+    std::atomic<double>               track_duration_sec_{0.0};
+    std::atomic<bool>                 track_finished_{false};
+    std::atomic<bool>                 visualizer_active_{true};
+
+    // Milestone N1.3: Remote LAN streaming state & failover flags
+    std::atomic<net::LanMeshService*> lan_service_{nullptr};
+    std::atomic<bool>                 remote_buffering_{false};
+    std::atomic<bool>                 deck_a_stream_failed_{false};
+    std::atomic<double>               deck_a_failed_pos_sec_{0.0};
+    std::string                       deck_a_failed_uri_;
+    std::atomic<bool>                 deck_b_stream_failed_{false};
+    std::atomic<bool>                 queue_next_stream_failed_{false};
 };
 
 } // namespace xcm

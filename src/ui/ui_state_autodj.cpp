@@ -22,15 +22,29 @@ void UiState::trigger_mir_indexing_for_pool(bool force_reanalyze) {
         return;
     }
     rebuild_autodj_planner_pool();
+    std::vector<uint64_t> local_pool_ids;
+    if (force_reanalyze) {
+        std::unordered_map<uint64_t, bool> is_rem;
+        for (const auto& t : all_tracks) {
+            if (t.track_id != 0 && t.is_remote_only()) {
+                is_rem[t.track_id] = true;
+            }
+        }
+        for (uint64_t tid : autodj_pool_status.pool_tracked_ids) {
+            if (is_rem.find(tid) == is_rem.end()) {
+                local_pool_ids.push_back(tid);
+            }
+        }
+    }
     const std::vector<uint64_t>& target_ids =
-        force_reanalyze ? autodj_pool_status.pool_tracked_ids
+        force_reanalyze ? local_pool_ids
                         : autodj_pool_status.stale_or_pending_ids;
 
     if (target_ids.empty()) {
         if (autodj_pool_status.tracked_count == 0) {
             library_status_msg = "No tracked library tracks in the selected Mix Pool to analyze.";
         } else {
-            library_status_msg = "Selected Mix Pool already has up-to-date MIR analysis.";
+            library_status_msg = "Local tracks in selected Mix Pool already have up-to-date MIR analysis (remote LAN tracks are analyzed on their owning peer).";
         }
         return;
     }
@@ -45,12 +59,13 @@ void UiState::trigger_mir_indexing_for_pool(bool force_reanalyze) {
 void UiState::rebuild_autodj_planner_pool() {
     autodj_pool_status = AutoDjPoolStatus{};
     std::unordered_set<uint64_t> seen_ids;
+    size_t remote_unanalyzed_cnt = 0;
 
     auto collect_track_index = [&](int idx) {
         if (idx < 0 || idx >= static_cast<int>(all_tracks.size())) return;
         const UiTrack& t = all_tracks[idx];
         autodj_pool_status.total_items++;
-        if (!t.in_library || t.track_id == 0) {
+        if (!t.in_library || t.track_id == 0 || t.is_offline_remote) {
             autodj_pool_status.untracked_count++;
             return;
         }
@@ -61,10 +76,14 @@ void UiState::rebuild_autodj_planner_pool() {
         if (t.mir_status == 1 && t.mir_version >= kCurrentMirVersion) {
             autodj_pool_status.analyzed_fresh_count++;
         } else if (t.mir_status == 1 && t.mir_version >= kMinPlayableMirVersion) {
-            // Phase 16: Legacy v4 tracks stay playable (T1-T4 + T6-T8) while remaining eligible
-            // for non-forced [Analyze MIR] upgrade to v5 (unlocking T5/T9/T10).
             autodj_pool_status.analyzed_compat_count++;
-            autodj_pool_status.stale_or_pending_ids.push_back(t.track_id);
+            // Owner-only MIR rule: never schedule remote Peer(s) tracks for local MIR scanning
+            if (!t.is_remote_only()) {
+                autodj_pool_status.stale_or_pending_ids.push_back(t.track_id);
+            }
+        } else if (t.is_remote_only()) {
+            // Unanalyzed remote LAN tracks are left as-is (owning peer is responsible for MIR analysis)
+            remote_unanalyzed_cnt++;
         } else if (t.mir_status == 2 && t.mir_version >= kCurrentMirVersion) {
             autodj_pool_status.failed_count++;
         } else {
@@ -84,9 +103,12 @@ void UiState::rebuild_autodj_planner_pool() {
             collect_track_index(idx);
         }
     } else {
-        // Entire Library (tracked library entries only)
+        // Entire Library (deduplicated online + local library entries only; offline peers strictly excluded)
         for (int idx = 0; idx < static_cast<int>(all_tracks.size()); ++idx) {
-            if (!all_tracks[idx].in_library || all_tracks[idx].track_id == 0) continue;
+            if (!all_tracks[idx].in_library || all_tracks[idx].track_id == 0 ||
+                all_tracks[idx].is_offline_remote) {
+                continue;
+            }
             collect_track_index(idx);
         }
     }
@@ -94,12 +116,8 @@ void UiState::rebuild_autodj_planner_pool() {
     autodj_pool_status.tracked_count = autodj_pool_status.pool_tracked_ids.size();
 
     if (db_manager) {
-        if (autodj_source_idx == 0 || autodj_source_idx == 2) {
-            // Always pass filter vector (even if empty or size 1) so planner strictly honors the subset
-            autodj_planner.rebuild_graph_from_db(*db_manager, &autodj_pool_status.pool_tracked_ids);
-        } else {
-            autodj_planner.rebuild_graph_from_db(*db_manager, nullptr);
-        }
+        // Always pass pool_tracked_ids so offline peers & collapsed duplicates stay strictly excluded!
+        autodj_planner.rebuild_graph_from_db(*db_manager, &autodj_pool_status.pool_tracked_ids);
     } else {
         autodj_planner.set_track_pool({});
     }
@@ -114,7 +132,7 @@ void UiState::rebuild_autodj_planner_pool() {
         autodj_pool_status.ready = false;
         if (autodj_pool_status.untracked_count > 0) {
             autodj_pool_status.block_reason =
-                std::string(pool_label) + " needs at least 2 tracked library tracks (untracked files excluded).";
+                std::string(pool_label) + " needs at least 2 tracked library tracks (untracked/offline files excluded).";
         } else {
             autodj_pool_status.block_reason =
                 std::string(pool_label) + " needs at least 2 tracked library tracks for AutoDJ.";
@@ -123,15 +141,19 @@ void UiState::rebuild_autodj_planner_pool() {
         autodj_pool_status.ready = false;
         char buf[192];
         std::snprintf(buf, sizeof(buf),
-                      "%zu of %zu tracked track(s) in %s need MIR analysis — click [Analyze MIR].",
+                      "%zu local track(s) in %s need MIR analysis — click [Analyze MIR].",
                       autodj_pool_status.pending_or_stale_cnt,
-                      autodj_pool_status.tracked_count,
                       pool_label);
         autodj_pool_status.block_reason = buf;
     } else if (autodj_pool_status.ready_graph_nodes < 2) {
         autodj_pool_status.ready = false;
-        autodj_pool_status.block_reason =
-            std::string(pool_label) + " needs at least 2 validly analyzed tracks with MIR cues.";
+        if (remote_unanalyzed_cnt > 0) {
+            autodj_pool_status.block_reason =
+                std::string(pool_label) + " lacks 2 MIR-analyzed tracks (remote LAN tracks must be analyzed on their owning peer).";
+        } else {
+            autodj_pool_status.block_reason =
+                std::string(pool_label) + " needs at least 2 validly analyzed tracks with MIR cues.";
+        }
     } else {
         autodj_pool_status.ready = true;
         autodj_pool_status.block_reason.clear();
@@ -322,19 +344,38 @@ void UiState::compute_autodj_next_plan(bool commit_step, bool deterministic_prev
             audio_engine->set_deck_a_beat_grid(pn_a->nominal_bpm, pn_a->beat_timestamps, pn_a->is_downbeat);
         }
 
-        const UiTrack& next_b = all_tracks[autodj_deck_b_track];
-        if (autodj_loaded_deck_b_id != next_b.track_id || !autodj_prefetch_triggered) {
-            audio_engine->load_deck_b(next_b.filepath, next_b.bpm, next_b.camelot_key, next_b.duration_sec);
-            audio_engine->set_deck_b_replaygain_db(next_b.effective_replaygain_db(false));
-
-            const PlannerTrackNode* pn_b = autodj_planner.find_node(next_b.track_id);
-            if (pn_b) {
-                audio_engine->set_deck_b_beat_grid(pn_b->nominal_bpm, pn_b->beat_timestamps, pn_b->is_downbeat);
+        UiTrack& next_b = all_tracks[autodj_deck_b_track];
+        bool deck_b_ready_for_sched = (autodj_loaded_deck_b_id == next_b.track_id && autodj_prefetch_triggered);
+        if (!deck_b_ready_for_sched) {
+            const double prestage_sec = std::max(0.0, plan.command.in_cue.timestamp_sec);
+            double prestage_win = 6.0;
+            if (plan.command.template_id == TRANS_T2_INTRO_BEAT_LOOP_ROLL) {
+                const double b_beat = 60.0 / std::clamp<double>(next_b.bpm, 60.0, 200.0);
+                const uint32_t bars = (plan.command.in_cue.phrase_length_bars >= 4) ? 4U : 2U;
+                prestage_win = std::clamp(static_cast<double>(bars * 4U) * b_beat + 4.0, 6.0, 12.0);
             }
-            autodj_loaded_deck_b_id = next_b.track_id;
+            const auto candidates = build_playback_source_candidates(next_b);
+            for (size_t ci = 0; ci < candidates.size(); ++ci) {
+                if (audio_engine->load_deck_b(candidates[ci], next_b.bpm, next_b.camelot_key,
+                                              next_b.duration_sec, prestage_sec, prestage_win)) {
+                    if (ci > 0) {
+                        const std::string src_name = apply_resolved_source_uri(next_b, candidates[ci]);
+                        library_status_msg = "AutoDJ Deck B failed over to " + src_name + ".";
+                    }
+                    audio_engine->set_deck_b_replaygain_db(next_b.effective_replaygain_db(false));
+
+                    const PlannerTrackNode* pn_b = autodj_planner.find_node(next_b.track_id);
+                    if (pn_b) {
+                        audio_engine->set_deck_b_beat_grid(pn_b->nominal_bpm, pn_b->beat_timestamps, pn_b->is_downbeat);
+                    }
+                    autodj_loaded_deck_b_id = next_b.track_id;
+                    deck_b_ready_for_sched  = true;
+                    break;
+                }
+            }
         }
 
-        if (deck_a_is_current_audio) {
+        if (deck_a_is_current_audio && deck_b_ready_for_sched) {
             audio_engine->schedule_autodj_transition(plan.command, false);
             autodj_prefetch_triggered = true;
         }
@@ -383,6 +424,10 @@ void UiState::request_autodj_next_plan_async(bool commit_step, bool deterministi
         for (const auto& t : all_tracks) {
             if (t.in_library && t.track_id != 0) {
                 req.track_rg_db_map[t.track_id] = t.effective_replaygain_db(false);
+                auto cands = build_playback_source_candidates(t);
+                if (cands.size() > 1) {
+                    req.track_fallback_uris[t.track_id] = std::move(cands);
+                }
             }
         }
     }

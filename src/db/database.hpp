@@ -132,13 +132,115 @@ struct DbTrackRecord {
     float       arousal         = 0.50f;  // Continuous [0.0, 1.0]: Calm <-> Exciting
     float       valence         = 0.50f;  // Continuous [0.0, 1.0]: Passionate <-> Joyful
     uint32_t    num_beats       = 0;
+    uint64_t    audio_hash      = 0;      // Track N1: tag-independent XXH64 of audio stream payload
+    uint64_t    recording_key   = 0;      // Track N1: normalized (artist|album|disc|track|title) XXH64
 };
 
 struct DbFolderRecord {
-    int64_t     folder_id = 0;
+    int64_t     folder_id    = 0;
     std::string path;
-    int64_t     added_at  = 0;
-    int64_t     last_scan = 0;
+    int64_t     added_at     = 0;
+    int64_t     last_scan    = 0;
+    bool        share_on_lan = false; // Track N1: opt-in per-folder LAN sharing (default Off)
+};
+
+struct DbLanNodeConfig {
+    bool        lan_enabled      = false; // Global LAN Federation opt-in (default Off)
+    std::string node_uuid;
+    std::string display_name;
+    uint16_t    https_port       = 42871;
+    uint16_t    discovery_port   = 42870;
+    std::string cert_pem;
+    std::string privkey_pem;
+    std::string cert_fingerprint;
+    int64_t     catalog_revision = 1;
+    std::string firewall_ack_sig; // Persisted zone:udp:tcp signature once inbound LAN/firewall is verified
+};
+
+struct DbNetworkPeer {
+    std::string peer_uuid;
+    std::string display_name;
+    std::string last_host;
+    uint16_t    https_port       = 42871;
+    std::string cert_fingerprint; // Pinned lowercase 64-char SHA-256 hex of peer DER cert
+    std::string auth_token_hex;   // Shared 256-bit hex bearer token established during PIN pairing
+    int64_t     paired_at        = 0;
+    int64_t     last_seen_at     = 0;
+    int64_t     last_synced_rev  = 0;
+    int         remote_track_cnt = 0;
+    bool        muted            = false;
+};
+
+struct DbRemoteTrackRecord {
+    std::string peer_uuid;
+    uint64_t    remote_track_id    = 0;
+    uint64_t    synthetic_track_id = 0; // Deterministic XXH64("xcm_remote|" + peer_uuid + "|" + remote_track_id)
+    std::string relative_path;
+    std::string filename;
+    int64_t     mtime              = 0;
+    uint64_t    file_size          = 0;
+    std::string title;
+    std::string artist;
+    uint32_t    artist_hash        = 0;
+    std::string album;
+    uint32_t    album_hash         = 0;
+    std::string album_artist;
+    std::string genre;
+    std::string composer;
+    std::string publisher;
+    std::string comment;
+    std::string codec_type;
+    int         year               = 0;
+    int         track_num          = 0;
+    int         disc_num           = 1;
+    double      duration_sec       = 0.0;
+    int         bitrate_kbps       = 0;
+    int         sample_rate        = 44100;
+    int         channels           = 2;
+    bool        has_album_gain     = false;
+    float       album_gain_db      = 0.0f;
+    bool        has_track_gain     = false;
+    float       track_gain_db      = 0.0f;
+    float       tag_bpm            = 0.0f;
+    int64_t     date_added         = 0;
+    int64_t     last_updated_at    = 0;
+    uint64_t    audio_hash         = 0;
+    uint64_t    recording_key      = 0;
+    bool        has_artwork        = false;
+
+    // Strictly isolated local user stats (stored only on this machine in remote_user_stats)
+    int         local_rating       = 0;
+    int         local_play_count   = 0;
+    int64_t     local_last_played  = 0;
+
+    // Owner-analyzed MIR v5 descriptors (joined from remote_autodj_analysis & remote_autodj_cues)
+    int         mir_status         = 0;
+    int         mir_version        = 0;
+    float       mir_bpm            = 0.0f;
+    float       nominal_bpm        = 120.0f;
+    uint8_t     camelot_key        = 7;
+    float       global_energy      = 0.70f;
+    float       vocal_activity     = 0.25f;
+    float       arousal            = 0.50f;
+    float       valence            = 0.50f;
+    uint32_t    num_beats          = 0;
+};
+
+struct DbLanSharedTrackExport {
+    DbTrackRecord    track;
+    std::string      relative_path;
+    std::string      filename;
+    bool             has_artwork = false;
+    bool             has_mir     = false;
+    MirTrackAnalysis mir;
+};
+
+struct DbLanCatalogPage {
+    int64_t                             server_revision   = 1;
+    bool                                has_more          = false;
+    uint64_t                            next_after_id     = 0;
+    std::vector<DbLanSharedTrackExport> upserts;
+    std::vector<uint64_t>               deleted_track_ids;
 };
 
 struct DbPlaylistRecord {
@@ -235,6 +337,53 @@ public:
     bool remove_library_folder(const std::string& path);
     std::vector<DbFolderRecord> list_library_folders();
     bool update_folder_scan_time(const std::string& path, int64_t scan_time);
+    bool set_library_folder_share_on_lan(const std::string& path, bool share_on_lan);
+    size_t count_shared_local_tracks();
+    bool is_filepath_shared_on_lan(const std::string& filepath);
+
+    // LAN Mesh Node Configuration & Paired Peers (Track N1)
+    bool load_lan_node_config(DbLanNodeConfig& out_cfg);
+    bool save_lan_node_config(const DbLanNodeConfig& cfg);
+    int64_t bump_lan_catalog_revision();
+
+    bool upsert_network_peer(const DbNetworkPeer& peer);
+    std::vector<DbNetworkPeer> list_network_peers();
+    bool get_network_peer(const std::string& peer_uuid, DbNetworkPeer& out_peer);
+    bool update_network_peer_seen(const std::string& peer_uuid,
+                                  const std::string& display_name,
+                                  const std::string& last_host,
+                                  uint16_t https_port,
+                                  int64_t seen_at,
+                                  int remote_track_cnt);
+    bool set_network_peer_muted(const std::string& peer_uuid, bool muted);
+    bool remove_network_peer(const std::string& peer_uuid);
+
+    // LAN Catalog Delta Export, Remote Cache & Isolated Personal Stats (Milestone N1.2)
+    bool export_shared_catalog_changes(int64_t since_rev,
+                                       uint64_t after_track_id,
+                                       size_t limit,
+                                       DbLanCatalogPage& out_page);
+
+    bool apply_remote_catalog_page(const std::string& peer_uuid,
+                                   const std::vector<DbLanSharedTrackExport>& upserts,
+                                   const std::vector<uint64_t>& deleted_remote_ids,
+                                   int64_t new_synced_rev,
+                                   bool update_synced_rev);
+
+    std::vector<DbRemoteTrackRecord> load_remote_tracks(const std::string& filter_peer_uuid = {});
+    bool clear_remote_peer_catalog(const std::string& peer_uuid);
+    size_t count_cached_remote_tracks(const std::string& peer_uuid);
+
+    bool update_remote_user_rating(uint64_t recording_key, int rating);
+    bool record_remote_play_history(const std::string& peer_uuid,
+                                    uint64_t remote_track_id,
+                                    uint64_t recording_key,
+                                    const std::string& stream_uri,
+                                    const std::string& title,
+                                    const std::string& artist,
+                                    const std::string& album,
+                                    double duration_sec,
+                                    bool autodj_session);
 
     // Tracks CRUD
     bool upsert_track(const DbTrackRecord& rec);
@@ -294,12 +443,30 @@ public:
 
     // Hashing Utilities
     static uint64_t compute_track_id(const std::string& canonical_path, int64_t mtime);
+    static uint64_t compute_remote_synthetic_track_id(const std::string& peer_uuid, uint64_t remote_track_id);
+    static uint64_t compute_recording_key(const std::string& artist,
+                                          const std::string& album,
+                                          int disc_num,
+                                          int track_num,
+                                          const std::string& title);
+    static uint64_t compute_audio_hash_file(const std::string& filepath,
+                                            const std::string& codec_type,
+                                            double duration_sec,
+                                            uint64_t file_size);
+    static std::string make_remote_stream_uri(const std::string& peer_uuid,
+                                              uint64_t remote_track_id,
+                                              const std::string& filename);
+    static bool parse_remote_stream_uri(const std::string& uri,
+                                        std::string& out_peer_uuid,
+                                        uint64_t& out_remote_track_id,
+                                        std::string* out_filename = nullptr);
     static uint32_t compute_string_hash32(const std::string& normalized_str);
     static std::string normalize_for_hash(const std::string& str);
 
 private:
     bool execute_sql_unlocked(const char* sql);
     bool upsert_track_unlocked(const DbTrackRecord& rec, sqlite3_stmt* stmt_track, sqlite3_stmt* stmt_mir);
+    int64_t bump_lan_catalog_revision_unlocked();
 
     mutable std::mutex mutex_;
     sqlite3* db_ = nullptr;

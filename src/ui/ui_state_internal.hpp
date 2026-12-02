@@ -21,6 +21,12 @@ void          populate_derived_path_fields(UiTrack& t);
 std::string   escape_query_quoted(const std::string& val);
 UiTrack       make_placeholder_ephemeral_track(const std::string& filepath);
 UiTrack       db_record_to_ui_track(const DbTrackRecord& r, bool in_lib = true);
+UiTrack       remote_record_to_ui_track(const DbRemoteTrackRecord& r,
+                                        const std::string& peer_name,
+                                        bool online_in_lib,
+                                        float reliability_score = 0.0f,
+                                        float ewma_rtt_ms = 0.0f);
+bool          is_lossless_codec_name(const std::string& codec_type);
 DbTrackRecord ui_track_to_db_record(const UiTrack& t, int64_t mtime = 0);
 bool          parse_optional_float_field(const char* buf, bool& out_has_value, float& out_value);
 

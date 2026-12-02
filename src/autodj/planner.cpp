@@ -179,6 +179,73 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
         }
 
         built.push_back(std::move(node));
+        mir_map.erase(it);
+    }
+
+    if (!mir_map.empty()) {
+        auto rem_tracks = db.load_remote_tracks();
+        for (auto& rt : rem_tracks) {
+            if (rt.synthetic_track_id == 0) continue;
+            if (has_filter && allowed_ids.count(rt.synthetic_track_id) == 0) {
+                continue;
+            }
+            auto it = mir_map.find(rt.synthetic_track_id);
+            if (it == mir_map.end()) continue;
+            MirTrackAnalysis& mir = it->second;
+            if (mir.status != 1 || mir.mir_version < kMinPlayableMirVersion || mir.cues.empty()) {
+                continue;
+            }
+
+            PlannerTrackNode node;
+            node.track_id           = rt.synthetic_track_id;
+            node.filepath           = DatabaseManager::make_remote_stream_uri(
+                                          rt.peer_uuid, rt.remote_track_id, rt.filename);
+            node.title              = std::move(rt.title);
+            node.artist             = std::move(rt.artist);
+            node.album              = std::move(rt.album);
+            node.artist_hash        = rt.artist_hash;
+            node.album_hash         = rt.album_hash;
+            node.duration_sec       = rt.duration_sec;
+
+            const float mir_bpm     = mir.nominal_bpm;
+            const float eff_bpm     = (rt.tag_bpm > 0.0f) ? rt.tag_bpm : mir_bpm;
+            node.nominal_bpm        = eff_bpm;
+            node.global_camelot_key = mir.camelot_key % 24;
+            node.global_energy      = mir.global_energy;
+            node.vocal_activity     = mir.vocal_activity;
+            node.arousal            = std::clamp(mir.arousal, 0.0f, 1.0f);
+            node.valence            = std::clamp(mir.valence, 0.0f, 1.0f);
+            node.mir_status         = mir.status;
+            node.mir_version        = mir.mir_version;
+            node.beat_timestamps    = std::move(mir.beat_timestamps);
+            node.is_downbeat        = std::move(mir.is_downbeat);
+            node.waveform_rgb       = std::move(mir.waveform_rgb);
+            node.cues               = std::move(mir.cues);
+
+            if (rt.tag_bpm > 0.0f && mir_bpm > 0.0f &&
+                std::fabs(eff_bpm - mir_bpm) / eff_bpm > 0.03f &&
+                node.duration_sec > 1.0) {
+                double anchor = 0.0;
+                for (size_t b = 0; b < node.beat_timestamps.size() && b < node.is_downbeat.size(); ++b) {
+                    if (node.is_downbeat[b] != 0) {
+                        anchor = node.beat_timestamps[b];
+                        break;
+                    }
+                }
+                const double beat_sec = 60.0 / static_cast<double>(eff_bpm);
+                while (anchor >= beat_sec) anchor -= beat_sec;
+                node.beat_timestamps.clear();
+                node.is_downbeat.clear();
+                size_t bi = 0;
+                for (double t = anchor; t < node.duration_sec; t += beat_sec, ++bi) {
+                    node.beat_timestamps.push_back(t);
+                    node.is_downbeat.push_back((bi % 4 == 0) ? 1 : 0);
+                }
+            }
+
+            built.push_back(std::move(node));
+            mir_map.erase(it);
+        }
     }
 
     set_track_pool(std::move(built));
