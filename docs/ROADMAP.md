@@ -320,6 +320,28 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 
 ---
 
+## Phase 18 (`v1.1.1`): Performance Hardening, Tag-Calibrated MIR, UI/Theme Polish, Build Hygiene & User Manual
+- [ ] **1. LAN Idle CPU Optimization & Resource Audit (`src/net/`, `src/db/`, `src/audio/`, `src/ui/`)**:
+  - [ ] Eliminate per-frame and 3-second full-table `count_shared_local_tracks()` SQLite scans (`SELECT filepath FROM tracks` + UTF-16 path normalization) and per-frame `GetAdaptersAddresses()` / `getifaddrs()` NIC enumeration by caching shared-track counts (invalidated on library/folder changes) and throttling interface snapshots.
+  - [ ] Fix `HttpsServer::worker_threads` thread reaping (replace `.joinable()` check with explicit completion tracking or bounded worker reuse so completed `/ping` and streaming threads release OS handles/stacks promptly).
+  - [ ] Reduce idle LAN background CPU wakeups on Windows 7 SP1 and Linux (stop re-running `udp_join_multicast_all_interfaces()` every `3 s`, tune/reuse Keep-Alive heartbeats, use wakeable poll intervals, and audit `RemoteTrackCache`, `UiAsyncWorker`, and delta catalog sync for avoidable allocations or lock contention).
+- [ ] **2. Tag-Authoritative MIR Extraction & Calibration References (`src/db/library_scanner.*`, `src/autodj/indexer.*`)**:
+  - [ ] Expand `LibraryScanner` and `MirIndexer` to honor existing standard non-engine-specific file tags alongside `BPM`/`TBPM` and `REPLAYGAIN_*`/`R128_*` — starting with `INITIALKEY` / `KEY` / `TKEY` (parsing standard musical, Camelot, and OpenKey formats) plus standard mood/energy/grouping tags where present.
+  - [ ] Treat authoritative file tags as ground truth for their corresponding MIR fields and use tagged tracks as deterministic calibration references (e.g., tuning/chroma pitch-reference and major/minor bias calibration, tempo octave priors, and loudness/arousal calibration anchors) to improve DSP estimation accuracy on untagged tracks.
+- [ ] **3. Themes, Light/Aero Visualizer Cohesion, De-Jargoned LAN UI & Interactive HTML Template (`themes/`, `src/ui/`, `_temp/UI_prototype.html`)**:
+  - [ ] Fix dark/black visualizer canvas backgrounds under light and Explorer Aero themes (`themes/wireframe_light.theme`, `themes/windows7_aero.theme`, `src/ui/theme.cpp`, `src/ui/panels/top_deck.cpp`) with light/frosted canvas backgrounds, readable axes/gridlines, and light-appropriate spectrogram/waveform contrast.
+  - [ ] Simplify wording in `• Shared Libraries` (`src/ui/panels/media_library_panel.cpp`, `src/ui/panels/modals.cpp`), replacing protocol/cryptographic jargon (`Mutual TOFU TLS Pinned`, `Catalog Rev`, `Listening Endpoints | TLS SHA-256`, `Exposed Local Tracks`) with clear everyday labels while keeping technical diagnostics in tooltips or an expandable details section.
+  - [ ] Update `_temp/UI_prototype.html` so every workspace tab (`Media Library` + `Shared Libraries`, `AutoDJ`, `Visualizations`, `Browser / File Info`) and Top Deck `[EQ]`/`[Options]` tab is genuinely interactive and mirrors the current `v1.1.0` layout using pure HTML/CSS (`<input type="radio">` / `:checked` rules with minimal-to-zero scripting).
+- [ ] **4. Unified Build Directory Layout & Clean Workflow (`scripts/`, `CMakeLists.txt`, `.gitignore`, `AGENTS.md`)**:
+  - [ ] Consolidate top-level `build/`, `build-release/`, `build-win64/`, and `build-win64-release/` into one unified `build/` root (`build/linux-debug/`, `build/linux-release/`, `build/win64-debug/`, `build/win64-release/`), updating build/packaging scripts, `compile_commands.json` symlink, and documentation.
+  - [ ] Add clean directives (`scripts/clean.sh` and/or `--clean` flags across build/package scripts for build subdirectories, staged VM artifacts, and `dist/` outputs) and tidy any leftover build/staging files.
+- [ ] **5. Self-Contained Local HTML User Manual (`docs/manual.html`, `src/ui/panels/title_bar.cpp`, `CMakeLists.txt`, `scripts/package_*.sh`)**:
+  - [ ] Write a user-friendly, minimally styled, zero-external-dependency local HTML manual (`docs/manual.html`) documenting every UI panel, shortcut, relational `?` search query, ReplayGain 2.0, AutoDJ `T1`–`T10` & Music Squares, custom `.theme` INI creation, and LAN sharing.
+  - [ ] Bundle `manual.html` inside both portable Linux `.tar.gz` and Windows 7 `.zip` packages and wire `Help -> User Manual...` (`F1`) to open it directly in the system's default web browser (`xdg-open` / `ShellExecuteW`).
+- [ ] **Release `v1.1.1` Checkpoint**: Verify zero compiler warnings and `7/7` CTest suites passing on Linux & Windows 7 SP1 (confirming baseline idle CPU with LAN sharing enabled), rebuild both portable bundles, bump version to `v1.1.1`, merge `develop` $\rightarrow$ `main`, and tag `v1.1.1`.
+
+---
+
 ## Long-Term Parallel Development Tracks (Dedicated Feature Branches)
 
 The following tracks run on **independent parallel branches** branched off `develop` (post-Phase 14) so mainline Linux stability is never disrupted.
@@ -350,6 +372,16 @@ The following tracks run on **independent parallel branches** branched off `deve
   - [x] Implement a background HTTP `206` Keep-Alive byte-range prefetcher & bounded LRU `256 KB` sparse chunk cache (`RemoteTrackCache`) feeding `TrackDecoder` (`FLAC`/`WAV`/`MP3`/`AIFF`/`Vorbis`/`Opus`), guaranteeing `ma_data_callback` and `AudioEngine` DSP mixing never block on network sockets (including `[BUFFERING]` gating & instant `abort_io()` teardown).
   - [x] Wire `UiAsyncWorker` lookahead `in_cue` (+ `T2` BeatLooper window) pre-staging for remote Deck B / Standard Next tracks, automatic multi-source failover (`Peer -> Alternative Peer / Local Disk` across initial load, mid-stream Deck A drop, async next preload, and AutoDJ Deck B), and a dual-instance TLS 1.3 loopback CTest suite (`tests/test_lan_mesh.cpp`) verified on both Linux and live Windows 7 SP1 x64.
 
+### Track L1 (`feat/advanced-library`): Media Library Overhaul, Multi-Release Deduplication & Cross-System Migration
+- [ ] **Milestone L1.1 — Many-to-Many Relational Library Schema & Multi-Release Recording Deduplication (`src/db/`, `src/ui/`)**:
+  - [ ] Evolve the unified SQLite schema with idempotent migrations introducing normalized many-to-many relations (`recordings`, `artists`, `albums`, `track_artists`, `track_albums`, `track_genres`) so a single audio file/recording can link cleanly to multiple separate artists, albums/compilations/singles, and genres without duplicating media files.
+  - [ ] Detect identical local recordings across distinct album releases (combining tag-header-invariant `audio_hash`, duration/acoustic verification, and recording identity) while preserving per-release track numbers, disc numbers, artwork, and album groupings in `[Media Library]`, `?` search, and AutoDJ.
+- [ ] **Milestone L1.2 — Opt-In `"Advanced Library Management"` & Safe Destructive Disk Operations (`src/db/`, `src/platform/`, `src/ui/`)**:
+  - [ ] Add an explicit opt-in **`Advanced Library Management`** setting (disabled by default) in `[Options]` / Library Management granting permission to **move, rename, delete superseded/duplicate files, and create/reorganize subdirectories** inside managed local library folders.
+  - [ ] Enforce a mandatory **Destructive Changes Preview & Confirmation Dialog** before applying any filesystem mutation, explicitly listing every affected file path (moves, renames, folder creations, and deletions with clear impact warnings and optional quarantine/trash protection).
+- [ ] **Milestone L1.3 — Cross-System Database & Full Library Migration (`src/db/`, `src/platform/`, `src/ui/`)**:
+  - [ ] Implement cross-platform library and database migration tools supporting root-folder path remapping (Linux POSIX $\leftrightarrow$ Windows drive/UNC paths) and portable collection export/import (migrating `xcmusic.db` metadata overrides, MIR v5 analyses, ReplayGain values, playlists, ratings, play history, and relative audio files cleanly between systems).
+
 ### Track N2 (`feat/wan-gateway`): Self-Hosted WAN Gateway & Android Companion App
 - [ ] **Milestone N2.1 — WAN Gateway Mode, Transcoding & OpenSubsonic Compatibility (`src/net/gateway_*`)**:
   - [ ] Extend Track N1 so a designated LAN client (or headless `xcMusic --gateway` daemon) acts as an authenticated WAN gateway aggregating local + federated LAN peers' libraries into one unified internet-accessible catalog.
@@ -371,4 +403,6 @@ The following tracks run on **independent parallel branches** branched off `deve
 | **`v1.0.0`** *(Released)* | Phase 17 | Self-Contained Portable Linux `.tar.gz` Packaging Script (`$ORIGIN/lib`, `themes/`, Desktop Launcher) & Production Release | `main` |
 | **`v1.0.1`** *(Released)* | Track W + Patch | Windows 7 SP1+ x64 Native Port (`Win32` + `D3D9 HAL`/`D3D11 WARP`, DWM Aero, UTF-16, `5.9 MB` Zip), `mmap` Fonts, Streaming MIR, Hibernation & XGA Scaling | `main` |
 | **`v1.1.0`** *(Released)* | Track N1 | LAN Library Federation (TLS 1.3 `mbedTLS`, PIN TOFU Pairing, Delta Catalog/MIR v5 Sync, `COL_SOURCE`, RT-Safe `RemoteTrackCache` & Hybrid AutoDJ `T1`–`T10`) | `main` |
+| **`v1.1.1`** *(Planned)* | Phase 18 | LAN Idle CPU Fix & Resource Audit, Tag-Calibrated MIR (Key/Tags), Light/Aero Vis Polish, Unified `build/` + Clean Scripts & Local HTML Manual | `develop` |
+| **Track L1** | Parallel | Media Library Overhaul (Many-to-Many Artists/Albums, Multi-Release Deduplication, Opt-In Advanced Library Management & Cross-System Migration) | `feat/advanced-library` |
 | **Track N2** | Parallel | Self-Hosted WAN Gateway (`/xcmusic/v1/*` + OpenSubsonic Compat + Opus Transcoding) & Android Companion App | `feat/wan-gateway` |

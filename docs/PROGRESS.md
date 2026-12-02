@@ -24,7 +24,15 @@
      - Rebuilt and verified Linux `Debug` + `ctest -j6` (`7/7` passing), Windows 7 SP1 `Debug` (`0` warnings), `dist/xcMusic-v1.1.0-linux-x86_64.tar.gz` (`package_linux.sh`), and `dist/xcMusic-v1.1.0-win7-x64.zip` (`package_win7.sh`).
      - Merged `develop` $\rightarrow$ `main` (`--no-ff`), created annotated release tag **`v1.1.0`**, cleaned up the merged `feat/lan-mesh` branch, and checked out `develop`.
 - **Immediate Next Steps for Next Session**:
-  1. Review next roadmap items and upcoming parallel tracks (e.g., Track N2 `feat/wan-gateway` or planned enhancements).
+  1. Implement **Phase 18 (`v1.1.1`)** directly on `develop`:
+     - **LAN Idle CPU Fix & Resource Audit** (`src/net/`, `src/db/`, `src/ui/`): cache `count_shared_local_tracks()` & `local_ipv4_addresses()` instead of per-frame / 3 s full SQLite scans and `GetAdaptersAddresses()` calls, fix `HttpsServer::worker_threads` thread reaping, reduce idle LAN poll wakeups, and audit recent subsystems.
+     - **Tag-Authoritative MIR & Calibration References** (`src/db/library_scanner.*`, `src/autodj/indexer.*`): honor existing standard tags (`INITIALKEY`/`KEY`/`TKEY` and related tags alongside `BPM` & `REPLAYGAIN_*`) and calibrate DSP estimation on untagged tracks using tagged references.
+     - **Themes, Visualizers, LAN Copy & Interactive Prototype** (`themes/`, `src/ui/`, `_temp/UI_prototype.html`): light/Aero visualizer canvas & contrast fixes, plain-language `• Shared Libraries` copy, and pure-HTML/CSS interactive tabs in `_temp/UI_prototype.html`.
+     - **Unified `build/` Root & Clean Scripts** (`scripts/`, `.gitignore`, `AGENTS.md`): consolidate `build*` directories under `build/<target>/` and add clean directives (`scripts/clean.sh` / `--clean`).
+     - **Bundled Local HTML User Manual** (`docs/manual.html`, `Help -> User Manual...`): minimally styled, self-contained local HTML manual opening in the default browser and packaged in both Linux & Windows 7 bundles.
+  2. For subsequent dedicated feature branches off `develop`:
+     - **Track L1 (`feat/advanced-library`)**: Many-to-many artists/albums/releases schema, multi-release local recording deduplication, opt-in `"Advanced Library Management"` with mandatory destructive-change preview, and cross-system DB + library migration.
+     - **Track N2 (`feat/wan-gateway`)**: Self-hosted WAN gateway (`/xcmusic/v1/*`, Opus transcoding, OpenSubsonic `/rest/*`) & Android companion app.
 
 ### Session 33 — 2026-12-02: Track N1 (`feat/lan-mesh`) — Milestone `N1.3`: RT-Safe `RemoteTrackCache`, Multi-Codec TLS 1.3 HTTP `206` Streaming, Hybrid AutoDJ `T1`–`T10` & Multi-Source Failover
 - **Completed**:
