@@ -1,23 +1,51 @@
 #!/usr/bin/env bash
 # =============================================================================
 # xcMusic - Windows 7 SP1 x64 Cross-Compilation Build Script (MinGW-w64)
+# Unified build layout: build/win64-debug/ and build/win64-release/
 # =============================================================================
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_TYPE="${1:-Debug}"
-BUILD_DIR="${PROJECT_ROOT}/build-win64"
+CLEAN_FIRST=0
+POSITIONAL=()
+
+for arg in "$@"; do
+    case "${arg}" in
+        --clean)
+            CLEAN_FIRST=1
+            ;;
+        clean)
+            exec "${PROJECT_ROOT}/scripts/clean.sh" --win64
+            ;;
+        -h|--help)
+            echo "Usage: ./scripts/build_win7.sh [Debug|Release] [ON|OFF (tests)] [--clean]"
+            echo "       ./scripts/build_win7.sh clean"
+            exit 0
+            ;;
+        *)
+            POSITIONAL+=("${arg}")
+            ;;
+    esac
+done
+
+BUILD_TYPE="${POSITIONAL[0]:-Debug}"
+BUILD_TYPE_LOWER="$(printf '%s' "${BUILD_TYPE}" | tr '[:upper:]' '[:lower:]')"
+BUILD_DIR="${PROJECT_ROOT}/build/win64-${BUILD_TYPE_LOWER}"
 MINGW_SYSROOT="/usr/x86_64-w64-mingw32/sys-root/mingw"
 MINGW_BIN="${MINGW_SYSROOT}/bin"
 
-if [ -n "${2:-}" ]; then
-    BUILD_TESTS="${2}"
+if [ -n "${POSITIONAL[1]:-}" ]; then
+    BUILD_TESTS="${POSITIONAL[1]}"
 elif [ -n "${XCMUSIC_BUILD_TESTS:-}" ]; then
     BUILD_TESTS="${XCMUSIC_BUILD_TESTS}"
 elif [ "${BUILD_TYPE}" = "Debug" ]; then
     BUILD_TESTS="ON"
 else
     BUILD_TESTS="OFF"
+fi
+
+if [ "${CLEAN_FIRST}" -eq 1 ]; then
+    rm -rf "${BUILD_DIR}"
 fi
 
 export PKG_CONFIG_EXECUTABLE="/usr/bin/mingw64-pkg-config"
@@ -70,6 +98,9 @@ PY
     cp -r "${PROJECT_ROOT}/themes" "${STAGE_DIR}/themes"
     cp -r "${PROJECT_ROOT}/assets" "${STAGE_DIR}/assets"
     cp -f "${PROJECT_ROOT}/LICENSE.md" "${STAGE_DIR}/LICENSE.md"
+    if [ -f "${PROJECT_ROOT}/docs/manual.html" ]; then
+        cp -f "${PROJECT_ROOT}/docs/manual.html" "${STAGE_DIR}/manual.html"
+    fi
     chmod +x "${STAGE_DIR}"/*.exe "${STAGE_DIR}"/*.dll 2>/dev/null || true
     echo "[xcMusic] Staged Windows 7 bundle into ${STAGE_DIR}"
 fi

@@ -237,7 +237,7 @@ CREATE TABLE IF NOT EXISTS session_queue (
 
 ---
 
-## 5. Production Architecture (`v0.8.0` – `v1.1.0`) & Parallel Long-Term Tracks
+## 5. Production Architecture (`v0.8.0` – `v1.1.1`) & Parallel Long-Term Tracks
 
 ### 5.1 Build Targets, Real-Time Hardening & Portable Linux Packaging (`v0.8.0` & `v1.0.0`)
 - **Single-Compilation Target Split**: All non-entrypoint application sources compile once into the internal `xcmusic_core` static library target. `xcMusic` links `xcmusic_core` + slim `src/main.cpp` (supporting `--version`, `--print-paths`, `--portable`, `--db-path`, and launch paths) with zero embedded test code; when `-DXCMUSIC_BUILD_TESTS=ON`, CMake additionally builds a standalone `xcMusic_tests` executable (`tests/*.cpp`) registered with `CTest`.

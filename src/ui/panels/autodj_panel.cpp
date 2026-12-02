@@ -619,7 +619,9 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
                                                      ? "Untracked file — excluded from AutoDJ"
                                                      : "MIR waveform pending — click [Analyze MIR]");
                 ImVec2 psz = ImGui::CalcTextSize(placeholder);
-                const ImU32 wf_msg_col = pal.light_content ? IM_COL32(198, 222, 245, 220) : pal.text_secondary;
+                const ImVec4 wbg = ImGui::ColorConvertU32ToFloat4(pal.bg_vis_canvas);
+                const float wf_lum = 0.299f * wbg.x + 0.587f * wbg.y + 0.114f * wbg.z;
+                const ImU32 wf_msg_col = (wf_lum < 0.35f && pal.light_content) ? IM_COL32(198, 222, 245, 220) : pal.text_secondary;
                 dl->AddText(ImVec2(wf_min.x + (wf_w - psz.x) * 0.5f, cy - psz.y * 0.5f),
                             wf_msg_col, placeholder);
             }

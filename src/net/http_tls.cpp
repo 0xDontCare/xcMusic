@@ -276,9 +276,28 @@ struct HttpsServer::Impl {
     HandlerFn           handler;
     std::thread         accept_thread;
 
-    std::mutex               workers_mtx;
-    std::vector<std::thread> worker_threads;
-    std::vector<intptr_t>    active_fds;
+    struct WorkerSlot {
+        std::thread       thread;
+        std::atomic<bool> finished{false};
+    };
+
+    std::mutex                               workers_mtx;
+    std::vector<std::unique_ptr<WorkerSlot>> worker_threads;
+    std::vector<intptr_t>                    active_fds;
+
+    void reap_finished_workers_locked() {
+        auto it = worker_threads.begin();
+        while (it != worker_threads.end()) {
+            if (*it && (*it)->finished.load(std::memory_order_acquire)) {
+                if ((*it)->thread.joinable()) {
+                    (*it)->thread.join();
+                }
+                it = worker_threads.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     ~Impl() {
         if (tls_inited) {
@@ -560,7 +579,9 @@ bool HttpsServer::start(const NodeIdentityMaterial& identity,
             NetSocket client_sock;
             std::string peer_ip;
             uint16_t peer_port = 0;
-            if (!tcp_accept(raw_impl->listener, 100, client_sock, peer_ip, peer_port)) {
+            if (!tcp_accept(raw_impl->listener, 500, client_sock, peer_ip, peer_port)) {
+                std::lock_guard<std::mutex> lk(raw_impl->workers_mtx);
+                raw_impl->reap_finished_workers_locked();
                 continue;
             }
             if (!running_.load()) {
@@ -569,24 +590,21 @@ bool HttpsServer::start(const NodeIdentityMaterial& identity,
             }
 
             std::lock_guard<std::mutex> lk(raw_impl->workers_mtx);
-            // Reap finished worker threads if pool grows
-            if (raw_impl->worker_threads.size() >= kMaxConcurrentClients * 2) {
-                std::vector<std::thread> alive;
-                for (auto& t : raw_impl->worker_threads) {
-                    if (t.joinable()) alive.push_back(std::move(t));
-                }
-                raw_impl->worker_threads = std::move(alive);
-            }
+            raw_impl->reap_finished_workers_locked();
             if (raw_impl->active_fds.size() >= kMaxConcurrentClients) {
                 client_sock.close();
                 continue;
             }
 
-            raw_impl->worker_threads.emplace_back(
-                [this, raw_impl, cs = std::move(client_sock),
+            auto slot = std::make_unique<Impl::WorkerSlot>();
+            Impl::WorkerSlot* slot_ptr = slot.get();
+            slot->thread = std::thread(
+                [this, raw_impl, slot_ptr, cs = std::move(client_sock),
                  ip = std::move(peer_ip), peer_port]() mutable {
                     raw_impl->handle_client(std::move(cs), std::move(ip), peer_port, running_);
+                    slot_ptr->finished.store(true, std::memory_order_release);
                 });
+            raw_impl->worker_threads.push_back(std::move(slot));
         }
     });
 
@@ -598,6 +616,7 @@ void HttpsServer::stop() {
     bound_port_.store(0);
     if (!impl_) return;
 
+    tcp_shutdown_both(impl_->listener.raw());
     impl_->listener.close();
     if (impl_->accept_thread.joinable()) {
         impl_->accept_thread.join();
@@ -611,14 +630,14 @@ void HttpsServer::stop() {
         }
     }
 
-    std::vector<std::thread> to_join;
+    std::vector<std::unique_ptr<Impl::WorkerSlot>> to_join;
     {
         std::lock_guard<std::mutex> lk(impl_->workers_mtx);
         to_join.swap(impl_->worker_threads);
     }
-    for (auto& t : to_join) {
-        if (t.joinable()) {
-            t.join();
+    for (auto& slot : to_join) {
+        if (slot && slot->thread.joinable()) {
+            slot->thread.join();
         }
     }
 

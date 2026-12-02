@@ -328,6 +328,7 @@ int run_suite_audio_dsp() {
         std::atomic<bool> error_detected{false};
         std::atomic<uint64_t> frames_consumed{0};
 
+        std::atomic<bool> flusher_done{false};
         // Producer thread: writes paired frames (L == seq, R == -seq) so any torn/corrupted read is caught immediately
         std::thread producer([&]() {
             ready_threads.fetch_add(1, std::memory_order_acq_rel);
@@ -358,6 +359,22 @@ int run_suite_audio_dsp() {
                 seq += static_cast<uint32_t>(pushed);
             }
             stop_flushing.store(true, std::memory_order_release);
+            // Wait for flusher to stop and any pending flush to drain, then push one guaranteed clean chunk
+            // so scheduler preemption under parallel ctest never leaves frames_consumed == 0.
+            while (!flusher_done.load(std::memory_order_acquire) ||
+                   xcm_spsc_is_flush_pending(&ring) ||
+                   xcm_spsc_available_write(&ring) < kChunk) {
+                if (error_detected.load(std::memory_order_acquire)) break;
+                std::this_thread::yield();
+            }
+            if (!error_detected.load(std::memory_order_acquire)) {
+                for (size_t i = 0; i < kChunk; ++i) {
+                    float v = static_cast<float>((seq + i) & 0xFFFFu);
+                    buf[2 * i]     =  v;
+                    buf[2 * i + 1] = -v;
+                }
+                xcm_spsc_push(&ring, buf, kChunk);
+            }
             done.store(true, std::memory_order_release);
         });
 
@@ -373,6 +390,7 @@ int run_suite_audio_dsp() {
                 ++flushes;
                 std::this_thread::sleep_for(std::chrono::microseconds(150));
             }
+            flusher_done.store(true, std::memory_order_release);
         });
 
         // Single consumer thread (simulates miniaudio RT callback calling xcm_spsc_pop)

@@ -314,18 +314,26 @@ bool LanMeshService::start_network_lifecycle(std::string* out_err) {
     return true;
 }
 
+void LanMeshService::wake_background_loop() noexcept {
+    bg_wake_cv_.notify_all();
+    const uint16_t port = bound_discovery_port_.load(std::memory_order_acquire);
+    if (port > 0 && udp_sock_.valid()) {
+        static constexpr char kWake[4] = {'W', 'A', 'K', 'E'};
+        udp_send_to(udp_sock_, "127.0.0.1", port, kWake, sizeof(kWake));
+    }
+}
+
 void LanMeshService::stop_network_lifecycle() {
     enabled_.store(false);
     bg_running_.store(false);
-    bg_wake_cv_.notify_all();
+    wake_background_loop();
 
-    udp_sock_.close();
-    bound_discovery_port_.store(0);
-
-    // Join background threads WITHOUT holding state_mtx_ so in-flight callbacks never deadlock
+    // Join background threads BEFORE closing udp_sock_ and WITHOUT holding state_mtx_
     if (bg_thread_.joinable()) {
         bg_thread_.join();
     }
+    udp_sock_.close();
+    bound_discovery_port_.store(0);
     {
         std::lock_guard<std::mutex> flk(firewall_thread_mtx_);
         if (firewall_op_thread_.joinable()) {
@@ -396,7 +404,7 @@ bool LanMeshService::set_display_name(const std::string& new_name) {
     bool ok = db_ ? db_->save_lan_node_config(cfg_) : true;
     if (enabled_.load()) {
         force_beacon_.store(true);
-        bg_wake_cv_.notify_all();
+        wake_background_loop();
     }
     return ok;
 }
@@ -446,12 +454,12 @@ size_t LanMeshService::local_shared_track_count() const {
 
 void LanMeshService::broadcast_discovery_beacon_now() {
     force_beacon_.store(true);
-    bg_wake_cv_.notify_all();
+    wake_background_loop();
 }
 
 void LanMeshService::trigger_immediate_heartbeat() {
     force_heartbeat_.store(true);
-    bg_wake_cv_.notify_all();
+    wake_background_loop();
 }
 
 LanFirewallStatus LanMeshService::get_firewall_status() const {
@@ -2032,7 +2040,7 @@ std::string LanMeshService::build_discovery_beacon_payload(bool is_reply, uint16
     return j.dump();
 }
 
-void LanMeshService::send_discovery_beacon() {
+void LanMeshService::send_discovery_beacon(bool refresh_multicast) {
     if (!udp_sock_.valid() || !enabled_.load()) return;
 
     uint16_t disc_port = 0;
@@ -2040,7 +2048,9 @@ void LanMeshService::send_discovery_beacon() {
     if (payload.empty() || disc_port == 0) return;
 
     if (enable_multicast_) {
-        udp_join_multicast_all_interfaces(udp_sock_, kLanMulticastGroup);
+        if (refresh_multicast) {
+            udp_join_multicast_all_interfaces(udp_sock_, kLanMulticastGroup);
+        }
         udp_send_multicast_all_interfaces(udp_sock_, kLanMulticastGroup, disc_port,
                                           payload.data(), payload.size());
     }
@@ -2058,6 +2068,16 @@ void LanMeshService::send_discovery_beacon() {
 void LanMeshService::process_discovery_packet(const std::string& payload,
                                               const std::string& sender_ip,
                                               uint16_t sender_port) {
+    if (payload.size() < 16 || payload.compare(0, 4, "WAKE") == 0) {
+        return;
+    }
+    // Fast-path skip our own looped-back multicast/broadcast beacons before full JSON parsing
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (!identity_.node_uuid.empty() && payload.find(identity_.node_uuid) != std::string::npos) {
+            return;
+        }
+    }
     JsonValue j;
     if (!JsonValue::parse(payload, j) || !j.is_object()) return;
     if (j.get_str("magic") != "XCM1") return;
@@ -2312,40 +2332,58 @@ void LanMeshService::poll_paired_peers_once() {
 }
 
 void LanMeshService::discovery_and_heartbeat_loop() {
-    int64_t last_beacon_ms    = 0;
-    int64_t last_heartbeat_ms = 0;
+    const int64_t start_ms        = now_steady_ms();
+    int64_t last_beacon_ms        = 0;
+    int64_t last_mcast_refresh_ms = start_ms;
+    int64_t fast_beacon_until_ms  = start_ms + 15000;
+    int64_t last_heartbeat_ms     = 0;
 
     while (bg_running_.load()) {
         const int64_t now_ms = now_steady_ms();
 
-        if (force_beacon_.exchange(false) || (now_ms - last_beacon_ms >= 3000)) {
-            send_discovery_beacon();
+        const bool manual_beacon = force_beacon_.exchange(false);
+        if (manual_beacon) {
+            fast_beacon_until_ms = now_ms + 15000;
+        }
+        const int64_t beacon_interval_ms = (now_ms < fast_beacon_until_ms) ? 3000 : 10000;
+        if (manual_beacon || last_beacon_ms == 0 || (now_ms - last_beacon_ms >= beacon_interval_ms)) {
+            const bool refresh_mcast = manual_beacon || (now_ms - last_mcast_refresh_ms >= 60000);
+            if (refresh_mcast) {
+                invalidate_local_ipv4_cache();
+                last_mcast_refresh_ms = now_ms;
+            }
+            send_discovery_beacon(refresh_mcast);
             last_beacon_ms = now_steady_ms();
         }
 
-        if (force_heartbeat_.exchange(false) || (now_ms - last_heartbeat_ms >= 5000)) {
+        const bool manual_hb = force_heartbeat_.exchange(false);
+        // Steady-state heartbeat every 15s reduces idle TLS 1.3 handshake CPU by 3x on legacy hardware,
+        // while manual triggers, discovery events, and stream failures still ping immediately.
+        if (manual_hb || last_heartbeat_ms == 0 || (now_ms - last_heartbeat_ms >= 15000)) {
             poll_paired_peers_once();
             last_heartbeat_ms = now_steady_ms();
         }
 
-        // Drain incoming UDP beacons with short non-blocking/100ms poll so shutdown is instant
+        if (!bg_running_.load()) break;
+
+        // Sleep up to 1000 ms in kernel poll (1 wakeup/sec idle); wake_background_loop() wakes in < 1 ms
         if (udp_sock_.valid()) {
             char buf[2048];
             std::string sender_ip;
             uint16_t sender_port = 0;
-            int n = udp_recv_from(udp_sock_, 100, buf, sizeof(buf), sender_ip, sender_port);
+            int n = udp_recv_from(udp_sock_, 1000, buf, sizeof(buf), sender_ip, sender_port);
             while (n > 0 && bg_running_.load()) {
                 process_discovery_packet(std::string(buf, static_cast<size_t>(n)), sender_ip, sender_port);
                 n = udp_recv_from(udp_sock_, 0, buf, sizeof(buf), sender_ip, sender_port);
             }
         } else {
             std::unique_lock<std::mutex> ulk(bg_wake_mtx_);
-            bg_wake_cv_.wait_for(ulk, std::chrono::milliseconds(100));
+            bg_wake_cv_.wait_for(ulk, std::chrono::milliseconds(500));
         }
 
-        // Prune stale unpaired discovery entries (> 15 seconds without beacon)
+        // Prune stale unpaired discovery entries (> 30 seconds without beacon)
         {
-            const int64_t cutoff = now_unix_sec() - 15;
+            const int64_t cutoff = now_unix_sec() - 30;
             std::lock_guard<std::mutex> lk(state_mtx_);
             discovered_.erase(std::remove_if(discovered_.begin(), discovered_.end(),
                                              [cutoff](const DiscoveredLanPeer& d) {

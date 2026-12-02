@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -292,7 +293,8 @@ void MirIndexer::resample_stereo_to_44k1(const float* src_lr,
 }
 
 uint8_t MirIndexer::classify_krumhansl_camelot_key(const float chroma[12],
-                                                   float* out_major_minor_margin) {
+                                                   float* out_major_minor_margin,
+                                                   float major_minor_bias) {
     if (out_major_minor_margin) {
         *out_major_minor_margin = 0.0f;
     }
@@ -318,6 +320,7 @@ uint8_t MirIndexer::classify_krumhansl_camelot_key(const float chroma[12],
         centered[p] *= inv_norm;
     }
 
+    const float clamped_bias = std::clamp(major_minor_bias, -0.15f, 0.15f);
     uint8_t best_camelot    = 7;
     float   best_corr       = -2.0f;
     float   best_minor_corr = -2.0f;
@@ -327,13 +330,14 @@ uint8_t MirIndexer::classify_krumhansl_camelot_key(const float chroma[12],
         for (int p = 0; p < 12; ++p) {
             corr += centered[p] * tables.camelot_profiles[ck][p];
         }
+        const float adj_corr = corr + ((ck >= 12) ? (0.5f * clamped_bias) : (-0.5f * clamped_bias));
         if (ck < 12) {
-            if (corr > best_minor_corr) best_minor_corr = corr;
+            if (adj_corr > best_minor_corr) best_minor_corr = adj_corr;
         } else {
-            if (corr > best_major_corr) best_major_corr = corr;
+            if (adj_corr > best_major_corr) best_major_corr = adj_corr;
         }
-        if (corr > best_corr) {
-            best_corr    = corr;
+        if (adj_corr > best_corr) {
+            best_corr    = adj_corr;
             best_camelot = ck;
         }
     }
@@ -343,11 +347,58 @@ uint8_t MirIndexer::classify_krumhansl_camelot_key(const float chroma[12],
     return best_camelot;
 }
 
+MirCalibrationContext MirIndexer::build_calibration_from_tracks(const std::vector<DbTrackRecord>& tracks) {
+    MirCalibrationContext cal{};
+    std::vector<float> log_bpms;
+    log_bpms.reserve(tracks.size());
+
+    for (const auto& t : tracks) {
+        if (t.tag_bpm >= 40.0f && t.tag_bpm <= 260.0f) {
+            log_bpms.push_back(std::log2(t.tag_bpm));
+        }
+    }
+
+    cal.bpm_ref_count = log_bpms.size();
+    if (log_bpms.size() >= 3) {
+        std::sort(log_bpms.begin(), log_bpms.end());
+        const size_t n = log_bpms.size();
+        const float med_log = log_bpms[n / 2];
+        const float q1_log  = log_bpms[n / 4];
+        const float q3_log  = log_bpms[(3 * n) / 4];
+        const float med_bpm = std::pow(2.0f, med_log);
+
+        // Smoothly blend library tagged-BPM median with neutral 136 BPM prior so small subsets don't overfit
+        const float blend = std::min(1.0f, static_cast<float>(n) / 10.0f);
+        cal.bpm_prior_center_bpm = std::clamp(
+            (1.0f - blend) * 136.0f + blend * med_bpm, 68.0f, 185.0f);
+        const float iqr_oct = std::max(0.18f, (q3_log - q1_log) * 0.75f);
+        cal.bpm_prior_sigma_oct = std::clamp((1.0f - blend) * 0.70f + blend * std::max(0.35f, iqr_oct), 0.35f, 0.85f);
+
+        // Center the 1-octave fold window cleanly around the calibrated tempo center
+        const float fold_center = cal.bpm_prior_center_bpm;
+        cal.bpm_fold_min = std::clamp(fold_center * 0.68f, 64.0f, 96.0f);
+        cal.bpm_fold_max = std::clamp(cal.bpm_fold_min * 2.0f, 128.0f, 192.0f);
+    }
+    return cal;
+}
+
 bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
                                          const float* stereo_lr,
                                          size_t num_frames,
                                          MirTrackAnalysis& out_analysis,
                                          float bpm_hint) {
+    MirTagHints hints{};
+    hints.bpm_hint = bpm_hint;
+    return analyze_stereo_pcm_44k1(track_id, stereo_lr, num_frames, out_analysis, hints, nullptr, nullptr);
+}
+
+bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
+                                         const float* stereo_lr,
+                                         size_t num_frames,
+                                         MirTrackAnalysis& out_analysis,
+                                         const MirTagHints& hints,
+                                         const MirCalibrationContext* calibration,
+                                         MirCalibrationObservation* out_obs) {
     out_analysis = MirTrackAnalysis{};
     out_analysis.track_id = track_id;
 
@@ -368,7 +419,10 @@ bool MirIndexer::analyze_stereo_pcm_44k1(uint64_t track_id,
         global_rms_accum += static_cast<double>(l * l + r * r) * 0.5;
     }
 
-    return analyze_mid_side_pcm_44k1(track_id, mid_pcm, side_pcm, global_rms_accum, out_analysis, bpm_hint);
+    MirCalibrationContext default_cal{};
+    const MirCalibrationContext& eff_cal = calibration ? *calibration : default_cal;
+    return analyze_mid_side_pcm_44k1(track_id, mid_pcm, side_pcm, global_rms_accum,
+                                     out_analysis, hints, eff_cal, out_obs);
 }
 
 bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
@@ -376,9 +430,12 @@ bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
                                            std::vector<float>& side_pcm,
                                            double global_rms_accum,
                                            MirTrackAnalysis& out_analysis,
-                                           float bpm_hint) {
+                                           const MirTagHints& hints,
+                                           const MirCalibrationContext& calibration,
+                                           MirCalibrationObservation* out_obs) {
     out_analysis = MirTrackAnalysis{};
     out_analysis.track_id = track_id;
+    if (out_obs) *out_obs = MirCalibrationObservation{};
 
     const size_t num_frames = std::min(mid_pcm.size(), side_pcm.size());
     if (num_frames < static_cast<size_t>(kStftSize)) {
@@ -400,9 +457,18 @@ bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
     }
 
     const float raw_rms = static_cast<float>(std::sqrt(global_rms_accum / static_cast<double>(num_frames)));
-    // Map raw RMS to normalized [0.0, 1.0] global_energy (-36 dBFS -> 0.0, -4 dBFS -> 1.0)
+    // Map raw RMS (or authoritative ReplayGain 2.0 integrated LUFS = -18.0 - track_gain_db) to [0.05, 1.0]
     const float rms_db = 20.0f * std::log10(std::max(1e-5f, raw_rms));
-    out_analysis.global_energy = std::clamp((rms_db + 36.0f) / 32.0f, 0.05f, 1.0f);
+    float calibrated_db = rms_db + calibration.rms_to_lufs_offset_db;
+    if (hints.has_replaygain_db && std::isfinite(hints.replaygain_track_db)) {
+        const float lufs_db = -18.0f - hints.replaygain_track_db;
+        calibrated_db = 0.80f * lufs_db + 0.20f * rms_db;
+        if (out_obs) {
+            out_obs->has_lufs_obs      = true;
+            out_obs->lufs_minus_rms_db = std::clamp(lufs_db - rms_db, -8.0f, 8.0f);
+        }
+    }
+    out_analysis.global_energy = std::clamp((calibrated_db + 36.0f) / 32.0f, 0.05f, 1.0f);
 
     // Per-STFT-frame features
     std::vector<float> odf(num_stft_frames, 0.0f);
@@ -617,10 +683,33 @@ bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
 
     // -------------------------------------------------------------------------
     // 4.4 Global Harmonic Key Detection (Krumhansl-Kessler 24-Key Profiles)
-    //     + Major-vs-Minor correlation margin for continuous valence estimation
+    //     + Authoritative Key Tag Precedence & Library Calibration Residual
     // -------------------------------------------------------------------------
     float major_minor_margin = 0.0f;
-    out_analysis.camelot_key = classify_krumhansl_camelot_key(global_chroma_accum.data(), &major_minor_margin);
+    const bool has_authoritative_key = (hints.key_hint >= 0 && hints.key_hint < 24);
+    if (has_authoritative_key) {
+        float unbiased_margin = 0.0f;
+        (void)classify_krumhansl_camelot_key(global_chroma_accum.data(), &unbiased_margin, 0.0f);
+        const bool tagged_major = (hints.key_hint >= 12);
+        if (out_obs) {
+            // Only record mode calibration residual when Krumhansl disagreed with or was weak on the tagged mode
+            out_obs->has_key_obs = true;
+            if (tagged_major && unbiased_margin < 0.06f) {
+                out_obs->key_major_minor_resid = std::clamp(0.06f - unbiased_margin, 0.0f, 0.25f);
+            } else if (!tagged_major && unbiased_margin > -0.06f) {
+                out_obs->key_major_minor_resid = std::clamp(-0.06f - unbiased_margin, -0.25f, 0.0f);
+            } else {
+                out_obs->key_major_minor_resid = 0.0f;
+            }
+        }
+        out_analysis.camelot_key = static_cast<uint8_t>(hints.key_hint);
+        major_minor_margin = tagged_major
+                                 ? std::max(unbiased_margin, 0.12f)
+                                 : std::min(unbiased_margin, -0.12f);
+    } else {
+        out_analysis.camelot_key = classify_krumhansl_camelot_key(
+            global_chroma_accum.data(), &major_minor_margin, calibration.major_minor_bias);
+    }
 
     // -------------------------------------------------------------------------
     // 4.1.2 ODF Local Mean Normalization & 4/4 Metrical Comb Tempo Estimator
@@ -703,13 +792,14 @@ bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
 
     int   best_tau   = 43; // ~120 BPM fallback
     float best_score = -1.0f;
+    const float prior_center = std::clamp(calibration.bpm_prior_center_bpm, 64.0f, 192.0f);
+    const float prior_sigma  = std::clamp(calibration.bpm_prior_sigma_oct, 0.30f, 0.90f);
     for (int tau = tau_min; tau <= tau_max; ++tau) {
         float s = eval_comb_score(tau);
-        // Broad log-tempo perceptual prior centered at 136 BPM so both 120-135 house/rock
-        // and 150-168 eurobeat/metal compete fairly without biasing to 100-112 BPM subharmonics
+        // Broad log-tempo perceptual prior (136 BPM default; calibrated from tagged library tracks when present)
         float bpm_cand = static_cast<float>((60.0 * kFrameRateHz) / static_cast<double>(tau));
-        float log_diff = std::log2(bpm_cand / 136.0f);
-        float prior    = std::exp(-0.5f * (log_diff / 0.70f) * (log_diff / 0.70f));
+        float log_diff = std::log2(bpm_cand / prior_center);
+        float prior    = std::exp(-0.5f * (log_diff / prior_sigma) * (log_diff / prior_sigma));
         float weighted = s * (0.85f + 0.15f * prior);
         if (weighted > best_score) {
             best_score = weighted;
@@ -759,9 +849,11 @@ bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
     }
 
     float estimated_bpm = static_cast<float>((60.0 * kFrameRateHz) / refined_tau);
-    // Fold octave ambiguities into primary range [88, 176] BPM
-    while (estimated_bpm < 88.0f)  estimated_bpm *= 2.0f;
-    while (estimated_bpm > 176.0f) estimated_bpm *= 0.5f;
+    const float fold_min = std::clamp(calibration.bpm_fold_min, 60.0f, 100.0f);
+    const float fold_max = std::clamp(calibration.bpm_fold_max, fold_min * 1.9f, 200.0f);
+    // Fold octave ambiguities into calibrated primary range ([88, 176] BPM default)
+    while (estimated_bpm < fold_min) estimated_bpm *= 2.0f;
+    while (estimated_bpm > fold_max) estimated_bpm *= 0.5f;
 
     // High-Precision Long-Lag Multi-Bar Comb Refinement (m in {1, 2, 4, 8, 16, 32} beats):
     // Eliminates the +/- 0.25 BPM coarse STFT lag quantization error that causes beats
@@ -787,8 +879,8 @@ bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
 
         float best_fine_bpm   = estimated_bpm;
         float best_fine_score = -1.0f;
-        const float lo_bpm = std::max(88.0f, estimated_bpm - 1.8f);
-        const float hi_bpm = std::min(176.0f, estimated_bpm + 1.8f);
+        const float lo_bpm = std::max(fold_min, estimated_bpm - 1.8f);
+        const float hi_bpm = std::min(fold_max, estimated_bpm + 1.8f);
         static constexpr int   kCombMults[6]   = {1, 2, 4, 8, 16, 32};
         static constexpr float kCombWeights[6] = {1.00f, 0.70f, 0.85f, 0.80f, 0.75f, 0.70f};
 
@@ -814,8 +906,8 @@ bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
 
     // If the file carries an authoritative BPM tag (tag_bpm), calibrate MIR tempo directly to it
     // so the beat tracker and downbeat alignment lock tightly onto the known tempo!
-    if (bpm_hint >= 40.0f && bpm_hint <= 260.0f) {
-        estimated_bpm = bpm_hint;
+    if (hints.bpm_hint >= 40.0f && hints.bpm_hint <= 260.0f) {
+        estimated_bpm = hints.bpm_hint;
     }
 
     out_analysis.nominal_bpm = std::round(estimated_bpm * 10.0f) / 10.0f;
@@ -1248,8 +1340,10 @@ bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
             cue.mfcc_mean[m] *= inv_span;
         }
 
-        // 4.4 Phrase-level Krumhansl-Kessler Camelot key
-        cue.camelot_key = classify_krumhansl_camelot_key(phrase_chroma.data());
+        // 4.4 Phrase-level Krumhansl-Kessler Camelot key (anchored to authoritative tag key when present)
+        cue.camelot_key = has_authoritative_key
+                              ? static_cast<uint8_t>(hints.key_hint)
+                              : classify_krumhansl_camelot_key(phrase_chroma.data(), nullptr, calibration.major_minor_bias);
 
         // 4.2.4 Structural section classification:
         // First 18% -> SEC_INTRO (primary In-Cues)
@@ -1435,7 +1529,7 @@ bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
     //   Valence (Passionate <-> Joyful): Krumhansl major-minor margin, brightness, spectral contrast, tempo
     // -------------------------------------------------------------------------
     {
-        const float eff_bpm = (bpm_hint > 0.0f) ? bpm_hint : out_analysis.nominal_bpm;
+        const float eff_bpm = (hints.bpm_hint > 0.0f) ? hints.bpm_hint : out_analysis.nominal_bpm;
         const float f_loudness = std::clamp(out_analysis.global_energy, 0.0f, 1.0f);
         const float f_tempo    = std::clamp((eff_bpm - 65.0f) / 105.0f, 0.0f, 1.0f);
 
@@ -1464,12 +1558,41 @@ bool MirIndexer::analyze_mid_side_pcm_44k1(uint64_t track_id,
 
         const float f_mode_margin = std::clamp(0.5f + 0.5f * std::tanh(major_minor_margin * 3.5f), 0.0f, 1.0f);
 
-        out_analysis.arousal = std::clamp(
-            0.32f * f_loudness + 0.26f * f_tempo + 0.24f * f_onset + 0.18f * f_centroid,
-            0.0f, 1.0f);
-        out_analysis.valence = std::clamp(
-            0.45f * f_mode_margin + 0.25f * f_centroid + 0.20f * f_contrast + 0.10f * f_tempo,
-            0.0f, 1.0f);
+        float arousal = 0.32f * f_loudness + 0.26f * f_tempo + 0.24f * f_onset + 0.18f * f_centroid;
+        float valence = 0.45f * f_mode_margin + 0.25f * f_centroid + 0.20f * f_contrast + 0.10f * f_tempo;
+
+        // Gentle continuous nudge from standard MOOD / TMOO tag when present (no discrete bucketing)
+        if (!hints.mood_tag.empty()) {
+            std::string ml;
+            ml.reserve(hints.mood_tag.size());
+            for (char c : hints.mood_tag) {
+                ml.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            }
+            if (ml.find("calm") != std::string::npos || ml.find("chill") != std::string::npos ||
+                ml.find("ambient") != std::string::npos || ml.find("relax") != std::string::npos ||
+                ml.find("peace") != std::string::npos || ml.find("soft") != std::string::npos) {
+                arousal -= 0.12f;
+            }
+            if (ml.find("energ") != std::string::npos || ml.find("intens") != std::string::npos ||
+                ml.find("aggress") != std::string::npos || ml.find("excit") != std::string::npos ||
+                ml.find("driv") != std::string::npos || ml.find("party") != std::string::npos) {
+                arousal += 0.12f;
+            }
+            if (ml.find("happy") != std::string::npos || ml.find("joy") != std::string::npos ||
+                ml.find("upbeat") != std::string::npos || ml.find("cheer") != std::string::npos ||
+                ml.find("bright") != std::string::npos || ml.find("euphor") != std::string::npos) {
+                valence += 0.12f;
+            }
+            if (ml.find("sad") != std::string::npos || ml.find("melanch") != std::string::npos ||
+                ml.find("dark") != std::string::npos || ml.find("brood") != std::string::npos ||
+                ml.find("passion") != std::string::npos || ml.find("dramat") != std::string::npos ||
+                ml.find("angry") != std::string::npos) {
+                valence -= 0.12f;
+            }
+        }
+
+        out_analysis.arousal = std::clamp(arousal, 0.0f, 1.0f);
+        out_analysis.valence = std::clamp(valence, 0.0f, 1.0f);
     }
 
     out_analysis.mir_version = kCurrentMirVersion;
@@ -1482,6 +1605,18 @@ bool MirIndexer::analyze_single_file(uint64_t track_id,
                                      MirTrackAnalysis& out_analysis,
                                      double* out_audio_duration_sec,
                                      float bpm_hint) {
+    MirTagHints hints{};
+    hints.bpm_hint = bpm_hint;
+    return analyze_single_file(track_id, filepath, out_analysis, hints, nullptr, out_audio_duration_sec, nullptr);
+}
+
+bool MirIndexer::analyze_single_file(uint64_t track_id,
+                                     const std::string& filepath,
+                                     MirTrackAnalysis& out_analysis,
+                                     const MirTagHints& hints,
+                                     const MirCalibrationContext* calibration,
+                                     double* out_audio_duration_sec,
+                                     MirCalibrationObservation* out_obs) {
     TrackDecoder decoder;
     if (!decoder.open(filepath, kSampleRate)) {
         out_analysis = MirTrackAnalysis{};
@@ -1587,7 +1722,10 @@ bool MirIndexer::analyze_single_file(uint64_t track_id,
         *out_audio_duration_sec = static_cast<double>(num_frames) / static_cast<double>(kSampleRate);
     }
 
-    return analyze_mid_side_pcm_44k1(track_id, mid_pcm, side_pcm, global_rms_accum, out_analysis, bpm_hint);
+    MirCalibrationContext default_cal{};
+    const MirCalibrationContext& eff_cal = calibration ? *calibration : default_cal;
+    return analyze_mid_side_pcm_44k1(track_id, mid_pcm, side_pcm, global_rms_accum,
+                                     out_analysis, hints, eff_cal, out_obs);
 }
 
 size_t MirIndexer::run_indexing_batch(DatabaseManager& db, const std::vector<DbTrackRecord>& pending) {
@@ -1604,57 +1742,124 @@ size_t MirIndexer::run_indexing_batch(DatabaseManager& db, const std::vector<DbT
 
     const auto t_start = std::chrono::steady_clock::now();
 
+    // Build initial BPM calibration priors across the entire tracked library (deterministic Zero-ML)
+    MirCalibrationContext cal = build_calibration_from_tracks(db.load_all_tracks());
+
+    // Partition pending tracks into:
+    //   Pass A (Reference tracks carrying authoritative Key or ReplayGain tags) -> analyzed first
+    //           so their deterministic Krumhansl mode & LUFS-vs-RMS residuals calibrate Pass B.
+    //   Pass B (Untagged / BPM-only tracks) -> analyzed using calibrated priors from Pass A + DB.
+    std::vector<const DbTrackRecord*> ref_tracks;
+    std::vector<const DbTrackRecord*> other_tracks;
+    ref_tracks.reserve(pending.size());
+    other_tracks.reserve(pending.size());
+    for (const auto& rec : pending) {
+        if ((rec.tag_camelot_key >= 0 && rec.tag_camelot_key < 24) || rec.has_track_gain) {
+            ref_tracks.push_back(&rec);
+        } else {
+            other_tracks.push_back(&rec);
+        }
+    }
+
     // Cap concurrent full-track STFT/SSM workers to 4 to bound peak transient RAM while preserving per-core throughput
     const unsigned int hw_threads = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
     const size_t num_workers = std::min<size_t>(hw_threads, pending.size());
 
-    std::atomic<size_t> next_idx{0};
     std::atomic<double> total_audio_sec{0.0};
     std::mutex batch_mutex;
     std::vector<MirTrackAnalysis> finished_batch;
     finished_batch.reserve(16);
     size_t total_persisted = 0;
 
-    auto worker_fn = [&]() {
-        while (!cancel_requested_.load(std::memory_order_acquire)) {
-            size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-            if (i >= pending.size()) break;
+    std::mutex obs_mutex;
+    std::vector<float> key_resids;
+    std::vector<float> lufs_offsets;
 
-            const auto& rec = pending[i];
-            MirTrackAnalysis ana;
-            double dur_sec = 0.0;
-            if (analyze_single_file(rec.track_id, rec.filepath, ana, &dur_sec, rec.tag_bpm)) {
-                double prev = total_audio_sec.load(std::memory_order_relaxed);
-                while (!total_audio_sec.compare_exchange_weak(prev, prev + dur_sec, std::memory_order_relaxed)) {}
+    auto run_pass = [&](const std::vector<const DbTrackRecord*>& pass_list,
+                        const MirCalibrationContext& pass_cal,
+                        bool collect_obs) {
+        if (pass_list.empty() || cancel_requested_.load(std::memory_order_acquire)) return;
+        std::atomic<size_t> next_idx{0};
+        const size_t pass_workers = std::min<size_t>(num_workers, pass_list.size());
 
-                std::vector<MirTrackAnalysis> to_flush;
-                {
-                    std::lock_guard<std::mutex> lock(batch_mutex);
-                    finished_batch.push_back(std::move(ana));
-                    total_persisted++;
-                    if (finished_batch.size() >= 8) {
-                        to_flush.swap(finished_batch);
+        auto worker_fn = [&]() {
+            while (!cancel_requested_.load(std::memory_order_acquire)) {
+                size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (i >= pass_list.size()) break;
+
+                const DbTrackRecord& rec = *pass_list[i];
+                MirTagHints hints{};
+                hints.bpm_hint            = rec.tag_bpm;
+                hints.key_hint            = rec.tag_camelot_key;
+                hints.has_replaygain_db   = rec.has_track_gain;
+                hints.replaygain_track_db = rec.track_gain_db;
+                hints.mood_tag            = rec.tag_mood;
+
+                MirTrackAnalysis ana;
+                MirCalibrationObservation obs;
+                double dur_sec = 0.0;
+                if (analyze_single_file(rec.track_id, rec.filepath, ana, hints, &pass_cal,
+                                        &dur_sec, collect_obs ? &obs : nullptr)) {
+                    double prev = total_audio_sec.load(std::memory_order_relaxed);
+                    while (!total_audio_sec.compare_exchange_weak(prev, prev + dur_sec, std::memory_order_relaxed)) {}
+
+                    if (collect_obs && (obs.has_key_obs || obs.has_lufs_obs)) {
+                        std::lock_guard<std::mutex> olk(obs_mutex);
+                        if (obs.has_key_obs)  key_resids.push_back(obs.key_major_minor_resid);
+                        if (obs.has_lufs_obs) lufs_offsets.push_back(obs.lufs_minus_rms_db);
                     }
+
+                    std::vector<MirTrackAnalysis> to_flush;
+                    {
+                        std::lock_guard<std::mutex> lock(batch_mutex);
+                        finished_batch.push_back(std::move(ana));
+                        total_persisted++;
+                        if (finished_batch.size() >= 8) {
+                            to_flush.swap(finished_batch);
+                        }
+                    }
+                    if (!to_flush.empty()) {
+                        db.save_mir_analysis_batch(to_flush);
+                    }
+                    completed_count_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    db.mark_mir_analysis_failed(rec.track_id);
+                    failed_count_.fetch_add(1, std::memory_order_relaxed);
                 }
-                if (!to_flush.empty()) {
-                    db.save_mir_analysis_batch(to_flush);
-                }
-                completed_count_.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                db.mark_mir_analysis_failed(rec.track_id);
-                failed_count_.fetch_add(1, std::memory_order_relaxed);
             }
+        };
+
+        std::vector<std::thread> pool;
+        pool.reserve(pass_workers);
+        for (size_t w = 0; w < pass_workers; ++w) {
+            pool.emplace_back(worker_fn);
+        }
+        for (auto& t : pool) {
+            if (t.joinable()) t.join();
         }
     };
 
-    std::vector<std::thread> pool;
-    pool.reserve(num_workers);
-    for (size_t w = 0; w < num_workers; ++w) {
-        pool.emplace_back(worker_fn);
+    // Pass A: Tagged reference tracks
+    run_pass(ref_tracks, cal, true);
+
+    // Fold Pass A observations into deterministic calibration priors for Pass B
+    if (!key_resids.empty()) {
+        const float sum = std::accumulate(key_resids.begin(), key_resids.end(), 0.0f);
+        const float mean_resid = sum / static_cast<float>(key_resids.size());
+        const float weight = std::min(1.0f, static_cast<float>(key_resids.size()) / 6.0f);
+        cal.major_minor_bias = std::clamp(mean_resid * weight, -0.12f, 0.12f);
+        cal.key_ref_count    = key_resids.size();
     }
-    for (auto& t : pool) {
-        if (t.joinable()) t.join();
+    if (!lufs_offsets.empty()) {
+        std::sort(lufs_offsets.begin(), lufs_offsets.end());
+        const float med_off = lufs_offsets[lufs_offsets.size() / 2];
+        const float weight  = std::min(1.0f, static_cast<float>(lufs_offsets.size()) / 4.0f);
+        cal.rms_to_lufs_offset_db = std::clamp(med_off * weight, -6.0f, 6.0f);
+        cal.loudness_ref_count    = lufs_offsets.size();
     }
+
+    // Pass B: Untagged tracks using calibrated priors
+    run_pass(other_tracks, cal, false);
 
     if (!finished_batch.empty()) {
         db.save_mir_analysis_batch(finished_batch);

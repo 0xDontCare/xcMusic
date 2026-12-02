@@ -54,8 +54,8 @@ void AppWindow::render_modals(const ThemePalette& pal) {
                         state_.set_watched_folder_share_on_lan(fpath, share_lan);
                     }
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Opt-in: When LAN Federation is enabled, only folders with\n"
-                                          "'Share on LAN' checked are exposed to paired LAN peers.");
+                        ImGui::SetTooltip("Opt-in: When Local Network Sharing is turned on, only folders\n"
+                                          "with 'Share on LAN' checked are shared with connected computers.");
                     }
 
                     ImGui::TableSetColumnIndex(2);
@@ -215,6 +215,7 @@ void AppWindow::render_modals(const ThemePalette& pal) {
             {"F3",                   "Switch Workspace to Visualizations"},
             {"F4",                   "Switch Workspace to Browser / File Info"},
             {"F5",                   "Trigger Background Library Rescan"},
+            {"Shift + F1",           "Open Local HTML User Manual in Default Browser"},
             {"Tab",                  "Collapse / Expand Right Docked Playlist Queue"},
             {"?",                    "Open this Keyboard Shortcuts Window"},
             {"Ctrl + Q",             "Quit xcMusic (even when Close [X] to Tray is enabled)"},

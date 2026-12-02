@@ -248,9 +248,17 @@ bool LibraryScanner::is_supported_audio_file(const std::string& filepath) {
 int LibraryScanner::parse_camelot_key_tag(const std::string& key_str) {
     if (key_str.empty()) return -1;
     std::string u;
-    for (char c : key_str) {
-        if (!std::isspace(static_cast<unsigned char>(c))) {
-            u.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+    for (size_t i = 0; i < key_str.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(key_str[i]);
+        // Normalize UTF-8 musical sharp (♯ = E2 99 AF) and flat (♭ = E2 99 AD)
+        if (ch == 0xE2 && i + 2 < key_str.size() &&
+            static_cast<unsigned char>(key_str[i + 1]) == 0x99) {
+            const unsigned char b2 = static_cast<unsigned char>(key_str[i + 2]);
+            if (b2 == 0xAF) { u.push_back('#'); i += 2; continue; }
+            if (b2 == 0xAD) { u.push_back('B'); i += 2; continue; }
+        }
+        if (!std::isspace(ch)) {
+            u.push_back(static_cast<char>(std::toupper(ch)));
         }
     }
     if (u.empty()) return -1;
@@ -268,6 +276,25 @@ int LibraryScanner::parse_camelot_key_tag(const std::string& key_str) {
             int num = std::atoi(u.substr(0, u.size() - 1).c_str());
             if (num >= 1 && num <= 12) {
                 return (u.back() == 'B' ? 12 : 0) + (num - 1);
+            }
+        }
+    }
+
+    // 1b. OpenKey notation (Traktor / Mixed In Key): "1m".."12m" (minor), "1d".."12d" (major)
+    // OpenKey 1m = Am (8A = 7), 1d = C (8B = 19) => camelot_0based = (openkey_num - 1 + 7) % 12
+    if (u.size() >= 2 && (u.back() == 'M' || u.back() == 'D')) {
+        bool all_digits = true;
+        for (size_t i = 0; i + 1 < u.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(u[i]))) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) {
+            int num = std::atoi(u.substr(0, u.size() - 1).c_str());
+            if (num >= 1 && num <= 12) {
+                const int cam_ring = (num - 1 + 7) % 12;
+                return (u.back() == 'D' ? 12 : 0) + cam_ring;
             }
         }
     }
@@ -432,14 +459,18 @@ bool LibraryScanner::scan_single_file(const std::string& filepath,
             }
         }
 
-        // Musical / Camelot Key tag
-        std::string key_str = first_prop_value(props, {"INITIALKEY", "KEY", "TKEY"});
+        // Musical / Camelot / OpenKey tag (authoritative over MIR key classification)
+        std::string key_str = first_prop_value(props, {"INITIALKEY", "KEY", "TKEY", "TXXX:INITIALKEY", "TXXX:KEY"});
         if (!key_str.empty()) {
             int ck = parse_camelot_key_tag(key_str);
             if (ck >= 0 && ck < 24) {
-                out_rec.camelot_key = static_cast<uint8_t>(ck);
+                out_rec.tag_camelot_key = ck;
+                out_rec.camelot_key     = static_cast<uint8_t>(ck);
             }
         }
+
+        // Standard Mood tag (optional continuous calibration hint for Music Squares)
+        out_rec.tag_mood = first_prop_value(props, {"MOOD", "TMOO", "TXXX:MOOD"});
 
         // ReplayGain Track / Album Gains (standard dB tags + RFC 7845 Opus R128 Q7.8 fallback)
         std::string rg_trk = first_prop_value(props, {"REPLAYGAIN_TRACK_GAIN", "TXXX:REPLAYGAIN_TRACK_GAIN"});

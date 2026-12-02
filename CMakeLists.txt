@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(xcMusic
-    VERSION 1.1.0
+    VERSION 1.1.1
     DESCRIPTION "High-density cross-platform (Linux/Wayland & Windows 7+) music player with Classical DSP AutoDJ Engine"
     LANGUAGES C CXX
 )
@@ -363,6 +363,11 @@ endif()
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE.md"
     DESTINATION .
 )
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/manual.html")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/manual.html"
+        DESTINATION .
+    )
+endif()
 if(NOT WIN32)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcMusic.desktop")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcMusic.desktop"

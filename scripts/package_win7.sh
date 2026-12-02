@@ -16,7 +16,7 @@ if [ -z "${VERSION_STR}" ]; then
 fi
 
 PKG_NAME="xcMusic-${VERSION_STR}-win7-x64"
-BUILD_REL_DIR="${PROJECT_ROOT}/build-win64-release"
+BUILD_REL_DIR="${PROJECT_ROOT}/build/win64-release"
 DIST_DIR="${PROJECT_ROOT}/dist"
 WORK_TMP="$(mktemp -d /tmp/xcmusic_pkg_win7_XXXXXX)"
 STAGE_ROOT="${WORK_TMP}/${PKG_NAME}"
@@ -142,6 +142,8 @@ if len(themes) < 5:
     raise SystemExit(f"[FAIL] Expected >= 5 bundled themes, found {len(themes)}")
 if not os.path.isfile(os.path.join(stage_dir, "LICENSE.md")):
     raise SystemExit("[FAIL] Missing LICENSE.md in package")
+if not os.path.isfile(os.path.join(stage_dir, "manual.html")):
+    raise SystemExit("[FAIL] Missing manual.html in package")
 if not os.path.isfile(os.path.join(stage_dir, "assets", "icons", "xcmusic.ico")):
     raise SystemExit("[FAIL] Missing assets/icons/xcmusic.ico in package")
 

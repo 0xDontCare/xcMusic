@@ -68,6 +68,7 @@ private:
     void open_add_folder_dialog();
     void open_change_path_browse_dialog();
     void open_user_themes_folder();
+    void open_user_manual();
     void drain_pending_dialogs();
     void explore_item_folder(const std::string& filepath);
 

@@ -810,7 +810,22 @@ ImU32 spectrogram_heatmap_color(float norm_val, const ThemePalette& pal) noexcep
         return lerp_col(IM_COL32(248, 198, 42, 255), IM_COL32(255, 86, 60, 255), (v - 0.85f) / 0.15f);
     }
 
-    // Perceptual studio spectrogram thermal/cyan-amber ramp
+    // Light-canvas studio spectrogram ramp (silence matches light bg_vis_canvas instead of black)
+    const ImVec4 bgv = ImGui::ColorConvertU32ToFloat4(pal.bg_vis_canvas);
+    const float bg_lum = 0.299f * bgv.x + 0.587f * bgv.y + 0.114f * bgv.z;
+    if (bg_lum > 0.55f) {
+        const ImU32 floor_col = IM_COL32(
+            static_cast<int>(std::round(bgv.x * 255.0f)),
+            static_cast<int>(std::round(bgv.y * 255.0f)),
+            static_cast<int>(std::round(bgv.z * 255.0f)), 255);
+        if (v < 0.22f) return lerp_col(floor_col,                  IM_COL32(168, 212, 242, 255), v / 0.22f);
+        if (v < 0.48f) return lerp_col(IM_COL32(168, 212, 242, 255), IM_COL32(38,  132, 212, 255), (v - 0.22f) / 0.26f);
+        if (v < 0.74f) return lerp_col(IM_COL32(38,  132, 212, 255), IM_COL32(28,  168, 128, 255), (v - 0.48f) / 0.26f);
+        if (v < 0.90f) return lerp_col(IM_COL32(28,  168, 128, 255), IM_COL32(228, 134, 24,  255), (v - 0.74f) / 0.16f);
+        return lerp_col(IM_COL32(228, 134, 24, 255), IM_COL32(198, 28, 36, 255), (v - 0.90f) / 0.10f);
+    }
+
+    // Dark-canvas perceptual studio spectrogram thermal/cyan-amber ramp
     if (v < 0.20f) return lerp_col(IM_COL32(10, 14, 24, 255),  IM_COL32(24, 48, 112, 255),  v / 0.20f);
     if (v < 0.48f) return lerp_col(IM_COL32(24, 48, 112, 255), IM_COL32(28, 172, 214, 255), (v - 0.20f) / 0.28f);
     if (v < 0.74f) return lerp_col(IM_COL32(28, 172, 214, 255),IM_COL32(98, 232, 152, 255), (v - 0.48f) / 0.26f);
@@ -1237,6 +1252,10 @@ void draw_studio_vu_peak_phase(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_ma
                     kDbTickLbl[t]);
     }
 
+    const ImVec4 vu_bg = ImGui::ColorConvertU32ToFloat4(pal.bg_vis_canvas);
+    const float vu_bg_lum = 0.299f * vu_bg.x + 0.587f * vu_bg.y + 0.114f * vu_bg.z;
+    const ImU32 meter_trough_col = (vu_bg_lum > 0.55f) ? pal.bg_content_alt : pal.bg_main;
+
     auto draw_segmented_meter = [&](const char* ch_lbl, float rms_lin, float peak_lin, float hold_lin, float y0) {
         const float rms_db  = linear_to_db(rms_lin);
         const float peak_db = linear_to_db(peak_lin);
@@ -1246,7 +1265,7 @@ void draw_studio_vu_peak_phase(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_ma
         const float hold_n  = db_to_meter_norm(hold_db);
 
         dl->AddText(ImVec2(x0, y0 + (bar_h - ImGui::GetFontSize()) * 0.5f), pal.text_primary, ch_lbl);
-        dl->AddRectFilled(ImVec2(bar_x0, y0), ImVec2(bar_x1, y0 + bar_h), pal.bg_main, 2.0f * s);
+        dl->AddRectFilled(ImVec2(bar_x0, y0), ImVec2(bar_x1, y0 + bar_h), meter_trough_col, 2.0f * s);
         dl->AddRect(ImVec2(bar_x0, y0), ImVec2(bar_x1, y0 + bar_h), pal.border_subtle, 2.0f * s);
 
         constexpr int kSegs = 48;
@@ -1310,7 +1329,7 @@ void draw_studio_vu_peak_phase(ImDrawList* dl, ImVec2 inner_min, ImVec2 inner_ma
     dl->AddText(ImVec2(bar_x1 - pv_sz.x, ph_hdr_y),
                 (state.vu_phase_corr < 0.0f) ? IM_COL32(248, 86, 72, 255) : pal.accent_secondary, ph_val);
 
-    dl->AddRectFilled(ImVec2(bar_x0, ph_bar_y), ImVec2(bar_x1, ph_bar_y + ph_bar_h), pal.bg_main, 2.0f * s);
+    dl->AddRectFilled(ImVec2(bar_x0, ph_bar_y), ImVec2(bar_x1, ph_bar_y + ph_bar_h), meter_trough_col, 2.0f * s);
     const float mid_x = (bar_x0 + bar_x1) * 0.5f;
     // Left half (-1..0) subtle red warning tint, Right half (0..+1) subtle emerald tint
     dl->AddRectFilled(ImVec2(bar_x0 + 1.0f, ph_bar_y + 1.0f), ImVec2(mid_x, ph_bar_y + ph_bar_h - 1.0f),

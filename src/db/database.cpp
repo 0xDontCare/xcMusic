@@ -133,6 +133,16 @@ void hydrate_track_row_from_stmt(sqlite3_stmt* stmt, DbTrackRecord& r) {
     r.arousal         = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 53), 0.0, 1.0));
     r.valence         = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 54), 0.0, 1.0));
     r.audio_hash      = static_cast<uint64_t>(sqlite3_column_int64(stmt, 55));
+    {
+        const int raw_tk = sqlite3_column_int(stmt, 56);
+        r.tag_camelot_key = (raw_tk >= 0 && raw_tk < 24) ? raw_tk : -1;
+    }
+    r.tag_mood        = safe_column_text(stmt, 57);
+    if (mask & OVR_CAMELOT_KEY) {
+        r.tag_camelot_key = static_cast<int>(r.camelot_key);
+    } else if (r.tag_camelot_key >= 0 && r.tag_camelot_key < 24) {
+        r.camelot_key = static_cast<uint8_t>(r.tag_camelot_key);
+    }
     r.recording_key   = DatabaseManager::compute_recording_key(
         r.artist, r.album, r.disc_num, r.track_num, r.title);
 
@@ -174,7 +184,9 @@ static constexpr const char* kSelectTrackFullColumnsSql = R"SQL(
         COALESCE(a.mir_version, 0),
         COALESCE(a.arousal, 0.5),
         COALESCE(a.valence, 0.5),
-        COALESCE(t.audio_hash, 0)
+        COALESCE(t.audio_hash, 0),
+        COALESCE(t.tag_camelot_key, -1),
+        COALESCE(t.tag_mood, '')
     FROM tracks t
     LEFT JOIN autodj_analysis a ON a.track_id = t.track_id
     LEFT JOIN track_metadata_overrides o ON o.track_id = t.track_id
@@ -259,6 +271,8 @@ bool DatabaseManager::open(const std::string& db_path) {
         sqlite3_close(db_);
         db_ = nullptr;
     }
+    shared_track_count_valid_  = false;
+    cached_shared_track_count_ = 0;
 
     int rc = sqlite3_open(db_path.c_str(), &db_);
     if (rc != SQLITE_OK) {
@@ -297,6 +311,8 @@ void DatabaseManager::close() {
         sqlite3_close(db_);
         db_ = nullptr;
     }
+    shared_track_count_valid_  = false;
+    cached_shared_track_count_ = 0;
 }
 
 bool DatabaseManager::execute_sql_unlocked(const char* sql) {
@@ -350,6 +366,8 @@ bool DatabaseManager::initialize_schema() {
             album_gain_db   REAL,
             track_gain_db   REAL,
             tag_bpm         REAL NOT NULL DEFAULT 0.0,
+            tag_camelot_key INTEGER NOT NULL DEFAULT -1,
+            tag_mood        TEXT NOT NULL DEFAULT '',
             date_added      INTEGER NOT NULL DEFAULT 0,
             last_updated_at INTEGER NOT NULL DEFAULT 0
         );
@@ -662,6 +680,10 @@ bool DatabaseManager::initialize_schema() {
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN tag_bpm REAL NOT NULL DEFAULT 0.0;",
                  nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN tag_camelot_key INTEGER NOT NULL DEFAULT -1;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN tag_mood TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN date_added INTEGER NOT NULL DEFAULT 0;",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN last_updated_at INTEGER NOT NULL DEFAULT 0;",
@@ -737,6 +759,7 @@ bool DatabaseManager::initialize_schema() {
 }
 
 int64_t DatabaseManager::bump_lan_catalog_revision_unlocked() {
+    shared_track_count_valid_ = false;
     if (!db_) return 1;
     sqlite3_exec(db_,
                  "INSERT INTO lan_node_config(id, catalog_revision) VALUES (1, 2) "
@@ -770,6 +793,7 @@ bool DatabaseManager::add_library_folder(const std::string& path) {
     sqlite3_bind_int64(stmt, 2, current_unix_time());
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
+    if (ok) shared_track_count_valid_ = false;
     return ok;
 }
 
@@ -930,6 +954,9 @@ bool DatabaseManager::set_library_folder_share_on_lan(const std::string& path, b
 size_t DatabaseManager::count_shared_local_tracks() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!db_) return 0;
+    if (shared_track_count_valid_) {
+        return cached_shared_track_count_;
+    }
 
     std::vector<std::string> shared_dirs;
     {
@@ -943,7 +970,11 @@ size_t DatabaseManager::count_shared_local_tracks() {
             sqlite3_finalize(f_stmt);
         }
     }
-    if (shared_dirs.empty()) return 0;
+    if (shared_dirs.empty()) {
+        cached_shared_track_count_ = 0;
+        shared_track_count_valid_  = true;
+        return 0;
+    }
 
     size_t count = 0;
     sqlite3_stmt* t_stmt = nullptr;
@@ -959,6 +990,8 @@ size_t DatabaseManager::count_shared_local_tracks() {
         }
         sqlite3_finalize(t_stmt);
     }
+    cached_shared_track_count_ = count;
+    shared_track_count_valid_  = true;
     return count;
 }
 
@@ -1038,6 +1071,9 @@ bool DatabaseManager::upsert_track_unlocked(const DbTrackRecord& rec,
                                  : compute_recording_key(rec.artist, rec.album, rec.disc_num, rec.track_num, rec.title);
     sqlite3_bind_int64(stmt_track,  29, static_cast<sqlite3_int64>(rec.audio_hash));
     sqlite3_bind_int64(stmt_track,  30, static_cast<sqlite3_int64>(rec_key));
+    const int tk = (rec.tag_camelot_key >= 0 && rec.tag_camelot_key < 24) ? rec.tag_camelot_key : -1;
+    sqlite3_bind_int(stmt_track,    31, tk);
+    sqlite3_bind_text(stmt_track,   32, rec.tag_mood.c_str(), -1, SQLITE_TRANSIENT);
 
     if (sqlite3_step(stmt_track) != SQLITE_DONE) {
         return false;
@@ -1074,14 +1110,14 @@ bool DatabaseManager::upsert_tracks_batch(const std::vector<DbTrackRecord>& reco
             album_artist, genre, composer, publisher, comment, codec_type,
             year, track_num, disc_num, duration_sec, bitrate_kbps, sample_rate, channels, rating,
             album_gain_db, track_gain_db, tag_bpm, date_added, last_updated_at,
-            audio_hash, recording_key
+            audio_hash, recording_key, tag_camelot_key, tag_mood
         ) VALUES (
             ?1, ?2, ?3, ?4,
             ?5, ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
             ?24, ?25, ?26, ?27, ?28,
-            ?29, ?30
+            ?29, ?30, ?31, ?32
         )
         ON CONFLICT(filepath) DO UPDATE SET
             mtime           = excluded.mtime,
@@ -1110,7 +1146,9 @@ bool DatabaseManager::upsert_tracks_batch(const std::vector<DbTrackRecord>& reco
             date_added      = CASE WHEN tracks.date_added > 0 THEN tracks.date_added ELSE excluded.date_added END,
             last_updated_at = excluded.last_updated_at,
             audio_hash      = CASE WHEN excluded.audio_hash != 0 THEN excluded.audio_hash ELSE tracks.audio_hash END,
-            recording_key   = excluded.recording_key;
+            recording_key   = excluded.recording_key,
+            tag_camelot_key = excluded.tag_camelot_key,
+            tag_mood        = excluded.tag_mood;
     )SQL";
 
     static constexpr const char* kUpsertMirSql = R"SQL(
@@ -1513,7 +1551,9 @@ bool DatabaseManager::update_track_after_file_write(const DbTrackRecord& updated
                 album_gain_db   = ?21,
                 track_gain_db   = ?22,
                 tag_bpm         = ?23,
-                last_updated_at = ?24
+                last_updated_at = ?24,
+                tag_camelot_key = ?26,
+                tag_mood        = ?27
             WHERE track_id = ?25;
         )SQL";
 
@@ -1553,6 +1593,11 @@ bool DatabaseManager::update_track_after_file_write(const DbTrackRecord& updated
         sqlite3_bind_double(stmt, 23, static_cast<double>(std::max(0.0f, updated_rec.tag_bpm)));
         sqlite3_bind_int64(stmt,  24, now);
         sqlite3_bind_int64(stmt,  25, static_cast<sqlite3_int64>(persisted_tid));
+        const int tk = (updated_rec.tag_camelot_key >= 0 && updated_rec.tag_camelot_key < 24)
+                           ? updated_rec.tag_camelot_key
+                           : -1;
+        sqlite3_bind_int(stmt,    26, tk);
+        sqlite3_bind_text(stmt,   27, updated_rec.tag_mood.c_str(), -1, SQLITE_TRANSIENT);
 
         bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
         sqlite3_finalize(stmt);

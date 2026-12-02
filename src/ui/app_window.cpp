@@ -33,6 +33,35 @@ void AppWindow::open_user_themes_folder() {
     state_.library_status_msg = "Opened themes folder: " + dir;
 }
 
+void AppWindow::open_user_manual() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path exe_dir = fs_from_utf8(executable_directory());
+    const fs::path candidates[] = {
+        exe_dir / "manual.html",
+        exe_dir / "docs" / "manual.html",
+        exe_dir.parent_path() / "docs" / "manual.html",
+        exe_dir.parent_path().parent_path() / "docs" / "manual.html",
+        fs_from_utf8("docs/manual.html"),
+        fs_from_utf8("manual.html")
+    };
+
+    for (const auto& cand : candidates) {
+        if (!cand.empty() && fs::is_regular_file(cand, ec)) {
+            fs::path canon = fs::weakly_canonical(cand, ec);
+            const std::string abs_path = (ec || canon.empty()) ? fs_to_utf8(cand) : fs_to_utf8(canon);
+#ifdef _WIN32
+            open_url_or_path_utf8(abs_path);
+#else
+            open_url_or_path_utf8(path_to_file_uri(abs_path));
+#endif
+            state_.library_status_msg = "Opened User Manual in default browser.";
+            return;
+        }
+    }
+    state_.library_status_msg = "User Manual (manual.html) not found alongside xcMusic.";
+}
+
 void AppWindow::drain_pending_dialogs() {
     std::vector<std::string> files;
     std::vector<std::string> dirs;
@@ -385,7 +414,11 @@ void AppWindow::handle_keyboard_shortcuts() {
         state_.show_manage_library_modal = true;
     }
     if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) {
-        state_.workspace_tab = WorkspaceTab::MediaLibrary;
+        if (io.KeyShift) {
+            open_user_manual();
+        } else {
+            state_.workspace_tab = WorkspaceTab::MediaLibrary;
+        }
     }
     if (ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
         state_.workspace_tab = WorkspaceTab::AutoDJ;

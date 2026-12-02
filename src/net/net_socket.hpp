@@ -60,7 +60,8 @@ private:
 
 bool ensure_network_initialized();
 std::string get_local_hostname();
-std::vector<LocalIpv4Interface> list_local_ipv4_interfaces();
+std::vector<LocalIpv4Interface> list_local_ipv4_interfaces(bool force_refresh = false);
+void invalidate_local_ipv4_cache() noexcept;
 bool parse_host_port(const std::string& input, uint16_t default_port,
                      std::string& out_host, uint16_t& out_port);
 

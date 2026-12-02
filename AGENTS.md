@@ -42,12 +42,14 @@ xcMusic/
 ├── docs/
 │   ├── ARCHITECTURE.md       # Threading model, SQLite WAL schema, DSP, UI & E2E system lifecycle
 │   ├── ROADMAP.md            # Phased milestones and verification checklist
-│   └── PROGRESS.md           # Session-by-session log and active task tracker
+│   ├── PROGRESS.md           # Session-by-session log and active task tracker
+│   └── manual.html           # Self-contained local HTML user manual (bundled in releases)
 ├── packaging/                # Linux desktop template + win7/ icon/manifest resource (.rc, .manifest)
 ├── scripts/
 │   ├── setup_deps.sh         # Installs Fedora -devel packages & fetches third_party libs
-│   ├── build.sh              # Configures CMake + Ninja and builds native Linux xcMusic (+ tests in Debug)
-│   ├── build_win7.sh         # Cross-compiles Windows 7 SP1 x64 xcMusic.exe (+ tests in Debug) via MinGW-w64
+│   ├── build.sh              # Builds Linux xcMusic (+ tests in Debug) under build/linux-{debug,release}/
+│   ├── build_win7.sh         # Cross-compiles Win7 x64 xcMusic.exe under build/win64-{debug,release}/
+│   ├── clean.sh              # Cleans build/ trees (--linux, --win64, --dist, --vm, --all)
 │   ├── package_linux.sh      # Builds & verifies self-contained dist/xcMusic-<ver>-linux-x86_64.tar.gz
 │   ├── package_win7.sh       # Builds & verifies self-contained dist/xcMusic-<ver>-win7-x64.zip
 │   └── win7_vm_run.py        # Submits automated CLI/GUI/screenshot jobs to the Windows 7 SP1 QEMU VM
@@ -85,18 +87,20 @@ xcMusic/
   ```bash
   ./scripts/setup_deps.sh
   ```
-- **Build project (Debug by default with `XCMUSIC_BUILD_TESTS=ON`, exports `compile_commands.json`)**:
+- **Build project (Debug by default with `XCMUSIC_BUILD_TESTS=ON`, unified under `build/<target>/`)**:
   ```bash
   ./scripts/build.sh
   # Or Release build (XCMUSIC_BUILD_TESTS=OFF by default, zero test code in xcMusic):
   ./scripts/build.sh Release
+  # Clean build directories (or pass --clean to build.sh / build_win7.sh):
+  ./scripts/clean.sh
   ```
 - **Run modular verification test suites (Debug or `-DXCMUSIC_BUILD_TESTS=ON`)**:
   ```bash
-  ctest --test-dir build --output-on-failure -j6
+  ctest --test-dir build/linux-debug --output-on-failure -j6
   # Or invoke individual suites / MIR diagnostics directly:
-  ./build/xcMusic_tests --suite audio_dsp
-  ./build/xcMusic_tests --diagnose-library /path/to/music
+  ./build/linux-debug/xcMusic_tests --suite audio_dsp
+  ./build/linux-debug/xcMusic_tests --diagnose-library /path/to/music
   ```
 - **Build & verify self-contained portable Linux tarball (`dist/xcMusic-<version>-linux-x86_64.tar.gz`)**:
   ```bash
@@ -110,8 +114,8 @@ xcMusic/
   ```
 - **Direct CMake / Ninja commands**:
   ```bash
-  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DXCMUSIC_BUILD_TESTS=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-  ninja -C build
+  cmake -S . -B build/linux-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DXCMUSIC_BUILD_TESTS=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+  ninja -C build/linux-debug
   ```
 
 ---

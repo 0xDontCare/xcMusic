@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>xcMusic — User Manual</title>
+<style>
+  :root {
+    --bg: #fafafa;
+    --surface: #ffffff;
+    --border: #d4d8de;
+    --text: #181c22;
+    --muted: #525d6b;
+    --accent: #195fb9;
+    --code-bg: #eef2f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #13161b;
+      --surface: #1b2028;
+      --border: #313946;
+      --text: #e6ebf2;
+      --muted: #9aa7b8;
+      --accent: #6ab0ff;
+      --code-bg: #242b35;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.6;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 1.5rem 2rem;
+  }
+  header h1 { margin: 0 0 0.25rem; font-size: 1.8rem; }
+  header p { margin: 0; color: var(--muted); }
+  .layout {
+    max-width: 1100px;
+    margin: 0 auto;
+    display: grid;
+    grid-template-columns: 240px 1fr;
+    gap: 2rem;
+    padding: 1.75rem 1.5rem 3rem;
+  }
+  @media (max-width: 820px) {
+    .layout { grid-template-columns: 1fr; }
+    nav { position: static !important; }
+  }
+  nav {
+    position: sticky;
+    top: 1rem;
+    align-self: start;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 1rem;
+    font-size: 0.92rem;
+  }
+  nav h2 { margin: 0 0 0.6rem; font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  nav ol { margin: 0; padding-left: 1.2rem; }
+  nav li { margin: 0.3rem 0; }
+  nav a { color: var(--accent); text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
+  main section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 1.4rem 1.6rem;
+    margin-bottom: 1.4rem;
+  }
+  h2 { margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 0.4rem; }
+  h3 { margin-top: 1.2rem; margin-bottom: 0.4rem; }
+  code, kbd {
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    font-size: 0.9em;
+    background: var(--code-bg);
+    padding: 0.12em 0.38em;
+    border-radius: 3px;
+  }
+  kbd { border: 1px solid var(--border); }
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.8rem 1rem;
+    overflow-x: auto;
+    font-size: 0.88rem;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0.75rem 0;
+    font-size: 0.93rem;
+  }
+  th, td {
+    border: 1px solid var(--border);
+    padding: 0.45rem 0.65rem;
+    text-align: left;
+    vertical-align: top;
+  }
+  th { background: var(--code-bg); }
+  .note {
+    border-left: 3px solid var(--accent);
+    background: var(--code-bg);
+    padding: 0.65rem 0.9rem;
+    margin: 0.8rem 0;
+    font-size: 0.93rem;
+  }
+  footer {
+    text-align: center;
+    color: var(--muted);
+    font-size: 0.85rem;
+    padding: 1rem 0 2rem;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>xcMusic User Manual</h1>
+  <p>Cross-platform desktop music player with Classical DSP AutoDJ, ReplayGain 2.0, custom themes, and encrypted Local Network Sharing (Linux &amp; Windows 7 SP1+).</p>
+</header>
+
+<div class="layout">
+  <nav aria-label="Contents">
+    <h2>Contents</h2>
+    <ol>
+      <li><a href="#getting-started">Getting Started</a></li>
+      <li><a href="#top-deck">Top Deck &amp; Playback</a></li>
+      <li><a href="#media-library">Media Library &amp; Search</a></li>
+      <li><a href="#metadata-replaygain">Metadata Editor &amp; ReplayGain 2.0</a></li>
+      <li><a href="#playlist-queue">Playlist Queue</a></li>
+      <li><a href="#autodj">AutoDJ &amp; Music Squares</a></li>
+      <li><a href="#visualizations">Visualization Studio</a></li>
+      <li><a href="#browser">Browser &amp; File Info</a></li>
+      <li><a href="#shared-libraries">Shared Libraries (LAN)</a></li>
+      <li><a href="#themes">Themes &amp; Custom Skins</a></li>
+      <li><a href="#shortcuts">Keyboard Shortcuts &amp; CLI</a></li>
+    </ol>
+  </nav>
+
+  <main>
+
+    <section id="getting-started">
+      <h2>1. Getting Started</h2>
+      <p><strong>xcMusic</strong> is a lightweight, high-density music player supporting <strong>FLAC</strong>, <strong>WAV</strong>, <strong>AIFF</strong>, <strong>MP3</strong>, <strong>Ogg Vorbis</strong>, and <strong>Ogg Opus</strong>. All library tags, playlists, play history, session state, and AutoDJ analysis data live in a single SQLite database (<code>xcmusic.db</code>).</p>
+      <h3>Adding Your Music</h3>
+      <ol>
+        <li>Click <strong>File &rarr; Manage Library Folders...</strong> (<kbd>Ctrl</kbd>+<kbd>L</kbd>) or click <strong>[Library Actions / Manage]</strong> in the bottom-left sidebar.</li>
+        <li>Add one or more folders containing your audio collection and click <strong>[Rescan]</strong> (<kbd>F5</kbd>).</li>
+        <li>Double-click any track, artist, or album to begin playback immediately.</li>
+      </ol>
+      <h3>Database Locations &amp; Portable Mode</h3>
+      <ul>
+        <li><strong>Linux (default):</strong> <code>~/.local/share/xcMusic/xcmusic.db</code> (or <code>$XDG_DATA_HOME/xcMusic/xcmusic.db</code>).</li>
+        <li><strong>Windows (default):</strong> <code>%LOCALAPPDATA%\xcMusic\xcmusic.db</code>.</li>
+        <li><strong>Portable Mode:</strong> Launch with <code>--portable</code> (or use <code>run_xcmusic.sh</code> / <code>run_xcmusic_portable.bat</code>) to keep <code>xcmusic.db</code> right next to the executable.</li>
+      </ul>
+    </section>
+
+    <section id="top-deck">
+      <h2>2. Top Deck &amp; Playback Controls</h2>
+      <p>The top strip gives instant access to transport, live audio monitoring, equalizer/options, and currently playing track details.</p>
+      <table>
+        <thead><tr><th>Column</th><th>Controls &amp; Behavior</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>Transport &amp; Seek (Left)</strong></td>
+            <td>Previous (<kbd>P</kbd>), Play/Pause (<kbd>Space</kbd>), Stop (<kbd>S</kbd>), Next (<kbd>N</kbd>), Eject/Browse (<kbd>E</kbd>). Logarithmic Volume and Constant-Power Pan/Balance sliders, Seek Scrubber, <strong>Shuffle</strong> (<kbd>M</kbd>, zero-repeat shuffled history), and <strong>Repeat</strong> (<kbd>R</kbd>: Off, All, One).</td>
+          </tr>
+          <tr>
+            <td><strong>Display &amp; Mini-Vis (Center-Left)</strong></td>
+            <td>Scrolling Track Title Marquee, Digital Clock (displays a <code>[BUFFERING]</code> indicator while buffering remote LAN audio), clickable Mini-Visualizer (cycles Spectrum Analyzer / Stereo Oscilloscope), and Stream Specs (bitrate, sample rate, channels, BPM &amp; Camelot key).</td>
+          </tr>
+          <tr>
+            <td><strong>[EQ] &amp; [Options] (Center-Right)</strong></td>
+            <td>
+              <strong>[EQ]:</strong> Click-free 10-band graphic biquad equalizer (<code>31 Hz</code>&ndash;<code>16 kHz</code>), Preamp, <code>[ON]</code>, <code>[Flat]</code>, and <code>[Presets]</code> dropdown.<br>
+              <strong>[Options]:</strong> Audio Output Backend (<code>PipeWire</code> / <code>PulseAudio</code> / <code>ALSA Direct</code> on Linux; <code>WASAPI</code> / <code>DirectSound</code> / <code>WinMM</code> on Windows), Buffer Latency (<code>4&ndash;40 ms</code>), UI Scale (<code>Auto</code> or <code>75%&ndash;200%</code>), Standard Queue Crossfade (<code>0&ndash;12 s</code>, active outside AutoDJ), Sample-Accurate Gapless Playback, ReplayGain mode (<code>Off</code> / <code>Track</code> / <code>Album</code>), and Close-to-Tray.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Artwork &amp; Details (Right)</strong></td>
+            <td>Center-cropped <code>1:1</code> cover art preview &mdash; <strong>click the cover</strong> to open the uncropped high-resolution <strong>Album Art Viewer</strong> (up to <code>1600px</code>). Displays Artist, Album, Year, Genre, BPM/Key, ReplayGain, and clickable 5-star Rating.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="media-library">
+      <h2>3. Media Library &amp; Relational Search</h2>
+      <p>Switch to <strong>[Media Library]</strong> (<kbd>F1</kbd>) to browse your collection using the left sidebar:</p>
+      <ul>
+        <li><strong>Local Media:</strong> Unified view of your local library plus any online connected computers' shared tracks. Use the top <strong>Artists</strong> and <strong>Albums</strong> filter panes (supports <kbd>Ctrl</kbd>+Click and <kbd>Shift</kbd>+Click multi-selection) to narrow the virtualized 29-column Track Table below.</li>
+        <li><strong>Shared Libraries:</strong> Configure Local Network Sharing, pair with other computers, and browse individual peers' shared catalogs.</li>
+        <li><strong>Playlists:</strong> Create, rename, delete, and play database-backed playlists.</li>
+        <li><strong>Devices / Portables:</strong> Quick view of mounted USB/removable volumes and drives.</li>
+        <li><strong>History:</strong> Timestamped log of tracks played on this machine (local and streamed).</li>
+      </ul>
+      <p><strong>Track Table Columns:</strong> Right-click any table header to show/hide any of the 29 columns (including <code>Source</code>, <code>BPM</code>, <code>Key</code>, <code>Track Gain</code>, <code>Album Gain</code>, <code>Rating</code>, <code>Play Count</code>, <code>Codec</code>, <code>Bitrate</code>, <code>File Size</code>) or trigger <strong>Auto-Fit</strong>. Drag column headers to reorder.</p>
+
+      <h3>Search &amp; Relational Query Syntax (<code>?</code>)</h3>
+      <p>Type normal text to search across Title, Artist, Album, Genre, and Filename, or prefix with <code>?</code> for structured field queries chained with <code>&amp;</code>. Numeric fields support <code>=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, and <code>&gt;=</code> (tracks missing a numeric tag are automatically excluded from <code>&lt;</code>/<code>&lt;=</code> comparisons).</p>
+      <table>
+        <thead><tr><th>Query Example</th><th>Matches</th></tr></thead>
+        <tbody>
+          <tr><td><code>?artist="Daft Punk"&amp;year&gt;=2001</code></td><td>Tracks by Daft Punk released in or after 2001</td></tr>
+          <tr><td><code>?bpm&gt;=122&amp;bpm&lt;=128&amp;key="8A"</code></td><td>Tracks between 122 and 128 BPM in A minor (8A)</td></tr>
+          <tr><td><code>?rating&gt;=4&amp;length&gt;=3:30&amp;length&lt;=6:00</code></td><td>4+ star tracks between 3m30s and 6m00s long</td></tr>
+          <tr><td><code>?filesize&gt;=25MB&amp;codec="FLAC"</code></td><td>Lossless FLAC tracks 25 MB or larger</td></tr>
+          <tr><td><code>?source="Both"</code> or <code>?source="LAN"</code></td><td>Tracks available both locally and on LAN, or only from a peer</td></tr>
+        </tbody>
+      </table>
+      <p>Supported numeric fields: <code>year</code>, <code>track</code>, <code>disc</code>, <code>rating</code>, <code>bpm</code>, <code>length</code>/<code>duration</code> (seconds or <code>MM:SS</code>), <code>bitrate</code> (kbps), <code>playcount</code>, <code>filesize</code> (bytes/<code>KB</code>/<code>MB</code>), <code>samplerate</code> (Hz), <code>trackgain</code> (dB), and <code>albumgain</code> (dB).</p>
+    </section>
+
+    <section id="metadata-replaygain">
+      <h2>4. Metadata Editor &amp; ReplayGain 2.0 Scanner</h2>
+      <p>Right-click one or more tracks and choose <strong>File Info / Edit Metadata...</strong> to inspect or batch-edit tags.</p>
+      <ul>
+        <li><strong>Save to Database:</strong> Stores non-destructive overrides in <code>xcmusic.db</code> without modifying your audio files.</li>
+        <li><strong>Write to File / Save Both:</strong> Writes tags directly to disk via TagLib (supported for local writable files). Tracks streamed from another computer open in <strong>Read-Only Inspector</strong> mode, while still allowing local personal 5-star ratings and high-resolution cover art viewing.</li>
+        <li><strong>ReplayGain 2.0 (EBU R128 / ITU-R BS.1770-4):</strong> Inside the <em>Credits &amp; DJ / ReplayGain</em> tab, click <strong>[Calculate Track Gain]</strong> or <strong>[Calculate Album Gain]</strong>. Loudness is computed at native sample rate with <code>-18.0 LUFS</code> reference and <code>4&times;</code> oversampled true-peak tracking; Album Gain automatically groups tracks strictly per album (pooling sibling album tracks when partial albums are selected). Supports both standard <code>REPLAYGAIN_*</code> tags and RFC 7845 Opus <code>R128_*</code> tags.</li>
+      </ul>
+    </section>
+
+    <section id="playlist-queue">
+      <h2>5. Playlist Queue (Right Pane)</h2>
+      <p>The docked right pane shows your active playback queue (toggle visibility with <kbd>Tab</kbd> or <strong>[Collapse]</strong>).</p>
+      <ul>
+        <li>Supports <kbd>Ctrl</kbd>+Click and <kbd>Shift</kbd>+Click multi-selection, drag-and-drop reordering, and external files dropped from your desktop or File Browser (untracked items remain persisted in the queue without polluting your library).</li>
+        <li>Removing the currently playing track from the queue lets it finish playing cleanly without interrupting audio.</li>
+        <li>Bottom toolbar menus: <strong>[+Add]</strong> (files, folders, library), <strong>[-Rem]</strong> (selected, crop, clear, remove duplicates/dead items), <strong>[Sel]</strong> (all, none, invert), <strong>[Misc]</strong> (sort by title/artist/path/random/reverse), and <strong>[List Opts]</strong> (import/export <code>.m3u8</code> playlists).</li>
+      </ul>
+    </section>
+
+    <section id="autodj">
+      <h2>6. Classical DSP AutoDJ &amp; Music Squares</h2>
+      <p>Switch to <strong>[AutoDJ]</strong> (<kbd>F2</kbd>) for autonomous beat-matched and harmonically blended mixing built purely with deterministic classical DSP (zero machine learning).</p>
+      <h3>Analyzing Tracks (<code>[Analyze MIR]</code>)</h3>
+      <ul>
+        <li>Select a <strong>Mix Pool</strong> (<code>Current Queue</code>, <code>Entire Library</code>, or <code>Active Filter View</code>) and click <strong>[Analyze MIR]</strong>. AutoDJ requires at least 2 analyzed tracks in the selected pool.</li>
+        <li>If your files already contain standard tags such as <code>BPM</code>/<code>TBPM</code>, <code>INITIALKEY</code>/<code>TKEY</code> (Musical, Camelot, or OpenKey), <code>REPLAYGAIN_TRACK_GAIN</code>, or <code>MOOD</code>, xcMusic honors those tags directly and uses tagged tracks as calibration references to improve accuracy on untagged tracks.</li>
+        <li>During AutoDJ playback, pressing <strong>Next</strong> (<kbd>N</kbd>) smoothly skips Deck A to just before its scheduled Out-Cue to trigger the planned transition rather than making a hard cut.</li>
+      </ul>
+      <h3>10 Built-In Transition Strategies (<code>T1</code>&ndash;<code>T10</code>)</h3>
+      <table>
+        <thead><tr><th>Code</th><th>Transition Style</th><th>When Used</th></tr></thead>
+        <tbody>
+          <tr><td><strong>T1</strong></td><td>Phrase Blend + Bass Swap</td><td>Close tempo &amp; harmonic match; 3-band Linkwitz-Riley crossover with downbeat bass hand-off</td></tr>
+          <tr><td><strong>T2</strong></td><td>Intro Beat-Loop Roll-In</td><td>Short incoming intro looped cleanly on beat with sweeping high-pass filter</td></tr>
+          <tr><td><strong>T3</strong></td><td>Harmonic Pitch Bridge</td><td>&plusmn;1 semitone Camelot transposition with smooth 4-bar post-transition pitch glide</td></tr>
+          <tr><td><strong>T4</strong></td><td>Dub Echo Freeze-Out</td><td>Harmonic clash or larger tempo gap escaped via synced feedback delay &amp; HPF sweep</td></tr>
+          <tr><td><strong>T5</strong></td><td>Mid-Side Center Carve</td><td>Vocal outro into wide-stereo intro; carves center channel cleanly via M/S matrix</td></tr>
+          <tr><td><strong>T6</strong></td><td>Wash-Out / Reverb Drop</td><td>Large tempo jump or high-impact drop via stereo Freeverb wash &amp; resonant HPF</td></tr>
+          <tr><td><strong>T7</strong> <em>(FX)</em></td><td>Vinyl Brake Cut</td><td>Dramatic tempo/genre shift via quadratic turntable slow-down</td></tr>
+          <tr><td><strong>T8</strong> <em>(FX)</em></td><td>Backspin Cut</td><td>High-energy peak-to-drop reverse spin acceleration into Track B's downbeat</td></tr>
+          <tr><td><strong>T9</strong> <em>(FX)</em></td><td>Micro-Loop Riser Roll</td><td>Percussive outro halving <code>1 &rarr; 1/16</code> beat with rising pitch &amp; HPF into a drop</td></tr>
+          <tr><td><strong>T10</strong> <em>(FX)</em></td><td>Transient-Gated Chop</td><td>Tight tempo match with rhythmic contrast via sidechain envelope ducking &amp; VCA gating</td></tr>
+        </tbody>
+      </table>
+      <div class="note"><strong>Allow FX Transitions:</strong> High-energy FX styles (<code>T7</code>&ndash;<code>T10</code>) are automatically gated on calm/ambient tracks and can be toggled on or off globally in the AutoDJ bar.</div>
+
+      <h3>Music Squares (2D Mood Guidance)</h3>
+      <p>Enable <strong>Music Squares</strong> in the lower-right of the AutoDJ tab and drag the target marker anywhere across the 2D mood pad (<strong>Calm &harr; Exciting</strong> vertically, <strong>Passionate &harr; Joyful</strong> horizontally). AutoDJ plots smooth intermediate stepping-stone transitions toward your target zone and then orbits inside it. Adjust <strong>Bias Sharpness</strong> to balance strict mood focus against harmonic/BPM variety.</p>
+    </section>
+
+    <section id="visualizations">
+      <h2>7. Visualization Studio</h2>
+      <p>Switch to <strong>[Visualizations]</strong> (<kbd>F3</kbd>) for six real-time audio studio scopes (suspended automatically when minimized or hidden to tray to save CPU/GPU):</p>
+      <ul>
+        <li><strong>Spectrum:</strong> 64-band logarithmic frequency analyzer (<code>28 Hz &ndash; 18 kHz</code>) with peak hold.</li>
+        <li><strong>Oscilloscope:</strong> Dual-trace Left/Right stereo time-domain waveform scope.</li>
+        <li><strong>Circular Beat:</strong> Radial 64-band FFT ring pulsing to bass energy with BPM readout.</li>
+        <li><strong>Vectorscope:</strong> Calibrated stereo Lissajous goniometer (<code>+L</code>, <code>+R</code>, <code>M</code>, <code>S</code>) with phase readout.</li>
+        <li><strong>Spectrogram:</strong> Scrolling time-frequency heatmap with logarithmic frequency axis and dB color legend.</li>
+        <li><strong>VU / Phase:</strong> Dual 48-segment stereo RMS/peak-hold meters plus a <code>-1.0</code> to <code>+1.0</code> Stereo Phase Correlation bar.</li>
+      </ul>
+    </section>
+
+    <section id="browser">
+      <h2>8. Browser &amp; File Info</h2>
+      <p>Switch to <strong>[Browser / File Info]</strong> (<kbd>F4</kbd>) to navigate local folders and drives directly without adding them to the database. You can play or enqueue individual files as untracked items, inspect detailed codec/tag properties, or click <strong>[+ Add Folder to Library]</strong> to index a directory.</p>
+    </section>
+
+    <section id="shared-libraries">
+      <h2>9. Shared Libraries (Local Network Sharing)</h2>
+      <p>Share and stream music across computers running xcMusic on your home or studio LAN &mdash; completely opt-in, encrypted end-to-end with TLS 1.3, and paired with a 6-digit PIN.</p>
+      <ol>
+        <li>Open <strong>Media Library &rarr; Shared Libraries</strong> and check <strong>Enable Local Network Sharing (Encrypted)</strong> on both computers.</li>
+        <li>Click <strong>[Choose Shared Folders...]</strong> and check <strong>Share on LAN</strong> only for the folders you want to share (all folders stay private by default).</li>
+        <li>On Linux with <code>firewalld</code>, click <strong>[Allow in Firewall (One-Time)...]</strong> if the other computer cannot see this PC (or run the bundled <code>configure_firewall.sh</code>).</li>
+        <li>Wait a moment for the other computer to appear under <strong>Nearby Computers on Your Network</strong> (or type its IP address manually) and click <strong>[Connect...]</strong>. Enter the 6-digit PIN shown on the other screen.</li>
+      </ol>
+      <h3>How Shared Tracks Work</h3>
+      <ul>
+        <li><strong>Unified View &amp; Source Column:</strong> Online computers' shared tracks merge automatically into <strong>Local Media</strong>. Identical tracks available in multiple places collapse into one row marked <code>Local</code>, <code>Both</code>, or <code>Peer(s)</code> in the <code>Source</code> column. Right-click any multi-source track and choose <strong>Play From Source &rarr; ...</strong> to pick a specific computer.</li>
+        <li><strong>Private Personal Stats:</strong> Your 5-star ratings, play counts, and play history are always stored locally on your own computer &mdash; never overwritten by or leaked to other peers.</li>
+        <li><strong>Offline Non-Interference:</strong> When a computer goes offline (or is checked as <strong>Hide</strong>), its tracks disappear cleanly from Local Media, Search, Shuffle, and AutoDJ while staying saved locally for instant reconnection later.</li>
+        <li><strong>Seamless Streaming, AutoDJ &amp; Failover:</strong> Remote tracks stream through a non-blocking background cache supporting instant seeking, Gapless Playback, Crossfade, and full hybrid Local/LAN AutoDJ <code>T1</code>&ndash;<code>T10</code> mixing (using owner-analyzed MIR data). If a computer disconnects mid-song and another copy exists locally or on another paired computer, xcMusic fails over automatically at the current timestamp.</li>
+      </ul>
+    </section>
+
+    <section id="themes">
+      <h2>10. Themes &amp; Custom <code>.theme</code> Skins</h2>
+      <p>Switch themes anytime via <strong>View &rarr; Themes</strong>. Built-in themes include <strong>Classic Dark</strong>, <strong>Winamp Retro</strong>, <strong>Amber CRT</strong>, <strong>Wireframe Light</strong>, and <strong>Windows 7 Aero (Glass)</strong> (with native Wayland/DWM glass blur and tint/opacity sliders).</p>
+      <p>To create your own theme, drop an INI-formatted <code>.theme</code> file into:</p>
+      <ul>
+        <li><strong>Linux:</strong> <code>~/.config/xcMusic/themes/</code></li>
+        <li><strong>Windows:</strong> <code>%APPDATA%\xcMusic\themes\</code></li>
+      </ul>
+      <p>Then choose <strong>View &rarr; Themes &rarr; Reload Themes</strong>. See <strong>Help &rarr; Custom Theme Guide...</strong> inside xcMusic for all palette, metric, glass, chrome, and spectrogram keys.</p>
+    </section>
+
+    <section id="shortcuts">
+      <h2>11. Keyboard Shortcuts &amp; Command-Line Options</h2>
+      <table>
+        <thead><tr><th>Shortcut</th><th>Action</th></tr></thead>
+        <tbody>
+          <tr><td><kbd>Space</kbd></td><td>Play / Pause</td></tr>
+          <tr><td><kbd>S</kbd></td><td>Stop</td></tr>
+          <tr><td><kbd>P</kbd> / <kbd>Ctrl</kbd>+<kbd>Left</kbd></td><td>Previous Track</td></tr>
+          <tr><td><kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>Right</kbd></td><td>Next Track (or AutoDJ Skip to Out-Cue)</td></tr>
+          <tr><td><kbd>Left</kbd> / <kbd>Right</kbd></td><td>Seek Backward / Forward (5 seconds)</td></tr>
+          <tr><td><kbd>Up</kbd> / <kbd>Down</kbd></td><td>Volume Up / Down</td></tr>
+          <tr><td><kbd>M</kbd> / <kbd>R</kbd></td><td>Toggle Shuffle / Cycle Repeat Mode</td></tr>
+          <tr><td><kbd>F1</kbd> &ndash; <kbd>F4</kbd></td><td>Switch Workspace Tabs (Library, AutoDJ, Visualizations, Browser)</td></tr>
+          <tr><td><kbd>F5</kbd></td><td>Rescan Library Folders</td></tr>
+          <tr><td><kbd>Tab</kbd></td><td>Collapse / Expand Playlist Queue</td></tr>
+          <tr><td><kbd>E</kbd> / <kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Open File Browser (Eject)</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>L</kbd></td><td>Manage Library Folders</td></tr>
+          <tr><td><kbd>Shift</kbd>+<kbd>F1</kbd></td><td>Open this User Manual in your web browser</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>Q</kbd></td><td>Quit xcMusic</td></tr>
+        </tbody>
+      </table>
+      <h3>Command-Line Flags</h3>
+      <pre>xcMusic [--portable] [--db-path &lt;file&gt;] [--print-paths] [--version] [audio files or folders...]</pre>
+      <p>Desktop integration includes <strong>MPRIS2 + StatusNotifierItem</strong> system tray controls on Linux, and <strong>Win32 System Tray + Windows 7 Taskbar Progress / Aero Peek Thumbnail Buttons + Global Media Keys</strong> on Windows.</p>
+    </section>
+
+  </main>
+</div>
+
+<footer>
+  xcMusic &mdash; Licensed under GNU AGPL v3.0 or later. Local offline manual (no internet connection required).
+</footer>
+
+</body>
+</html>
