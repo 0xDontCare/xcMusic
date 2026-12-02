@@ -2,6 +2,7 @@
 
 #include "db/database.hpp"
 #include "net/http_tls.hpp"
+#include "net/lan_firewall.hpp"
 #include "net/net_identity.hpp"
 #include "net/net_socket.hpp"
 
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace xcm::net {
@@ -80,6 +82,18 @@ struct PeerHelloInfo {
     int64_t     catalog_revision = 1;
 };
 
+struct PairedPeerEndpoint {
+    std::string          peer_uuid;
+    std::string          display_name;
+    std::string          host;
+    uint16_t             https_port       = kDefaultHttpsPort;
+    std::string          cert_fingerprint;
+    std::string          auth_token_hex;
+    NodeIdentityMaterial local_identity;
+    bool                 online           = false;
+    bool                 muted            = false;
+};
+
 class LanMeshService {
 public:
     using CustomApiHandlerFn = std::function<bool(const HttpRequest& req,
@@ -118,6 +132,11 @@ public:
     void broadcast_discovery_beacon_now();
     void trigger_immediate_heartbeat();
 
+    // One-time explicit Linux firewalld Polkit setup (never runs automatically at startup!)
+    LanFirewallStatus get_firewall_status() const;
+    void allow_ports_in_firewall_async();
+    void dismiss_firewall_tip();
+
     std::vector<DiscoveredLanPeer> list_discovered_unpaired_peers() const;
     std::vector<PairedPeerStatus>  list_paired_peers_status() const;
 
@@ -147,6 +166,18 @@ public:
     bool unpair_peer(const std::string& peer_uuid, bool notify_remote = true);
     void unpair_peer_async(const std::string& peer_uuid);
 
+    // Milestone N1.2: Catalog Delta Sync, Artwork Fetch & UI Generation Counter
+    uint64_t catalog_generation() const noexcept {
+        return catalog_generation_.load(std::memory_order_acquire);
+    }
+    bool sync_peer_catalog_now(const std::string& peer_uuid, std::string* out_err = nullptr);
+    void sync_all_paired_peers_async();
+    bool clear_peer_cached_catalog(const std::string& peer_uuid, bool trigger_resync_if_online = false);
+    bool fetch_peer_artwork(const std::string& peer_uuid,
+                            uint64_t remote_track_id,
+                            std::vector<uint8_t>& out_bytes,
+                            std::string* out_mime = nullptr);
+
     // Authenticated client request helper to a paired peer (enforces pinned TLS cert + Bearer token)
     bool request_paired_peer(const std::string& peer_uuid,
                              const std::string& method,
@@ -155,6 +186,10 @@ public:
                              const std::string& body,
                              HttpsClientResult& out_res,
                              const HttpsClientConnection::BodySinkFn& sink = nullptr);
+
+    // Milestone N1.3: Thread-safe endpoint snapshot & streaming health feedback for RemoteTrackCache
+    bool resolve_paired_peer_endpoint(const std::string& peer_uuid, PairedPeerEndpoint& out_ep) const;
+    void report_peer_stream_result(const std::string& peer_uuid, bool ok, float rtt_ms = 0.0f);
 
     // Optional hook for Milestone N1.2 catalog/artwork routes
     void set_custom_authenticated_handler(CustomApiHandlerFn fn);
@@ -167,10 +202,15 @@ private:
     void handle_https_request(const HttpRequest& req, HttpResponse& resp);
     bool authenticate_peer_request(const HttpRequest& req, DbNetworkPeer& out_peer, HttpResponse& resp);
     void handle_stream_track(const HttpRequest& req, uint64_t track_id, HttpResponse& resp);
+    void handle_catalog_changes(const HttpRequest& req, HttpResponse& resp);
+    void handle_artwork_track(uint64_t track_id, HttpResponse& resp);
 
     void discovery_and_heartbeat_loop();
+    std::string build_discovery_beacon_payload(bool is_reply, uint16_t* out_disc_port = nullptr);
     void send_discovery_beacon();
-    void process_discovery_packet(const std::string& payload, const std::string& sender_ip);
+    void process_discovery_packet(const std::string& payload,
+                                  const std::string& sender_ip,
+                                  uint16_t sender_port);
     void poll_paired_peers_once();
     bool ping_single_peer(const DbNetworkPeer& peer, const std::string& host_override, uint16_t port_override);
 
@@ -209,7 +249,9 @@ private:
     std::vector<RuntimePeerEntry>  peers_;
     IncomingChallengeState         incoming_pair_;
     OutgoingPairSession            outgoing_pair_;
+    LanFirewallStatus              firewall_status_;
     CustomApiHandlerFn             custom_handler_;
+    std::unordered_map<std::string, int64_t> last_unicast_echo_ms_;
 
     HttpsServer                    server_;
     NetSocket                      udp_sock_;
@@ -218,11 +260,14 @@ private:
     std::atomic<bool>              force_beacon_{false};
     std::atomic<bool>              force_heartbeat_{false};
     std::atomic<uint16_t>          bound_discovery_port_{0};
+    std::atomic<uint64_t>          catalog_generation_{1};
 
     std::mutex                     bg_wake_mtx_;
     std::condition_variable        bg_wake_cv_;
     std::thread                    bg_thread_;
     std::thread                    async_ui_op_thread_;
+    std::mutex                     firewall_thread_mtx_;
+    std::thread                    firewall_op_thread_;
 };
 
 } // namespace xcm::net

@@ -32,12 +32,20 @@ void UiState::invalidate_standard_next_preload() {
 }
 
 int UiState::peek_next_queue_pos() {
-    if (autodj_enabled || has_cached_active_track || queue_track_indices.empty()) {
+    if (has_cached_active_track || queue_track_indices.empty()) {
         return -1;
     }
     const int q_size = static_cast<int>(queue_track_indices.size());
+    auto is_qpos_playable = [&](int pos) -> bool {
+        if (pos < 0 || pos >= q_size) return false;
+        const int tidx = queue_track_indices[pos];
+        if (tidx < 0 || tidx >= static_cast<int>(all_tracks.size())) return false;
+        return !all_tracks[tidx].is_offline_remote;
+    };
+
     if (repeat_mode == RepeatMode::One) {
-        return std::clamp(active_queue_pos, 0, q_size - 1);
+        const int cur = std::clamp(active_queue_pos, 0, q_size - 1);
+        return is_qpos_playable(cur) ? cur : -1;
     }
 
     if (shuffle_enabled && q_size > 1) {
@@ -48,14 +56,15 @@ int UiState::peek_next_queue_pos() {
         if (shuffle_history_cursor >= 0 &&
             shuffle_history_cursor + 1 < static_cast<int>(shuffle_history.size())) {
             int next_pos = shuffle_history[shuffle_history_cursor + 1];
-            if (next_pos >= 0 && next_pos < q_size) {
+            if (is_qpos_playable(next_pos)) {
                 return next_pos;
             }
         }
         // Reuse already pre-chosen next shuffle position so Gapless/Crossfade and Next stay aligned
         if (pending_shuffle_next_pos >= 0 &&
             pending_shuffle_next_pos < q_size &&
-            pending_shuffle_next_pos != active_queue_pos) {
+            pending_shuffle_next_pos != active_queue_pos &&
+            is_qpos_playable(pending_shuffle_next_pos)) {
             return pending_shuffle_next_pos;
         }
 
@@ -68,13 +77,13 @@ int UiState::peek_next_queue_pos() {
             recent.insert(shuffle_history[i]);
         }
         for (int pos = 0; pos < q_size; ++pos) {
-            if (pos != active_queue_pos && recent.count(pos) == 0) {
+            if (pos != active_queue_pos && recent.count(pos) == 0 && is_qpos_playable(pos)) {
                 candidates.push_back(pos);
             }
         }
         if (candidates.empty()) {
             for (int pos = 0; pos < q_size; ++pos) {
-                if (pos != active_queue_pos) candidates.push_back(pos);
+                if (pos != active_queue_pos && is_qpos_playable(pos)) candidates.push_back(pos);
             }
         }
         if (candidates.empty()) return -1;
@@ -85,11 +94,13 @@ int UiState::peek_next_queue_pos() {
         return pending_shuffle_next_pos;
     }
 
-    if (active_queue_pos + 1 < q_size) {
-        return active_queue_pos + 1;
+    for (int pos = active_queue_pos + 1; pos < q_size; ++pos) {
+        if (is_qpos_playable(pos)) return pos;
     }
     if (repeat_mode == RepeatMode::All) {
-        return 0;
+        for (int pos = 0; pos <= std::min(active_queue_pos, q_size - 1); ++pos) {
+            if (is_qpos_playable(pos)) return pos;
+        }
     }
     return -1;
 }
@@ -160,9 +171,11 @@ void UiState::sync_standard_next_track_preload() {
     // Offload AudioEngine::preload_next_queue_track() to UiAsyncWorker so the UI thread never stalls
     const bool  prefer_album = !shuffle_enabled;
     const float next_rg_db   = target_track->effective_replaygain_db(prefer_album);
+    auto        fallbacks    = build_playback_source_candidates(*target_track, target_track->filepath);
     preload_inflight_qpos     = target_qpos;
     preload_inflight_filepath = target_track->filepath;
-    async_worker.enqueue_preload_next(audio_engine, target_qpos, target_track->filepath, next_rg_db);
+    async_worker.enqueue_preload_next(audio_engine, target_qpos, target_track->filepath,
+                                      next_rg_db, target_track->duration_sec, std::move(fallbacks));
 }
 
 void UiState::record_shuffle_visit(int queue_pos) {
@@ -203,6 +216,27 @@ void UiState::load_active_queue_track(bool auto_play) {
         return;
     }
 
+    // Offline LAN peer placeholder: never pop an error modal; skip cleanly to next playable item if auto_play
+    if (cur->is_offline_remote) {
+        const std::string off_peer = cur->offline_peer_name.empty() ? "LAN Peer" : cur->offline_peer_name;
+        library_status_msg = "Skipped offline LAN track (" + off_peer + ").";
+        if (auto_play) {
+            const int next_pos = peek_next_queue_pos();
+            if (next_pos >= 0 && next_pos != active_queue_pos) {
+                active_queue_pos = next_pos;
+                select_queue_pos(active_queue_pos, false, false);
+                load_active_queue_track(true);
+                return;
+            }
+        }
+        playback_status = PlaybackStatus::Stopped;
+        elapsed_sec     = 0.0;
+        invalidate_standard_next_preload();
+        request_cover_art_async("");
+        if (audio_engine) audio_engine->stop();
+        return;
+    }
+
     elapsed_sec = 0.0;
     marquee_scroll_sec = 0.0;
     seek_bar_dragging = false;
@@ -231,15 +265,47 @@ void UiState::load_active_queue_track(bool auto_play) {
         audio_engine->set_replaygain_enabled(replaygain_enabled);
         audio_engine->set_deck_a_replaygain_db(cur->effective_replaygain_db(prefer_album));
 
-        if (!audio_engine->load_track(cur->filepath, cur->bpm, cur->camelot_key, cur->duration_sec, auto_play)) {
+        const auto candidates = build_playback_source_candidates(*cur);
+        std::string loaded_uri;
+        bool loaded_ok   = false;
+        bool failed_over = false;
+        for (size_t ci = 0; ci < candidates.size(); ++ci) {
+            if (audio_engine->load_track(candidates[ci], cur->bpm, cur->camelot_key, cur->duration_sec, auto_play)) {
+                loaded_uri  = candidates[ci];
+                loaded_ok   = true;
+                failed_over = (ci > 0);
+                break;
+            }
+        }
+        if (!loaded_ok) {
             playback_status = PlaybackStatus::Stopped;
             playback_error_msg = audio_engine->last_error();
             if (playback_error_msg.empty()) {
                 playback_error_msg = "Track is incompatible or could not be decoded: " + cur->filepath;
             }
             library_status_msg = playback_error_msg;
+            std::string p_uuid;
+            uint64_t r_tid = 0;
+            const bool was_remote = DatabaseManager::parse_remote_stream_uri(cur->filepath, p_uuid, r_tid);
+            if (was_remote) {
+                if (lan_service.is_enabled()) {
+                    lan_service.trigger_immediate_heartbeat();
+                }
+                // Avoid blocking modal if a LAN peer just disconnected mid-session
+                return;
+            }
             show_playback_error_modal = true;
             return;
+        }
+        if (failed_over) {
+            if (UiTrack* mut_cur = current_track_mut()) {
+                const std::string src_name = apply_resolved_source_uri(*mut_cur, loaded_uri);
+                library_status_msg = "Primary source unavailable; seamlessly switched to " + src_name + ".";
+                cur = mut_cur;
+            }
+            if (lan_service.is_enabled()) {
+                lan_service.trigger_immediate_heartbeat();
+            }
         }
 
         if (cur->in_library && cur->track_id != 0) {
@@ -273,14 +339,14 @@ void UiState::load_active_queue_track(bool auto_play) {
     // Offload cover art decoding (TagLib + stb_image) to UiAsyncWorker
     request_cover_art_async(cur->filepath);
 
-    // Record play in SQLite play_history (tracked library files only)
+    // Record play in SQLite play_history (isolated remote_play_history for Peer(s), local play_history for Local/Both)
     if (auto_play && db_manager && cur->in_library && cur->track_id != 0) {
-        db_manager->record_play_history(cur->track_id, autodj_enabled);
+        const UiTrack snap = *cur;
         if (UiTrack* mut_cur = current_track_mut()) {
             mut_cur->play_count++;
             mut_cur->last_played_at = static_cast<int64_t>(std::time(nullptr));
         }
-        history_records = db_manager->load_play_history(200);
+        record_track_play_stats(snap, autodj_enabled);
     }
 }
 
@@ -446,73 +512,22 @@ void UiState::transport_next() {
         return;
     }
 
-    if (shuffle_enabled && queue_track_indices.size() > 1) {
-        // Ensure current track is in shuffle_history
-        if (shuffle_history.empty()) {
-            record_shuffle_visit(active_queue_pos);
-        }
-
-        // 1. If we previously stepped backward with Prev, replay forward through shuffle_history
-        if (shuffle_history_cursor >= 0 &&
-            shuffle_history_cursor + 1 < static_cast<int>(shuffle_history.size())) {
-            shuffle_history_cursor++;
-            pending_shuffle_next_pos = -1;
-            int next_pos = shuffle_history[shuffle_history_cursor];
-            if (next_pos >= 0 && next_pos < static_cast<int>(queue_track_indices.size())) {
-                active_queue_pos = next_pos;
-                select_queue_pos(active_queue_pos, false, false);
-                load_active_queue_track(playback_status == PlaybackStatus::Playing);
-                return;
-            }
-        }
-
-        // 2. Consume pre-selected next shuffle pos if available (keeps Gapless/Crossfade & Next aligned)
-        const int q_size = static_cast<int>(queue_track_indices.size());
-        if (pending_shuffle_next_pos >= 0 &&
-            pending_shuffle_next_pos < q_size &&
-            pending_shuffle_next_pos != active_queue_pos) {
-            active_queue_pos = pending_shuffle_next_pos;
-            pending_shuffle_next_pos = -1;
-            record_shuffle_visit(active_queue_pos);
-        } else {
-            // Otherwise pick an unvisited track from the current cycle (or any track != active_queue_pos)
-            std::vector<int> candidates;
-            candidates.reserve(q_size);
-
-            // Look at the last (q_size - 1) entries in shuffle_history to avoid repeating tracks prematurely
-            std::set<int> recent;
-            int lookback = std::min(static_cast<int>(shuffle_history.size()), q_size - 1);
-            for (int i = static_cast<int>(shuffle_history.size()) - lookback;
-                 i < static_cast<int>(shuffle_history.size()); ++i) {
-                recent.insert(shuffle_history[i]);
-            }
-
-            for (int pos = 0; pos < q_size; ++pos) {
-                if (pos != active_queue_pos && recent.count(pos) == 0) {
-                    candidates.push_back(pos);
-                }
-            }
-            if (candidates.empty()) {
-                for (int pos = 0; pos < q_size; ++pos) {
-                    if (pos != active_queue_pos) candidates.push_back(pos);
-                }
-            }
-
-            shuffle_prng_state = shuffle_prng_state * 1664525U + 1013904223U;
-            int pick_idx = static_cast<int>(shuffle_prng_state % candidates.size());
-            active_queue_pos = candidates[pick_idx];
-            pending_shuffle_next_pos = -1;
-            record_shuffle_visit(active_queue_pos);
-        }
-    } else if (active_queue_pos + 1 < static_cast<int>(queue_track_indices.size())) {
-        active_queue_pos++;
-    } else if (repeat_mode == RepeatMode::All) {
-        active_queue_pos = 0;
-    } else {
+    const int next_pos = peek_next_queue_pos();
+    if (next_pos < 0) {
         transport_stop();
         return;
     }
-
+    if (shuffle_enabled && queue_track_indices.size() > 1) {
+        if (shuffle_history_cursor >= 0 &&
+            shuffle_history_cursor + 1 < static_cast<int>(shuffle_history.size()) &&
+            shuffle_history[shuffle_history_cursor + 1] == next_pos) {
+            shuffle_history_cursor++;
+        } else {
+            record_shuffle_visit(next_pos);
+        }
+        pending_shuffle_next_pos = -1;
+    }
+    active_queue_pos = next_pos;
     select_queue_pos(active_queue_pos, false, false);
     load_active_queue_track(playback_status == PlaybackStatus::Playing);
 }

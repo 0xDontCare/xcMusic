@@ -77,7 +77,7 @@ enum class LibraryNavNode : int {
     SharedLibraries = 4
 };
 
-// Media Library Track Table Column IDs (28 columns, uint64_t visibility bitmask)
+// Media Library Track Table Column IDs (29 columns, uint64_t visibility bitmask)
 enum TrackTableColId : int {
     COL_TRACK_NUM    = 0,  // Track #
     COL_DISC_NUM     = 1,  // Disc
@@ -107,10 +107,11 @@ enum TrackTableColId : int {
     COL_COMPOSER     = 25, // Composer
     COL_EXTENSION    = 26, // Extension
     COL_DATE_ADDED   = 27, // Date Added
-    COL_COUNT        = 28
+    COL_SOURCE       = 28, // Source ("Local", "Both", "Peer(s)")
+    COL_COUNT        = 29
 };
 
-// Default visible Track Table columns: Track #, Disc, Title, Artist, Album, BPM, Key, Length
+// Default visible Track Table columns: Track #, Disc, Title, Artist, Album, BPM, Key, Length, Source
 constexpr uint64_t kDefaultTrackTableColMask =
     (1ULL << COL_TRACK_NUM) |
     (1ULL << COL_DISC_NUM)  |
@@ -119,7 +120,8 @@ constexpr uint64_t kDefaultTrackTableColMask =
     (1ULL << COL_ALBUM)     |
     (1ULL << COL_BPM)       |
     (1ULL << COL_KEY)       |
-    (1ULL << COL_LENGTH);
+    (1ULL << COL_LENGTH)    |
+    (1ULL << COL_SOURCE);
 
 constexpr uint64_t kAllTrackTableColMask = (1ULL << COL_COUNT) - 1ULL;
 
@@ -216,6 +218,7 @@ struct MetadataEditorState {
     bool             is_open                    = false;
     std::vector<int> target_track_indices;
     bool             all_targets_tracked        = false;
+    bool             is_read_only_remote        = false; // True when inspecting Peer(s) track(s) (local rating allowed, tag writing disabled)
     bool             any_missing_bpm_with_mir   = false;
     bool             copy_mir_bpm_batch_pending = false;
 
@@ -286,10 +289,34 @@ struct AlbumArtViewerState {
     bool                 art_dirty         = false;
 };
 
+enum class TrackSourceKind : uint8_t {
+    LocalOnly = 0, // "Local"
+    Both      = 1, // "Both" (Local + >=1 online unmuted LAN peer)
+    PeersOnly = 2  // "Peer(s)" (>=1 online unmuted LAN peer, no local copy)
+};
+
+struct RemoteTrackSource {
+    std::string peer_uuid;
+    std::string peer_name;
+    uint64_t    remote_track_id    = 0;
+    uint64_t    synthetic_track_id = 0;
+    std::string stream_uri;
+    std::string codec_type;
+    int         bitrate_kbps       = 0;
+    int         sample_rate_hz     = 44100;
+    uint64_t    file_size_bytes    = 0;
+    bool        online             = false;
+    float       reliability_score  = 0.0f;
+    float       ewma_rtt_ms        = 0.0f;
+    int         mir_status         = 0;
+    int         mir_version        = 0;
+};
+
 struct UiTrack {
     uint64_t    track_id        = 0;
-    bool        in_library      = true; // false for untracked/external files outside watched folders
+    bool        in_library      = true; // false for untracked/external files & offline peer placeholders
     std::string filepath;
+    std::string local_filepath;         // Preserved local disk path when source_kind == Both
     std::string filename;
     std::string extension;
     std::string title;
@@ -331,6 +358,29 @@ struct UiTrack {
     int         mir_version     = 0;      // Per-track MIR version freshness
     uint32_t    num_beats       = 0;
     uint32_t    override_mask   = 0;
+
+    // Milestone N1.2: Multi-source deduplication & offline peer state
+    TrackSourceKind                source_kind             = TrackSourceKind::LocalOnly;
+    uint64_t                       audio_hash              = 0;
+    uint64_t                       recording_key           = 0;
+    std::string                    active_source_peer_uuid; // Empty = Local; non-empty = streaming from peer
+    bool                           is_offline_remote       = false;
+    std::string                    offline_peer_name;
+    std::vector<RemoteTrackSource> remote_sources;
+
+    bool is_remote_only() const noexcept {
+        return source_kind == TrackSourceKind::PeersOnly || is_offline_remote;
+    }
+
+    const char* source_label() const noexcept {
+        if (is_offline_remote) return "Offline";
+        switch (source_kind) {
+            case TrackSourceKind::LocalOnly: return "Local";
+            case TrackSourceKind::Both:      return "Both";
+            case TrackSourceKind::PeersOnly: return "Peer(s)";
+        }
+        return "Local";
+    }
 
     bool is_mir_playable() const noexcept {
         return in_library && track_id != 0 && mir_status == 1 && mir_version >= kMinPlayableMirVersion;
@@ -503,12 +553,16 @@ struct UiState {
     std::string                 library_status_msg;
 
     // LAN Library Federation & Pairing UI state (Track N1)
-    char                        lan_node_name_input[64]    = {0};
-    int                         lan_https_port_input       = 42871;
-    char                        lan_manual_peer_input[128] = {0};
-    char                        lan_pair_pin_input[16]     = {0};
-    std::string                 lan_ui_status_msg;
-    std::string                 lan_dismissed_challenge_uuid;
+    char                                  lan_node_name_input[64]    = {0};
+    int                                   lan_https_port_input       = 42871;
+    char                                  lan_manual_peer_input[128] = {0};
+    char                                  lan_pair_pin_input[16]     = {0};
+    std::string                           lan_ui_status_msg;
+    std::string                           lan_dismissed_challenge_uuid;
+    uint64_t                              last_lan_catalog_gen       = 0;
+    std::string                           selected_shared_peer_uuid;
+    std::vector<DbRemoteTrackRecord>      shared_peer_browser_tracks;
+    int                                   selected_shared_peer_track_row = 0;
 
     // SQLite Playlists & .m3u8 state
     std::vector<DbPlaylistRecord> playlists;
@@ -637,6 +691,16 @@ struct UiState {
     int  remove_tracks_from_library(const std::vector<int>& track_indices);
     void set_track_rating(int track_idx, int rating);
     void set_current_track_rating(int rating);
+    void record_track_play_stats(const UiTrack& track, bool autodj_session);
+    void play_track_from_source(int track_idx, const std::string& peer_uuid);
+    std::vector<std::string> build_playback_source_candidates(const UiTrack& track,
+                                                              const std::string& exclude_uri = {}) const;
+    std::string apply_resolved_source_uri(UiTrack& track, const std::string& resolved_uri);
+    bool attempt_deck_a_failover(double resume_pos_sec,
+                                 bool auto_play,
+                                 const std::string& failed_uri = {});
+    void refresh_shared_peer_browser();
+    void play_shared_peer_browser_row(int row, bool enqueue_only = false);
     void add_tracks_to_playlist(int playlist_idx, const std::vector<int>& track_indices);
     void search_library_artist(const std::string& artist);
     void search_library_album(const std::string& album);

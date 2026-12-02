@@ -113,6 +113,20 @@ public:
                                        std::vector<uint8_t>& out_rgba,
                                        std::string* out_art_uri = nullptr);
 
+    // LAN Artwork helpers (Milestone N1.2: /xcmusic/v1/artwork/<id> raw extraction & client RGBA decode)
+    static bool has_cover_art_fast(const std::string& filepath);
+    static bool extract_raw_cover_art_bytes(const std::string& filepath,
+                                            std::vector<uint8_t>& out_bytes,
+                                            std::string& out_mime,
+                                            CoverArtSource& out_source);
+    static bool decode_cover_art_from_memory(const uint8_t* raw_bytes,
+                                             size_t raw_len,
+                                             int max_dim,
+                                             CoverArtSource source,
+                                             const std::string& source_label,
+                                             CoverArtDecoded& out,
+                                             bool resolve_art_uri = false);
+
 private:
     std::atomic<bool>   scanning_{false};
     std::atomic<bool>   cancel_requested_{false};

@@ -158,7 +158,7 @@ uint64_t compute_queue_hash(const UiState& ui) {
     for (int idx : ui.queue_track_indices) {
         if (idx < 0 || idx >= static_cast<int>(ui.all_tracks.size())) continue;
         const UiTrack& t = ui.all_tracks[idx];
-        if (t.in_library && t.track_id != 0) {
+        if (t.track_id != 0 && (t.in_library || t.is_offline_remote)) {
             const uint8_t kind = 1;
             hash_pod(st, kind);
             hash_pod(st, t.track_id);
@@ -205,7 +205,7 @@ void UiState::save_session_to_db(bool force) {
             if (idx < 0 || idx >= static_cast<int>(all_tracks.size())) continue;
             const UiTrack& t = all_tracks[idx];
             DbSessionQueueItem qi;
-            if (t.in_library && t.track_id != 0) {
+            if (t.track_id != 0 && (t.in_library || t.is_offline_remote)) {
                 qi.track_id = t.track_id;
                 s.queue_track_ids.push_back(t.track_id);
                 s.queue_items.push_back(std::move(qi));
@@ -294,20 +294,14 @@ void UiState::load_session_from_db() {
                              : kDefaultTrackTableColMask;
 
     if (DbTableLayout::deserialize(s.tracks_table_layout, tracks_table_layout)) {
-        if (static_cast<int>(tracks_table_layout.column_order.size()) == COL_COUNT + 1) {
-            int16_t removed_disp_ord = tracks_table_layout.column_order[0];
-            tracks_table_layout.column_order.erase(tracks_table_layout.column_order.begin());
-            for (int16_t& ord : tracks_table_layout.column_order) {
-                if (ord > removed_disp_ord) --ord;
+        // Migrate pre-Track-N1 28-column layouts cleanly to 29 columns by appending COL_SOURCE = 28
+        if (static_cast<int>(tracks_table_layout.column_order.size()) == COL_COUNT - 1) {
+            tracks_table_layout.column_order.push_back(static_cast<int16_t>(COL_SOURCE));
+            if (static_cast<int>(tracks_table_layout.column_widths.size()) == COL_COUNT - 1) {
+                tracks_table_layout.column_widths.push_back(68.0f);
             }
-            if (static_cast<int>(tracks_table_layout.column_widths.size()) == COL_COUNT + 1) {
-                tracks_table_layout.column_widths.erase(tracks_table_layout.column_widths.begin());
-            }
-            tracks_table_layout.visibility_mask = (tracks_table_layout.visibility_mask >> 1) & kAllTrackTableColMask;
-            tracks_table_layout.sort_col_id     = (tracks_table_layout.sort_col_id > 0)
-                                                      ? (tracks_table_layout.sort_col_id - 1)
-                                                      : -1;
-            sort_column_idx = tracks_table_layout.sort_col_id;
+            tracks_table_layout.visibility_mask |= (1ULL << COL_SOURCE);
+            table_column_mask |= (1ULL << COL_SOURCE);
         }
         if (tracks_table_layout.visibility_mask != 0) {
             table_column_mask = (tracks_table_layout.visibility_mask & kAllTrackTableColMask) |
@@ -377,13 +371,65 @@ void UiState::load_session_from_db() {
     id_to_idx.reserve(all_tracks.size());
     path_to_idx.reserve(all_tracks.size());
     for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
-        if (all_tracks[i].in_library && all_tracks[i].track_id != 0) {
+        if (all_tracks[i].track_id != 0 && (all_tracks[i].in_library || all_tracks[i].is_offline_remote)) {
             id_to_idx[all_tracks[i].track_id] = i;
+        }
+        for (const auto& rs : all_tracks[i].remote_sources) {
+            if (rs.synthetic_track_id != 0) id_to_idx[rs.synthetic_track_id] = i;
+            if (!rs.stream_uri.empty()) path_to_idx[rs.stream_uri] = i;
         }
         if (!all_tracks[i].filepath.empty()) {
             path_to_idx[all_tracks[i].filepath] = i;
         }
     }
+
+    // Build lazy lookup of cached remote tracks so queued remote items from currently-offline peers
+    // either resolve to a local duplicate or materialize as non-interfering [Offline: <Peer>] rows.
+    std::unordered_map<uint64_t, DbRemoteTrackRecord> cached_rem_by_syn;
+    std::unordered_map<std::string, std::string> peer_names;
+    bool loaded_rem_cache = false;
+    auto resolve_offline_remote_queue_id = [&](uint64_t syn_id) -> int {
+        if (!loaded_rem_cache && db_manager) {
+            loaded_rem_cache = true;
+            for (const auto& p : db_manager->list_network_peers()) {
+                peer_names[p.peer_uuid] = p.display_name.empty() ? p.peer_uuid : p.display_name;
+            }
+            for (auto& rt : db_manager->load_remote_tracks()) {
+                if (rt.synthetic_track_id != 0) {
+                    cached_rem_by_syn.emplace(rt.synthetic_track_id, std::move(rt));
+                }
+            }
+        }
+        auto rit = cached_rem_by_syn.find(syn_id);
+        if (rit == cached_rem_by_syn.end()) return -1;
+        const DbRemoteTrackRecord& rt = rit->second;
+
+        // Prefer any available local/online duplicate if one exists
+        for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+            const UiTrack& lt = all_tracks[i];
+            if (!lt.in_library) continue;
+            if (rt.audio_hash != 0 && lt.audio_hash == rt.audio_hash) {
+                id_to_idx[syn_id] = i;
+                return i;
+            }
+            if (rt.recording_key != 0 && lt.recording_key == rt.recording_key &&
+                (!rt.artist.empty() || !rt.album.empty()) &&
+                std::fabs(lt.duration_sec - rt.duration_sec) <= 2.0) {
+                id_to_idx[syn_id] = i;
+                return i;
+            }
+        }
+
+        std::string pname = "LAN Peer";
+        if (auto pit = peer_names.find(rt.peer_uuid); pit != peer_names.end()) {
+            pname = pit->second;
+        }
+        const int new_idx = static_cast<int>(all_tracks.size());
+        all_tracks.push_back(ui_detail::remote_record_to_ui_track(rt, pname, false, 0.0f, 0.0f));
+        id_to_idx[syn_id] = new_idx;
+        path_to_idx[all_tracks[new_idx].filepath] = new_idx;
+        return new_idx;
+    };
 
     queue_track_indices.clear();
     if (!s.queue_items.empty()) {
@@ -392,6 +438,11 @@ void UiState::load_session_from_db() {
                 auto it = id_to_idx.find(qi.track_id);
                 if (it != id_to_idx.end()) {
                     queue_track_indices.push_back(it->second);
+                } else {
+                    int off_idx = resolve_offline_remote_queue_id(qi.track_id);
+                    if (off_idx >= 0) {
+                        queue_track_indices.push_back(off_idx);
+                    }
                 }
             } else if (!qi.filepath.empty()) {
                 auto pit = path_to_idx.find(qi.filepath);

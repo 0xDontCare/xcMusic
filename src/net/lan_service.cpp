@@ -1,8 +1,12 @@
 #include "net/lan_service.hpp"
+#include "db/library_scanner.hpp"
 #include "net/mini_json.hpp"
 #include "platform/platform_fs.hpp"
 
+#include <mbedtls/base64.h>
+
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -75,6 +79,72 @@ int64_t ftell64_portable(std::FILE* fp) {
 #endif
 }
 
+std::string make_firewall_port_sig(uint16_t disc_port, uint16_t https_port) {
+    if (disc_port == 0 || https_port == 0) return {};
+    return std::to_string(disc_port) + ":" + std::to_string(https_port);
+}
+
+bool firewall_ack_matches(const std::string& saved_ack, uint16_t disc_port, uint16_t https_port) {
+    const std::string want = make_firewall_port_sig(disc_port, https_port);
+    if (want.empty() || saved_ack.empty()) return false;
+    if (saved_ack == want) return true;
+    const std::string suffix = ":" + want;
+    return saved_ack.size() > suffix.size() &&
+           saved_ack.compare(saved_ack.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string base64_encode_bytes(const uint8_t* data, size_t len) {
+    if (!data || len == 0) return {};
+    size_t olen = 0;
+    mbedtls_base64_encode(nullptr, 0, &olen, data, len);
+    if (olen == 0) return {};
+    std::string out(olen, '\0');
+    size_t written = 0;
+    if (mbedtls_base64_encode(reinterpret_cast<unsigned char*>(out.data()), out.size(),
+                              &written, data, len) != 0) {
+        return {};
+    }
+    out.resize(written);
+    return out;
+}
+
+bool base64_decode_bytes(const std::string& b64, std::vector<uint8_t>& out) {
+    out.clear();
+    if (b64.empty()) return true;
+    size_t olen = 0;
+    int rc = mbedtls_base64_decode(nullptr, 0, &olen,
+                                   reinterpret_cast<const unsigned char*>(b64.data()), b64.size());
+    if (rc == MBEDTLS_ERR_BASE64_INVALID_CHARACTER) return false;
+    if (olen == 0) return true;
+    out.resize(olen);
+    size_t written = 0;
+    if (mbedtls_base64_decode(out.data(), out.size(), &written,
+                              reinterpret_cast<const unsigned char*>(b64.data()), b64.size()) != 0) {
+        out.clear();
+        return false;
+    }
+    out.resize(written);
+    return true;
+}
+
+std::string get_query_param(const std::string& query, const char* key) {
+    if (query.empty() || !key || !*key) return {};
+    const size_t klen = std::strlen(key);
+    size_t pos = 0;
+    while (pos < query.size()) {
+        const size_t amp = query.find('&', pos);
+        const size_t seg_end = (amp == std::string::npos) ? query.size() : amp;
+        const size_t eq = query.find('=', pos);
+        if (eq != std::string::npos && eq < seg_end && (eq - pos) == klen &&
+            query.compare(pos, klen, key) == 0) {
+            return query.substr(eq + 1, seg_end - (eq + 1));
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return {};
+}
+
 } // namespace
 
 LanMeshService::LanMeshService() = default;
@@ -131,6 +201,12 @@ bool LanMeshService::init(DatabaseManager* db,
 void LanMeshService::shutdown() {
     if (async_ui_op_thread_.joinable()) {
         async_ui_op_thread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> flk(firewall_thread_mtx_);
+        if (firewall_op_thread_.joinable()) {
+            firewall_op_thread_.join();
+        }
     }
     std::lock_guard<std::mutex> life_lk(lifecycle_mtx_);
     stop_network_lifecycle();
@@ -219,6 +295,14 @@ bool LanMeshService::start_network_lifecycle(std::string* out_err) {
     }
     bound_discovery_port_.store(actual_disc_port);
 
+    // Passive file-existence check only (`access()`, ZERO subprocesses / ZERO Polkit calls on startup!)
+    if (ovr_https == 0 && use_mcast) {
+        LanFirewallStatus passive = get_passive_linux_firewall_capabilities(actual_disc_port, server_.bound_port());
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        passive.verified_working = firewall_ack_matches(cfg_.firewall_ack_sig, actual_disc_port, server_.bound_port());
+        firewall_status_         = std::move(passive);
+    }
+
     enabled_.store(true);
     bg_running_.store(true);
     force_beacon_.store(true);
@@ -242,16 +326,27 @@ void LanMeshService::stop_network_lifecycle() {
     if (bg_thread_.joinable()) {
         bg_thread_.join();
     }
+    {
+        std::lock_guard<std::mutex> flk(firewall_thread_mtx_);
+        if (firewall_op_thread_.joinable()) {
+            firewall_op_thread_.join();
+        }
+    }
     server_.stop();
 
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    discovered_.clear();
-    incoming_pair_ = IncomingChallengeState{};
-    for (auto& p : peers_) {
-        p.online               = false;
-        p.reliability_score    = 0.0f;
-        p.consecutive_failures = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        discovered_.clear();
+        last_unicast_echo_ms_.clear();
+        incoming_pair_   = IncomingChallengeState{};
+        firewall_status_ = LanFirewallStatus{};
+        for (auto& p : peers_) {
+            p.online               = false;
+            p.reliability_score    = 0.0f;
+            p.consecutive_failures = 0;
+        }
     }
+    catalog_generation_.fetch_add(1, std::memory_order_release);
 }
 
 bool LanMeshService::set_enabled(bool enabled, std::string* out_err) {
@@ -322,16 +417,22 @@ bool LanMeshService::set_configured_https_port(uint16_t new_port, std::string* o
 }
 
 std::vector<std::string> LanMeshService::local_ipv4_addresses() const {
-    std::vector<std::string> ips;
+    std::vector<std::string> primary_ips;
+    std::vector<std::string> bridge_ips;
     for (const auto& iface : list_local_ipv4_interfaces()) {
         if (!iface.is_loopback && !iface.ip.empty()) {
-            ips.push_back(iface.ip);
+            if (iface.is_virtual_bridge) {
+                bridge_ips.push_back(iface.ip);
+            } else {
+                primary_ips.push_back(iface.ip);
+            }
         }
     }
-    if (ips.empty()) {
-        ips.push_back("127.0.0.1");
+    primary_ips.insert(primary_ips.end(), bridge_ips.begin(), bridge_ips.end());
+    if (primary_ips.empty()) {
+        primary_ips.push_back("127.0.0.1");
     }
-    return ips;
+    return primary_ips;
 }
 
 size_t LanMeshService::local_shared_track_count() const {
@@ -351,6 +452,80 @@ void LanMeshService::broadcast_discovery_beacon_now() {
 void LanMeshService::trigger_immediate_heartbeat() {
     force_heartbeat_.store(true);
     bg_wake_cv_.notify_all();
+}
+
+LanFirewallStatus LanMeshService::get_firewall_status() const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    return firewall_status_;
+}
+
+void LanMeshService::allow_ports_in_firewall_async() {
+    uint16_t disc_port  = bound_discovery_port_.load();
+    uint16_t https_port = server_.bound_port();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (firewall_status_.busy) return;
+        firewall_status_.busy            = true;
+        firewall_status_.last_action_msg = "Waiting for Linux firewall authorization (Polkit)...";
+        if (disc_port == 0)  disc_port  = cfg_.discovery_port;
+        if (https_port == 0) https_port = cfg_.https_port;
+    }
+
+    std::lock_guard<std::mutex> flk(firewall_thread_mtx_);
+    if (firewall_op_thread_.joinable()) {
+        firewall_op_thread_.join();
+    }
+
+    firewall_op_thread_ = std::thread([this, disc_port, https_port]() {
+        std::string action_msg;
+        bool ok = allow_lan_ports_via_polkit(disc_port, https_port, &action_msg);
+
+        DatabaseManager* db_to_save = nullptr;
+        DbLanNodeConfig cfg_snap;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            firewall_status_.busy            = false;
+            firewall_status_.last_action_msg = std::move(action_msg);
+            if (ok) {
+                firewall_status_.verified_working = true;
+                const std::string ack_sig = make_firewall_port_sig(disc_port, https_port);
+                if (!ack_sig.empty() && cfg_.firewall_ack_sig != ack_sig) {
+                    cfg_.firewall_ack_sig = ack_sig;
+                    cfg_snap              = cfg_;
+                    db_to_save            = db_;
+                }
+            }
+        }
+        if (db_to_save) {
+            db_to_save->save_lan_node_config(cfg_snap);
+        }
+        if (ok && enabled_.load()) {
+            broadcast_discovery_beacon_now();
+            trigger_immediate_heartbeat();
+        }
+    });
+}
+
+void LanMeshService::dismiss_firewall_tip() {
+    DatabaseManager* db_to_save = nullptr;
+    DbLanNodeConfig cfg_snap;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        firewall_status_.verified_working = true;
+        uint16_t dp = bound_discovery_port_.load();
+        uint16_t hp = server_.bound_port();
+        if (dp == 0) dp = cfg_.discovery_port;
+        if (hp == 0) hp = cfg_.https_port;
+        const std::string ack_sig = make_firewall_port_sig(dp, hp);
+        if (!ack_sig.empty() && cfg_.firewall_ack_sig != ack_sig) {
+            cfg_.firewall_ack_sig = ack_sig;
+            cfg_snap              = cfg_;
+            db_to_save            = db_;
+        }
+    }
+    if (db_to_save) {
+        db_to_save->save_lan_node_config(cfg_snap);
+    }
 }
 
 std::vector<DiscoveredLanPeer> LanMeshService::list_discovered_unpaired_peers() const {
@@ -551,7 +726,200 @@ void LanMeshService::handle_stream_track(const HttpRequest& req, uint64_t track_
     };
 }
 
+void LanMeshService::handle_catalog_changes(const HttpRequest& req, HttpResponse& resp) {
+    DatabaseManager* db = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        db = db_;
+    }
+    if (!db) {
+        write_json_error(resp, 500, "database_unavailable");
+        return;
+    }
+
+    int64_t since_rev = 0;
+    uint64_t after_id = 0;
+    size_t limit      = 150;
+
+    const std::string since_str = get_query_param(req.query, "since_rev");
+    if (!since_str.empty()) {
+        since_rev = std::max<int64_t>(0, std::strtoll(since_str.c_str(), nullptr, 10));
+    }
+    const std::string after_str = get_query_param(req.query, "after_id");
+    if (!after_str.empty()) {
+        after_id = static_cast<uint64_t>(std::strtoull(after_str.c_str(), nullptr, 10));
+    }
+    const std::string limit_str = get_query_param(req.query, "limit");
+    if (!limit_str.empty()) {
+        limit = std::clamp<size_t>(static_cast<size_t>(std::strtoull(limit_str.c_str(), nullptr, 10)), 1, 500);
+    }
+
+    DbLanCatalogPage page;
+    if (!db->export_shared_catalog_changes(since_rev, after_id, limit, page)) {
+        write_json_error(resp, 500, "catalog_export_failed");
+        return;
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set_bool("ok", true);
+    out.set_int("server_revision", page.server_revision);
+    out.set_bool("has_more", page.has_more);
+    out.set_uint("next_after_id", page.next_after_id);
+
+    JsonValue del_arr = JsonValue::make_array();
+    for (uint64_t tid : page.deleted_track_ids) {
+        del_arr.push_back(JsonValue::make_uint(tid));
+    }
+    out.set("deleted_track_ids", std::move(del_arr));
+
+    JsonValue trk_arr = JsonValue::make_array();
+    std::vector<uint8_t> packed_beats;
+    for (const auto& exp : page.upserts) {
+        const DbTrackRecord& r = exp.track;
+        JsonValue tj = JsonValue::make_object();
+        tj.set_uint("id", r.track_id);
+        tj.set_str("rel_path", exp.relative_path);
+        tj.set_str("filename", exp.filename);
+        tj.set_int("mtime", r.mtime);
+        tj.set_uint("size", r.file_size);
+        tj.set_str("title", r.title);
+        tj.set_str("artist", r.artist);
+        tj.set_str("album", r.album);
+        tj.set_str("album_artist", r.album_artist);
+        tj.set_str("genre", r.genre);
+        tj.set_str("composer", r.composer);
+        tj.set_str("publisher", r.publisher);
+        tj.set_str("comment", r.comment);
+        tj.set_str("codec", r.codec_type);
+        tj.set_int("year", r.year);
+        tj.set_int("track_num", r.track_num);
+        tj.set_int("disc_num", r.disc_num);
+        tj.set_double("duration", r.duration_sec);
+        tj.set_int("bitrate", r.bitrate_kbps);
+        tj.set_int("sample_rate", r.sample_rate);
+        tj.set_int("channels", r.channels);
+        tj.set_bool("has_ag", r.has_album_gain);
+        if (r.has_album_gain) tj.set_double("ag_db", r.album_gain_db);
+        tj.set_bool("has_tg", r.has_track_gain);
+        if (r.has_track_gain) tj.set_double("tg_db", r.track_gain_db);
+        tj.set_double("tag_bpm", r.tag_bpm);
+        tj.set_int("date_added", r.date_added);
+        tj.set_int("updated_at", r.last_updated_at);
+        tj.set_uint("audio_hash", r.audio_hash);
+        tj.set_uint("recording_key", r.recording_key);
+        tj.set_bool("has_art", exp.has_artwork);
+
+        if (exp.has_mir && exp.mir.status == 1) {
+            const MirTrackAnalysis& m = exp.mir;
+            JsonValue mj = JsonValue::make_object();
+            mj.set_int("ver", m.mir_version);
+            mj.set_double("bpm", m.nominal_bpm);
+            mj.set_int("key", m.camelot_key % 24);
+            mj.set_double("energy", m.global_energy);
+            mj.set_double("arousal", m.arousal);
+            mj.set_double("valence", m.valence);
+
+            const size_t n_beats  = std::min(m.beat_timestamps.size(), m.is_downbeat.size());
+            const size_t ts_bytes = n_beats * sizeof(double);
+            const size_t db_bytes = n_beats * sizeof(uint8_t);
+            packed_beats.resize(ts_bytes + db_bytes);
+            if (n_beats > 0) {
+                std::memcpy(packed_beats.data(), m.beat_timestamps.data(), ts_bytes);
+                std::memcpy(packed_beats.data() + ts_bytes, m.is_downbeat.data(), db_bytes);
+            }
+            mj.set_int("n_beats", static_cast<int64_t>(n_beats));
+            if (!packed_beats.empty()) {
+                mj.set_str("beats_b64", base64_encode_bytes(packed_beats.data(), packed_beats.size()));
+            }
+            if (!m.waveform_rgb.empty()) {
+                mj.set_str("wf_b64", base64_encode_bytes(m.waveform_rgb.data(), m.waveform_rgb.size()));
+            }
+
+            JsonValue cues_arr = JsonValue::make_array();
+            const size_t max_cues = std::min<size_t>(16, m.cues.size());
+            for (size_t ci = 0; ci < max_cues; ++ci) {
+                const CuePoint& c = m.cues[ci];
+                JsonValue cj = JsonValue::make_object();
+                cj.set_int("type", static_cast<int>(c.type));
+                cj.set_int("beat_idx", static_cast<int64_t>(c.beat_index));
+                cj.set_double("ts", c.timestamp_sec);
+                cj.set_int("bars", c.phrase_length_bars);
+                cj.set_int("key", c.camelot_key % 24);
+                cj.set_double("rl", c.rms_low);
+                cj.set_double("rm", c.rms_mid);
+                cj.set_double("rh", c.rms_high);
+                cj.set_double("vp", c.vocal_activity);
+                cj.set_double("smr", c.side_mid_ratio);
+                cj.set_double("od", c.onset_density);
+                cj.set_str("mfcc_b64", base64_encode_bytes(
+                    reinterpret_cast<const uint8_t*>(c.mfcc_mean), sizeof(c.mfcc_mean)));
+                cues_arr.push_back(std::move(cj));
+            }
+            mj.set("cues", std::move(cues_arr));
+            tj.set("mir", std::move(mj));
+        }
+
+        trk_arr.push_back(std::move(tj));
+    }
+    out.set("tracks", std::move(trk_arr));
+    write_json_response(resp, 200, out);
+}
+
+void LanMeshService::handle_artwork_track(uint64_t track_id, HttpResponse& resp) {
+    DatabaseManager* db = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        db = db_;
+    }
+    if (!db || track_id == 0) {
+        write_json_error(resp, 404, "track_not_found");
+        return;
+    }
+
+    DbTrackRecord rec;
+    if (!db->load_track_by_id(track_id, rec) || rec.filepath.empty()) {
+        write_json_error(resp, 404, "track_not_found");
+        return;
+    }
+    if (!db->is_filepath_shared_on_lan(rec.filepath)) {
+        write_json_error(resp, 403, "folder_not_shared_on_lan");
+        return;
+    }
+
+    std::vector<uint8_t> raw_bytes;
+    std::string mime;
+    CoverArtSource art_src = CoverArtSource::None;
+    if (!LibraryScanner::extract_raw_cover_art_bytes(rec.filepath, raw_bytes, mime, art_src) || raw_bytes.empty()) {
+        write_json_error(resp, 404, "artwork_not_found");
+        return;
+    }
+
+    resp.status       = 200;
+    resp.content_type = mime.empty() ? "image/jpeg" : mime;
+    resp.body.assign(reinterpret_cast<const char*>(raw_bytes.data()), raw_bytes.size());
+}
+
 void LanMeshService::handle_https_request(const HttpRequest& req, HttpResponse& resp) {
+    if (!req.peer_ip.empty() && req.peer_ip.rfind("127.", 0) != 0) {
+        DatabaseManager* db_ack = nullptr;
+        DbLanNodeConfig cfg_snap;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            if (!firewall_status_.verified_working) {
+                firewall_status_.verified_working = true;
+                const std::string ack = make_firewall_port_sig(bound_discovery_port_.load(), server_.bound_port());
+                if (!ack.empty() && cfg_.firewall_ack_sig != ack) {
+                    cfg_.firewall_ack_sig = ack;
+                    cfg_snap              = cfg_;
+                    db_ack                = db_;
+                }
+            }
+        }
+        if (db_ack) {
+            db_ack->save_lan_node_config(cfg_snap);
+        }
+    }
+
     // 1. Public discovery / handshake endpoint: GET /xcmusic/v1/hello
     if (req.method == "GET" && req.path == "/xcmusic/v1/hello") {
         std::string uuid, name, fp;
@@ -749,6 +1117,7 @@ void LanMeshService::handle_https_request(const HttpRequest& req, HttpResponse& 
             if (db->load_lan_node_config(latest)) rev = latest.catalog_revision;
             shared_cnt = db->count_shared_local_tracks();
         }
+        catalog_generation_.fetch_add(1, std::memory_order_release);
         trigger_immediate_heartbeat();
 
         JsonValue out = JsonValue::make_object();
@@ -818,6 +1187,7 @@ void LanMeshService::handle_https_request(const HttpRequest& req, HttpResponse& 
         if (db) {
             db->remove_network_peer(authed_peer.peer_uuid);
         }
+        catalog_generation_.fetch_add(1, std::memory_order_release);
         JsonValue out = JsonValue::make_object();
         out.set_bool("ok", true);
         write_json_response(resp, 200, out);
@@ -834,7 +1204,22 @@ void LanMeshService::handle_https_request(const HttpRequest& req, HttpResponse& 
         return;
     }
 
-    // 7. Extensible custom handler hook (Milestone N1.2 catalog/artwork routes)
+    // 7. Authenticated Incremental Catalog & Owner MIR v5 Sync: GET /xcmusic/v1/catalog/changes
+    if (req.method == "GET" && req.path == "/xcmusic/v1/catalog/changes") {
+        handle_catalog_changes(req, resp);
+        return;
+    }
+
+    // 8. Authenticated Embedded/Folder Cover Art Fetch: GET /xcmusic/v1/artwork/<track_id>
+    static constexpr const char* kArtworkPrefix = "/xcmusic/v1/artwork/";
+    if (req.method == "GET" && req.path.rfind(kArtworkPrefix, 0) == 0) {
+        std::string id_str = req.path.substr(std::strlen(kArtworkPrefix));
+        uint64_t track_id = std::strtoull(id_str.c_str(), nullptr, 10);
+        handle_artwork_track(track_id, resp);
+        return;
+    }
+
+    // 9. Extensible custom handler hook
     CustomApiHandlerFn custom;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -863,8 +1248,8 @@ bool LanMeshService::probe_peer_hello(const std::string& host, uint16_t port,
     HttpsClientOptions opts;
     opts.host               = host;
     opts.port               = (port == 0) ? kDefaultHttpsPort : port;
-    opts.connect_timeout_ms = 1500;
-    opts.io_timeout_ms      = 3000;
+    opts.connect_timeout_ms = 3000;
+    opts.io_timeout_ms      = 4000;
     opts.client_identity    = &my_id;
 
     HttpsClientResult res;
@@ -933,7 +1318,7 @@ bool LanMeshService::begin_outgoing_pairing(const std::string& host, uint16_t po
     HttpsClientOptions opts;
     opts.host                    = host;
     opts.port                    = (port == 0) ? hello.https_port : port;
-    opts.connect_timeout_ms      = 1500;
+    opts.connect_timeout_ms      = 3000;
     opts.io_timeout_ms           = 4000;
     opts.client_identity         = &my_id;
     opts.expected_server_cert_fp = hello.cert_fingerprint;
@@ -1018,7 +1403,7 @@ bool LanMeshService::complete_outgoing_pairing(const std::string& pin_6digits,
     HttpsClientOptions opts;
     opts.host                    = sess.target_host;
     opts.port                    = sess.target_port;
-    opts.connect_timeout_ms      = 1500;
+    opts.connect_timeout_ms      = 3000;
     opts.io_timeout_ms           = 4000;
     opts.client_identity         = &my_id;
     opts.expected_server_cert_fp = sess.server_cert_fp;
@@ -1122,6 +1507,7 @@ bool LanMeshService::complete_outgoing_pairing(const std::string& pin_6digits,
     if (db) {
         db->upsert_network_peer(new_peer);
     }
+    catalog_generation_.fetch_add(1, std::memory_order_release);
     trigger_immediate_heartbeat();
     return true;
 }
@@ -1172,6 +1558,7 @@ bool LanMeshService::set_peer_muted(const std::string& peer_uuid, bool muted) {
         }
     }
     bool ok = db ? db->set_network_peer_muted(peer_uuid, muted) : false;
+    catalog_generation_.fetch_add(1, std::memory_order_release);
     if (!muted && enabled_.load()) {
         trigger_immediate_heartbeat();
     }
@@ -1215,7 +1602,9 @@ bool LanMeshService::unpair_peer(const std::string& peer_uuid, bool notify_remot
         https_request_oneshot(opts, "POST", "/xcmusic/v1/unpair", hdrs, "{}", res);
     }
 
-    return db ? db->remove_network_peer(peer_uuid) : found;
+    const bool removed = db ? db->remove_network_peer(peer_uuid) : found;
+    catalog_generation_.fetch_add(1, std::memory_order_release);
+    return removed;
 }
 
 void LanMeshService::unpair_peer_async(const std::string& peer_uuid) {
@@ -1225,6 +1614,280 @@ void LanMeshService::unpair_peer_async(const std::string& peer_uuid) {
     async_ui_op_thread_ = std::thread([this, peer_uuid]() {
         unpair_peer(peer_uuid, true);
     });
+}
+
+bool LanMeshService::sync_peer_catalog_now(const std::string& peer_uuid, std::string* out_err) {
+    DatabaseManager* db = nullptr;
+    int64_t since_rev   = 0;
+    int64_t known_rev   = 0;
+    bool peer_found     = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        db = db_;
+        for (const auto& rt : peers_) {
+            if (rt.db_peer.peer_uuid == peer_uuid) {
+                since_rev  = std::max<int64_t>(0, rt.db_peer.last_synced_rev);
+                known_rev  = rt.remote_catalog_rev;
+                peer_found = true;
+                break;
+            }
+        }
+    }
+    if (!db || !peer_found) {
+        if (out_err) *out_err = "Peer not paired";
+        return false;
+    }
+
+    // If the remote peer reset its DB (server_revision < last_synced_rev), wipe stale cache first
+    if (known_rev > 0 && since_rev > known_rev) {
+        db->clear_remote_peer_catalog(peer_uuid);
+        since_rev = 0;
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (auto& rt : peers_) {
+            if (rt.db_peer.peer_uuid == peer_uuid) {
+                rt.db_peer.last_synced_rev  = 0;
+                rt.db_peer.remote_track_cnt = 0;
+                break;
+            }
+        }
+    }
+
+    uint64_t after_id   = 0;
+    int64_t server_rev  = since_rev;
+    bool any_mutation   = false;
+    std::vector<uint8_t> raw_beats;
+    std::vector<uint8_t> raw_wf;
+    std::vector<uint8_t> raw_mfcc;
+
+    for (int page_num = 0; page_num < 500; ++page_num) {
+        char target[256];
+        std::snprintf(target, sizeof(target),
+                      "/xcmusic/v1/catalog/changes?since_rev=%lld&after_id=%llu&limit=150",
+                      static_cast<long long>(since_rev),
+                      static_cast<unsigned long long>(after_id));
+
+        HttpsClientResult res;
+        if (!request_paired_peer(peer_uuid, "GET", target, {}, {}, res)) {
+            if (out_err) *out_err = res.error_msg;
+            return false;
+        }
+        JsonValue j;
+        if (res.status != 200 || !JsonValue::parse(res.body, j) || !j.get_bool("ok")) {
+            if (out_err) *out_err = "Catalog sync HTTP " + std::to_string(res.status);
+            return false;
+        }
+
+        server_rev = j.get_int64("server_revision", 1);
+        if (page_num == 0 && since_rev > server_rev) {
+            // Peer DB was recreated between ping and sync; restart from revision 0
+            db->clear_remote_peer_catalog(peer_uuid);
+            since_rev    = 0;
+            after_id     = 0;
+            any_mutation = true;
+            continue;
+        }
+
+        const bool has_more         = j.get_bool("has_more", false);
+        const uint64_t next_after   = j.get_uint64("next_after_id", 0);
+
+        std::vector<uint64_t> deleted_ids;
+        if (const JsonValue* del_v = j.find("deleted_track_ids"); del_v && del_v->is_array()) {
+            for (const auto& elem : del_v->as_array()) {
+                const uint64_t tid = elem.as_uint64(0);
+                if (tid != 0) deleted_ids.push_back(tid);
+            }
+        }
+
+        std::vector<DbLanSharedTrackExport> upserts;
+        if (const JsonValue* trk_v = j.find("tracks"); trk_v && trk_v->is_array()) {
+            const auto& arr = trk_v->as_array();
+            upserts.reserve(arr.size());
+            for (const auto& tj : arr) {
+                if (!tj.is_object()) continue;
+                const uint64_t tid = tj.get_uint64("id", 0);
+                if (tid == 0) continue;
+
+                DbLanSharedTrackExport exp;
+                exp.relative_path         = tj.get_str("rel_path");
+                exp.filename              = tj.get_str("filename");
+                exp.has_artwork           = tj.get_bool("has_art", false);
+
+                DbTrackRecord& r          = exp.track;
+                r.track_id                = tid;
+                r.mtime                   = tj.get_int64("mtime", 0);
+                r.file_size               = tj.get_uint64("size", 0);
+                r.title                   = tj.get_str("title");
+                r.artist                  = tj.get_str("artist");
+                r.album                   = tj.get_str("album");
+                r.album_artist            = tj.get_str("album_artist");
+                r.genre                   = tj.get_str("genre");
+                r.composer                = tj.get_str("composer");
+                r.publisher               = tj.get_str("publisher");
+                r.comment                 = tj.get_str("comment");
+                r.codec_type              = tj.get_str("codec");
+                r.year                    = static_cast<int>(tj.get_int64("year", 0));
+                r.track_num               = static_cast<int>(tj.get_int64("track_num", 0));
+                r.disc_num                = std::max(1, static_cast<int>(tj.get_int64("disc_num", 1)));
+                r.duration_sec            = tj.get_double("duration", 0.0);
+                r.bitrate_kbps            = static_cast<int>(tj.get_int64("bitrate", 0));
+                r.sample_rate             = static_cast<int>(tj.get_int64("sample_rate", 44100));
+                r.channels                = static_cast<int>(tj.get_int64("channels", 2));
+                r.has_album_gain          = tj.get_bool("has_ag", false);
+                r.album_gain_db           = r.has_album_gain ? static_cast<float>(tj.get_double("ag_db", 0.0)) : 0.0f;
+                r.has_track_gain          = tj.get_bool("has_tg", false);
+                r.track_gain_db           = r.has_track_gain ? static_cast<float>(tj.get_double("tg_db", 0.0)) : 0.0f;
+                r.tag_bpm                 = static_cast<float>(tj.get_double("tag_bpm", 0.0));
+                r.date_added              = tj.get_int64("date_added", 0);
+                r.last_updated_at         = tj.get_int64("updated_at", 0);
+                r.audio_hash              = tj.get_uint64("audio_hash", 0);
+                r.recording_key           = tj.get_uint64("recording_key", 0);
+                r.rating                  = 0;
+                r.play_count              = 0;
+                r.last_played_at          = 0;
+
+                if (const JsonValue* mj = tj.find("mir"); mj && mj->is_object()) {
+                    exp.has_mir           = true;
+                    MirTrackAnalysis& m   = exp.mir;
+                    m.track_id            = tid;
+                    m.status              = 1;
+                    m.mir_version         = static_cast<int>(mj->get_int64("ver", 0));
+                    m.nominal_bpm         = static_cast<float>(mj->get_double("bpm", 120.0));
+                    m.camelot_key         = static_cast<uint8_t>(std::clamp<int64_t>(mj->get_int64("key", 7), 0, 23));
+                    m.global_energy       = static_cast<float>(std::clamp(mj->get_double("energy", 0.7), 0.0, 1.0));
+                    m.arousal             = static_cast<float>(std::clamp(mj->get_double("arousal", 0.5), 0.0, 1.0));
+                    m.valence             = static_cast<float>(std::clamp(mj->get_double("valence", 0.5), 0.0, 1.0));
+
+                    const size_t n_beats  = static_cast<size_t>(std::max<int64_t>(0, mj->get_int64("n_beats", 0)));
+                    const std::string bb  = mj->get_str("beats_b64");
+                    if (n_beats > 0 && n_beats <= 32768 && !bb.empty() && base64_decode_bytes(bb, raw_beats)) {
+                        const size_t ts_bytes = n_beats * sizeof(double);
+                        if (raw_beats.size() >= ts_bytes + n_beats) {
+                            m.beat_timestamps.resize(n_beats);
+                            m.is_downbeat.resize(n_beats);
+                            std::memcpy(m.beat_timestamps.data(), raw_beats.data(), ts_bytes);
+                            std::memcpy(m.is_downbeat.data(), raw_beats.data() + ts_bytes, n_beats);
+                        }
+                    }
+
+                    const std::string wb = mj->get_str("wf_b64");
+                    if (!wb.empty() && base64_decode_bytes(wb, raw_wf) && raw_wf.size() <= 4096) {
+                        m.waveform_rgb = raw_wf;
+                    }
+
+                    if (const JsonValue* cv = mj->find("cues"); cv && cv->is_array()) {
+                        for (const auto& cj : cv->as_array()) {
+                            if (!cj.is_object() || m.cues.size() >= 16) break;
+                            CuePoint c{};
+                            c.type               = static_cast<SectionType>(std::clamp<int64_t>(cj.get_int64("type", 0), 0, 3));
+                            c.beat_index         = static_cast<uint32_t>(std::max<int64_t>(0, cj.get_int64("beat_idx", 0)));
+                            c.timestamp_sec      = cj.get_double("ts", 0.0);
+                            c.phrase_length_bars = static_cast<uint8_t>(std::clamp<int64_t>(cj.get_int64("bars", 8), 1, 64));
+                            c.camelot_key        = static_cast<uint8_t>(std::clamp<int64_t>(cj.get_int64("key", 7), 0, 23));
+                            c.rms_low            = static_cast<float>(cj.get_double("rl", 0.0));
+                            c.rms_mid            = static_cast<float>(cj.get_double("rm", 0.0));
+                            c.rms_high           = static_cast<float>(cj.get_double("rh", 0.0));
+                            c.vocal_activity     = static_cast<float>(std::clamp(cj.get_double("vp", 0.0), 0.0, 1.0));
+                            c.side_mid_ratio     = static_cast<float>(std::clamp(cj.get_double("smr", 0.0), 0.0, 4.0));
+                            c.onset_density      = static_cast<float>(std::clamp(cj.get_double("od", 0.0), 0.0, 1.0));
+                            const std::string mb = cj.get_str("mfcc_b64");
+                            if (!mb.empty() && base64_decode_bytes(mb, raw_mfcc) &&
+                                raw_mfcc.size() >= sizeof(c.mfcc_mean)) {
+                                std::memcpy(c.mfcc_mean, raw_mfcc.data(), sizeof(c.mfcc_mean));
+                            }
+                            m.cues.push_back(c);
+                        }
+                    }
+                }
+
+                upserts.push_back(std::move(exp));
+            }
+        }
+
+        if (!upserts.empty() || !deleted_ids.empty()) {
+            any_mutation = true;
+        }
+        if (!db->apply_remote_catalog_page(peer_uuid, upserts, deleted_ids, server_rev, !has_more)) {
+            if (out_err) *out_err = "Failed to persist synced remote catalog page";
+            return false;
+        }
+
+        if (!has_more || next_after == 0 || next_after <= after_id) {
+            break;
+        }
+        after_id = next_after;
+    }
+
+    const int cached_cnt = static_cast<int>(db->count_cached_remote_tracks(peer_uuid));
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (auto& rt : peers_) {
+            if (rt.db_peer.peer_uuid == peer_uuid) {
+                rt.db_peer.last_synced_rev  = server_rev;
+                rt.db_peer.remote_track_cnt = cached_cnt;
+                rt.remote_catalog_rev       = server_rev;
+                break;
+            }
+        }
+    }
+
+    if (any_mutation || since_rev != server_rev) {
+        catalog_generation_.fetch_add(1, std::memory_order_release);
+    }
+    return true;
+}
+
+void LanMeshService::sync_all_paired_peers_async() {
+    if (enabled_.load()) {
+        trigger_immediate_heartbeat();
+    }
+}
+
+bool LanMeshService::clear_peer_cached_catalog(const std::string& peer_uuid, bool trigger_resync_if_online) {
+    DatabaseManager* db = nullptr;
+    bool is_online_unmuted = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        db = db_;
+        for (auto& rt : peers_) {
+            if (rt.db_peer.peer_uuid == peer_uuid) {
+                rt.db_peer.last_synced_rev  = 0;
+                rt.db_peer.remote_track_cnt = 0;
+                is_online_unmuted = rt.online && !rt.db_peer.muted;
+                break;
+            }
+        }
+    }
+    if (!db) return false;
+    const bool ok = db->clear_remote_peer_catalog(peer_uuid);
+    catalog_generation_.fetch_add(1, std::memory_order_release);
+    if (ok && trigger_resync_if_online && is_online_unmuted && enabled_.load()) {
+        trigger_immediate_heartbeat();
+    }
+    return ok;
+}
+
+bool LanMeshService::fetch_peer_artwork(const std::string& peer_uuid,
+                                        uint64_t remote_track_id,
+                                        std::vector<uint8_t>& out_bytes,
+                                        std::string* out_mime) {
+    out_bytes.clear();
+    if (out_mime) out_mime->clear();
+    if (peer_uuid.empty() || remote_track_id == 0 || !enabled_.load()) return false;
+
+    HttpsClientResult res;
+    const std::string target = "/xcmusic/v1/artwork/" + std::to_string(remote_track_id);
+    if (!request_paired_peer(peer_uuid, "GET", target, {}, {}, res)) {
+        return false;
+    }
+    if (res.status != 200 || res.body.empty() || res.body.size() > (16u * 1024u * 1024u)) {
+        return false;
+    }
+    out_bytes.assign(reinterpret_cast<const uint8_t*>(res.body.data()),
+                     reinterpret_cast<const uint8_t*>(res.body.data()) + res.body.size());
+    if (out_mime) {
+        *out_mime = res.get_header("Content-Type");
+    }
+    return true;
 }
 
 bool LanMeshService::request_paired_peer(
@@ -1258,7 +1921,7 @@ bool LanMeshService::request_paired_peer(
     HttpsClientOptions opts;
     opts.host                    = peer.last_host;
     opts.port                    = peer.https_port;
-    opts.connect_timeout_ms      = 1500;
+    opts.connect_timeout_ms      = 3000;
     opts.io_timeout_ms           = 8000;
     opts.client_identity         = &my_id;
     opts.expected_server_cert_fp = peer.cert_fingerprint;
@@ -1270,11 +1933,67 @@ bool LanMeshService::request_paired_peer(
     return https_request_oneshot(opts, method, target, hdrs, body, out_res, sink);
 }
 
+bool LanMeshService::resolve_paired_peer_endpoint(const std::string& peer_uuid,
+                                                  PairedPeerEndpoint& out_ep) const {
+    out_ep = PairedPeerEndpoint{};
+    if (peer_uuid.empty() || !enabled_.load()) return false;
+
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    for (const auto& rt : peers_) {
+        if (rt.db_peer.peer_uuid == peer_uuid) {
+            if (rt.db_peer.muted || rt.db_peer.last_host.empty() || rt.db_peer.https_port == 0) {
+                return false;
+            }
+            out_ep.peer_uuid        = rt.db_peer.peer_uuid;
+            out_ep.display_name     = rt.db_peer.display_name;
+            out_ep.host             = rt.db_peer.last_host;
+            out_ep.https_port       = rt.db_peer.https_port;
+            out_ep.cert_fingerprint = rt.db_peer.cert_fingerprint;
+            out_ep.auth_token_hex   = rt.db_peer.auth_token_hex;
+            out_ep.local_identity   = identity_;
+            out_ep.online           = rt.online;
+            out_ep.muted            = rt.db_peer.muted;
+            return true;
+        }
+    }
+    return false;
+}
+
+void LanMeshService::report_peer_stream_result(const std::string& peer_uuid, bool ok, float rtt_ms) {
+    if (peer_uuid.empty()) return;
+    bool trigger_hb = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (auto& rt : peers_) {
+            if (rt.db_peer.peer_uuid == peer_uuid) {
+                if (ok) {
+                    rt.consecutive_failures = 0;
+                    if (rtt_ms > 0.0f) {
+                        rt.ewma_rtt_ms = (rt.ewma_rtt_ms <= 0.0f)
+                                             ? rtt_ms
+                                             : (0.20f * rtt_ms + 0.80f * rt.ewma_rtt_ms);
+                    }
+                    const float rtt_bonus = std::clamp(1.0f - (rt.ewma_rtt_ms / 250.0f) * 0.25f, 0.75f, 1.0f);
+                    rt.reliability_score  = std::min(1.0f, rt.reliability_score * 0.90f + 0.10f * rtt_bonus);
+                } else {
+                    rt.consecutive_failures++;
+                    rt.reliability_score *= 0.50f;
+                    trigger_hb = true;
+                }
+                break;
+            }
+        }
+    }
+    if (trigger_hb && enabled_.load()) {
+        trigger_immediate_heartbeat();
+    }
+}
+
 // =============================================================================
 // Background UDP Discovery + Heartbeat RTT/Reliability Worker
 // =============================================================================
-void LanMeshService::send_discovery_beacon() {
-    if (!udp_sock_.valid() || !enabled_.load()) return;
+std::string LanMeshService::build_discovery_beacon_payload(bool is_reply, uint16_t* out_disc_port) {
+    if (!enabled_.load()) return {};
 
     std::string uuid, name, fp;
     uint16_t https_port = server_.bound_port();
@@ -1288,7 +2007,8 @@ void LanMeshService::send_discovery_beacon() {
         disc_port = (override_discovery_port_ != 0) ? override_discovery_port_ : cfg_.discovery_port;
         db        = db_;
     }
-    if (uuid.empty() || https_port == 0 || disc_port == 0) return;
+    if (out_disc_port) *out_disc_port = disc_port;
+    if (uuid.empty() || https_port == 0 || disc_port == 0) return {};
 
     int64_t rev = 1;
     size_t shared_cnt = 0;
@@ -1306,23 +2026,38 @@ void LanMeshService::send_discovery_beacon() {
     j.set_str("fp", fp);
     j.set_int("tracks", static_cast<int64_t>(shared_cnt));
     j.set_int("rev", rev);
-    std::string payload = j.dump();
+    if (is_reply) {
+        j.set_bool("reply", true);
+    }
+    return j.dump();
+}
+
+void LanMeshService::send_discovery_beacon() {
+    if (!udp_sock_.valid() || !enabled_.load()) return;
+
+    uint16_t disc_port = 0;
+    std::string payload = build_discovery_beacon_payload(false, &disc_port);
+    if (payload.empty() || disc_port == 0) return;
 
     if (enable_multicast_) {
-        udp_send_to(udp_sock_, kLanMulticastGroup, disc_port, payload.data(), payload.size());
+        udp_join_multicast_all_interfaces(udp_sock_, kLanMulticastGroup);
+        udp_send_multicast_all_interfaces(udp_sock_, kLanMulticastGroup, disc_port,
+                                          payload.data(), payload.size());
     }
     for (const auto& iface : list_local_ipv4_interfaces()) {
         if (!iface.is_loopback && !iface.broadcast_ip.empty()) {
             udp_send_to(udp_sock_, iface.broadcast_ip, disc_port, payload.data(), payload.size());
         }
     }
-    // Also send to loopback broadcast + unicast so multiple local instances discover each other cleanly
+    // Limited IPv4 broadcast + loopback broadcast/unicast so multi-adapter Win7 & local instances discover reliably
+    udp_send_to(udp_sock_, "255.255.255.255", disc_port, payload.data(), payload.size());
     udp_send_to(udp_sock_, "127.255.255.255", disc_port, payload.data(), payload.size());
     udp_send_to(udp_sock_, "127.0.0.1", disc_port, payload.data(), payload.size());
 }
 
 void LanMeshService::process_discovery_packet(const std::string& payload,
-                                              const std::string& sender_ip) {
+                                              const std::string& sender_ip,
+                                              uint16_t sender_port) {
     JsonValue j;
     if (!JsonValue::parse(payload, j) || !j.is_object()) return;
     if (j.get_str("magic") != "XCM1") return;
@@ -1333,6 +2068,7 @@ void LanMeshService::process_discovery_packet(const std::string& payload,
     std::string fp        = j.get_str("fp");
     int tracks            = static_cast<int>(j.get_int64("tracks", 0));
     int64_t rev           = j.get_int64("rev", 1);
+    bool is_reply         = j.get_bool("reply", false);
 
     if (peer_uuid.empty() || port_i64 <= 0 || port_i64 > 65535 || fp.size() != 64 || sender_ip.empty()) {
         return;
@@ -1340,14 +2076,41 @@ void LanMeshService::process_discovery_packet(const std::string& payload,
     const uint16_t https_port = static_cast<uint16_t>(port_i64);
     const int64_t now         = now_unix_sec();
 
-    bool need_ping = false;
+    bool need_ping       = false;
+    bool should_echo_uni = false;
+    DatabaseManager* db_ack = nullptr;
+    DbLanNodeConfig cfg_snap;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (peer_uuid == identity_.node_uuid) {
             return; // Ignore own beacon
         }
 
+        if (sender_ip.rfind("127.", 0) != 0 && !firewall_status_.verified_working) {
+            firewall_status_.verified_working = true;
+            const std::string ack = make_firewall_port_sig(bound_discovery_port_.load(), server_.bound_port());
+            if (!ack.empty() && cfg_.firewall_ack_sig != ack) {
+                cfg_.firewall_ack_sig = ack;
+                cfg_snap              = cfg_;
+                db_ack                = db_;
+            }
+        }
+
+        if (!is_reply) {
+            const int64_t now_ms = now_steady_ms();
+            const std::string echo_key = peer_uuid + "@" + sender_ip + ":" + std::to_string(sender_port);
+            auto it = last_unicast_echo_ms_.find(echo_key);
+            if (it == last_unicast_echo_ms_.end() || (now_ms - it->second) >= 1500) {
+                last_unicast_echo_ms_[echo_key] = now_ms;
+                should_echo_uni = true;
+            }
+            if (last_unicast_echo_ms_.size() > 128) {
+                last_unicast_echo_ms_.clear();
+            }
+        }
+
         // Check if this UUID is already a paired peer (e.g. came online or changed DHCP IP/port)
+        bool matched_paired = false;
         for (auto& rt : peers_) {
             if (rt.db_peer.peer_uuid == peer_uuid) {
                 if (constant_time_equal(rt.db_peer.cert_fingerprint, fp)) {
@@ -1360,33 +2123,59 @@ void LanMeshService::process_discovery_packet(const std::string& payload,
                         need_ping = true;
                     }
                 }
-                return;
+                matched_paired = true;
+                break;
             }
         }
 
         // Unpaired LAN peer: upsert into discovered_
-        for (auto& d : discovered_) {
-            if (d.peer_uuid == peer_uuid) {
-                d.display_name     = peer_name.empty() ? sender_ip : peer_name;
-                d.host             = sender_ip;
-                d.https_port       = https_port;
-                d.cert_fingerprint = fp;
-                d.shared_tracks    = tracks;
-                d.catalog_revision = rev;
-                d.last_seen_unix   = now;
-                return;
+        if (!matched_paired) {
+            bool updated_disc = false;
+            for (auto& d : discovered_) {
+                if (d.peer_uuid == peer_uuid) {
+                    d.display_name     = peer_name.empty() ? sender_ip : peer_name;
+                    d.host             = sender_ip;
+                    d.https_port       = https_port;
+                    d.cert_fingerprint = fp;
+                    d.shared_tracks    = tracks;
+                    d.catalog_revision = rev;
+                    d.last_seen_unix   = now;
+                    updated_disc       = true;
+                    break;
+                }
+            }
+            if (!updated_disc) {
+                DiscoveredLanPeer dp;
+                dp.peer_uuid        = peer_uuid;
+                dp.display_name     = peer_name.empty() ? sender_ip : peer_name;
+                dp.host             = sender_ip;
+                dp.https_port       = https_port;
+                dp.cert_fingerprint = fp;
+                dp.shared_tracks    = tracks;
+                dp.catalog_revision = rev;
+                dp.last_seen_unix   = now;
+                discovered_.push_back(std::move(dp));
             }
         }
-        DiscoveredLanPeer dp;
-        dp.peer_uuid        = peer_uuid;
-        dp.display_name     = peer_name.empty() ? sender_ip : peer_name;
-        dp.host             = sender_ip;
-        dp.https_port       = https_port;
-        dp.cert_fingerprint = fp;
-        dp.shared_tracks    = tracks;
-        dp.catalog_revision = rev;
-        dp.last_seen_unix   = now;
-        discovered_.push_back(std::move(dp));
+    }
+
+    if (db_ack) {
+        db_ack->save_lan_node_config(cfg_snap);
+    }
+
+    // Send a direct unicast UDP reply back to the sender so discovery works even when
+    // Wi-Fi AP multicast filtering or multi-NIC routing is asymmetric!
+    if (should_echo_uni && udp_sock_.valid()) {
+        uint16_t disc_port = 0;
+        std::string reply_payload = build_discovery_beacon_payload(true, &disc_port);
+        if (!reply_payload.empty()) {
+            if (sender_port > 0) {
+                udp_send_to(udp_sock_, sender_ip, sender_port, reply_payload.data(), reply_payload.size());
+            }
+            if (disc_port > 0 && disc_port != sender_port) {
+                udp_send_to(udp_sock_, sender_ip, disc_port, reply_payload.data(), reply_payload.size());
+            }
+        }
     }
 
     if (need_ping) {
@@ -1410,8 +2199,8 @@ bool LanMeshService::ping_single_peer(const DbNetworkPeer& peer,
     HttpsClientOptions opts;
     opts.host                    = host;
     opts.port                    = port;
-    opts.connect_timeout_ms      = 800;
-    opts.io_timeout_ms           = 1500;
+    opts.connect_timeout_ms      = 1500;
+    opts.io_timeout_ms           = 2000;
     opts.client_identity         = &my_id;
     opts.expected_server_cert_fp = peer.cert_fingerprint;
 
@@ -1433,11 +2222,13 @@ bool LanMeshService::ping_single_peer(const DbNetworkPeer& peer,
         int64_t remote_rev       = j.get_int64("catalog_revision", 1);
         DatabaseManager* db      = nullptr;
 
+        bool became_online = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             db = db_;
             for (auto& rt : peers_) {
                 if (rt.db_peer.peer_uuid == peer.peer_uuid) {
+                    became_online             = !rt.online;
                     rt.online                 = true;
                     rt.consecutive_failures   = 0;
                     rt.ewma_rtt_ms            = (rt.ewma_rtt_ms <= 0.0f)
@@ -1460,10 +2251,14 @@ bool LanMeshService::ping_single_peer(const DbNetworkPeer& peer,
         if (db) {
             db->update_network_peer_seen(peer.peer_uuid, remote_name, host, port, now, remote_tracks);
         }
+        if (became_online) {
+            catalog_generation_.fetch_add(1, std::memory_order_release);
+        }
         return true;
     }
 
     // If the remote peer explicitly returned 401/403 (e.g. unpaired while we were offline), mark offline immediately
+    bool became_offline = false;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         for (auto& rt : peers_) {
@@ -1471,11 +2266,15 @@ bool LanMeshService::ping_single_peer(const DbNetworkPeer& peer,
                 rt.consecutive_failures++;
                 rt.reliability_score *= 0.45f;
                 if (res.status == 401 || res.status == 403 || rt.consecutive_failures >= 1) {
+                    if (rt.online) became_offline = true;
                     rt.online = false;
                 }
                 break;
             }
         }
+    }
+    if (became_offline) {
+        catalog_generation_.fetch_add(1, std::memory_order_release);
     }
     return false;
 }
@@ -1492,7 +2291,23 @@ void LanMeshService::poll_paired_peers_once() {
     }
     for (const auto& p : snapshot) {
         if (!bg_running_.load()) break;
-        ping_single_peer(p, p.last_host, p.https_port);
+        if (!ping_single_peer(p, p.last_host, p.https_port)) {
+            continue;
+        }
+        bool need_sync = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            for (const auto& rt : peers_) {
+                if (rt.db_peer.peer_uuid == p.peer_uuid && rt.online && !rt.db_peer.muted) {
+                    need_sync = (rt.db_peer.last_synced_rev == 0) ||
+                                (rt.db_peer.last_synced_rev != rt.remote_catalog_rev);
+                    break;
+                }
+            }
+        }
+        if (need_sync && bg_running_.load()) {
+            sync_peer_catalog_now(p.peer_uuid, nullptr);
+        }
     }
 }
 
@@ -1520,7 +2335,7 @@ void LanMeshService::discovery_and_heartbeat_loop() {
             uint16_t sender_port = 0;
             int n = udp_recv_from(udp_sock_, 100, buf, sizeof(buf), sender_ip, sender_port);
             while (n > 0 && bg_running_.load()) {
-                process_discovery_packet(std::string(buf, static_cast<size_t>(n)), sender_ip);
+                process_discovery_packet(std::string(buf, static_cast<size_t>(n)), sender_ip, sender_port);
                 n = udp_recv_from(udp_sock_, 0, buf, sizeof(buf), sender_ip, sender_port);
             }
         } else {

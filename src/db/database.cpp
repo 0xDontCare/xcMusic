@@ -1,4 +1,5 @@
 #include "db/database.hpp"
+#include "db/library_scanner.hpp"
 #include "platform/platform_fs.hpp"
 
 #include <algorithm>
@@ -6,10 +7,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 #include <xxhash.h>
 
 namespace xcm {
@@ -129,6 +132,9 @@ void hydrate_track_row_from_stmt(sqlite3_stmt* stmt, DbTrackRecord& r) {
     r.mir_version     = sqlite3_column_int(stmt, 52);
     r.arousal         = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 53), 0.0, 1.0));
     r.valence         = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 54), 0.0, 1.0));
+    r.audio_hash      = static_cast<uint64_t>(sqlite3_column_int64(stmt, 55));
+    r.recording_key   = DatabaseManager::compute_recording_key(
+        r.artist, r.album, r.disc_num, r.track_num, r.title);
 
     // Authoritative BPM precedence: populated tag_bpm (file tag or DB override) overrides MIR nominal_bpm
     if (r.tag_bpm > 0.0f) {
@@ -167,7 +173,8 @@ static constexpr const char* kSelectTrackFullColumnsSql = R"SQL(
         o.album_gain_db, o.track_gain_db,
         COALESCE(a.mir_version, 0),
         COALESCE(a.arousal, 0.5),
-        COALESCE(a.valence, 0.5)
+        COALESCE(a.valence, 0.5),
+        COALESCE(t.audio_hash, 0)
     FROM tracks t
     LEFT JOIN autodj_analysis a ON a.track_id = t.track_id
     LEFT JOIN track_metadata_overrides o ON o.track_id = t.track_id
@@ -494,7 +501,8 @@ bool DatabaseManager::initialize_schema() {
             cert_pem         TEXT NOT NULL DEFAULT '',
             privkey_pem      TEXT NOT NULL DEFAULT '',
             cert_fingerprint TEXT NOT NULL DEFAULT '',
-            catalog_revision INTEGER NOT NULL DEFAULT 1
+            catalog_revision INTEGER NOT NULL DEFAULT 1,
+            firewall_ack_sig TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS network_peers (
@@ -510,6 +518,125 @@ bool DatabaseManager::initialize_schema() {
             remote_track_cnt INTEGER NOT NULL DEFAULT 0,
             muted            INTEGER NOT NULL DEFAULT 0
         );
+
+        CREATE TABLE IF NOT EXISTS lan_deleted_tracks (
+            track_id    INTEGER PRIMARY KEY,
+            deleted_rev INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_lan_deleted_rev ON lan_deleted_tracks(deleted_rev);
+
+        CREATE TABLE IF NOT EXISTS remote_tracks (
+            peer_uuid          TEXT NOT NULL REFERENCES network_peers(peer_uuid) ON DELETE CASCADE,
+            remote_track_id    INTEGER NOT NULL,
+            synthetic_track_id INTEGER NOT NULL UNIQUE,
+            relative_path      TEXT NOT NULL DEFAULT '',
+            filename           TEXT NOT NULL DEFAULT '',
+            mtime              INTEGER NOT NULL DEFAULT 0,
+            file_size          INTEGER NOT NULL DEFAULT 0,
+            title              TEXT NOT NULL DEFAULT '',
+            artist             TEXT NOT NULL DEFAULT '',
+            artist_hash        INTEGER NOT NULL DEFAULT 0,
+            album              TEXT NOT NULL DEFAULT '',
+            album_hash         INTEGER NOT NULL DEFAULT 0,
+            album_artist       TEXT NOT NULL DEFAULT '',
+            genre              TEXT NOT NULL DEFAULT '',
+            composer           TEXT NOT NULL DEFAULT '',
+            publisher          TEXT NOT NULL DEFAULT '',
+            comment            TEXT NOT NULL DEFAULT '',
+            codec_type         TEXT NOT NULL DEFAULT '',
+            year               INTEGER NOT NULL DEFAULT 0,
+            track_num          INTEGER NOT NULL DEFAULT 0,
+            disc_num           INTEGER NOT NULL DEFAULT 1,
+            duration_sec       REAL NOT NULL DEFAULT 0.0,
+            bitrate_kbps       INTEGER NOT NULL DEFAULT 0,
+            sample_rate        INTEGER NOT NULL DEFAULT 44100,
+            channels           INTEGER NOT NULL DEFAULT 2,
+            has_album_gain     INTEGER NOT NULL DEFAULT 0,
+            album_gain_db      REAL,
+            has_track_gain     INTEGER NOT NULL DEFAULT 0,
+            track_gain_db      REAL,
+            tag_bpm            REAL NOT NULL DEFAULT 0.0,
+            date_added         INTEGER NOT NULL DEFAULT 0,
+            last_updated_at    INTEGER NOT NULL DEFAULT 0,
+            audio_hash         INTEGER NOT NULL DEFAULT 0,
+            recording_key      INTEGER NOT NULL DEFAULT 0,
+            has_artwork        INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (peer_uuid, remote_track_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_remote_tracks_peer   ON remote_tracks(peer_uuid);
+        CREATE INDEX IF NOT EXISTS idx_remote_tracks_reckey ON remote_tracks(recording_key);
+        CREATE INDEX IF NOT EXISTS idx_remote_tracks_ahash  ON remote_tracks(audio_hash);
+
+        CREATE TABLE IF NOT EXISTS remote_autodj_analysis (
+            peer_uuid      TEXT NOT NULL,
+            remote_track_id INTEGER NOT NULL,
+            status         INTEGER NOT NULL DEFAULT 0,
+            nominal_bpm    REAL NOT NULL DEFAULT 0.0,
+            camelot_key    INTEGER NOT NULL DEFAULT 7,
+            global_energy  REAL NOT NULL DEFAULT 0.7,
+            num_beats      INTEGER NOT NULL DEFAULT 0,
+            beats_blob     BLOB,
+            mir_version    INTEGER NOT NULL DEFAULT 0,
+            waveform_blob  BLOB,
+            arousal        REAL NOT NULL DEFAULT 0.5,
+            valence        REAL NOT NULL DEFAULT 0.5,
+            PRIMARY KEY (peer_uuid, remote_track_id),
+            FOREIGN KEY (peer_uuid, remote_track_id)
+                REFERENCES remote_tracks(peer_uuid, remote_track_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS remote_autodj_cues (
+            peer_uuid      TEXT NOT NULL,
+            remote_track_id INTEGER NOT NULL,
+            cue_index      INTEGER NOT NULL,
+            section_type   INTEGER NOT NULL,
+            beat_index     INTEGER NOT NULL,
+            timestamp_sec  REAL NOT NULL,
+            phrase_bars    INTEGER NOT NULL,
+            camelot_key    INTEGER NOT NULL,
+            rms_low        REAL NOT NULL,
+            rms_mid        REAL NOT NULL,
+            rms_high       REAL NOT NULL,
+            vocal_prob     REAL NOT NULL,
+            mfcc_blob      BLOB NOT NULL,
+            side_mid_ratio REAL NOT NULL DEFAULT 0.0,
+            onset_density  REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (peer_uuid, remote_track_id, cue_index),
+            FOREIGN KEY (peer_uuid, remote_track_id)
+                REFERENCES remote_tracks(peer_uuid, remote_track_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS remote_user_stats (
+            recording_key  INTEGER PRIMARY KEY,
+            rating         INTEGER NOT NULL DEFAULT 0,
+            play_count     INTEGER NOT NULL DEFAULT 0,
+            last_played_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS remote_play_history (
+            history_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            synthetic_id    INTEGER NOT NULL DEFAULT 0,
+            stream_uri      TEXT NOT NULL DEFAULT '',
+            title           TEXT NOT NULL DEFAULT '',
+            artist          TEXT NOT NULL DEFAULT '',
+            album           TEXT NOT NULL DEFAULT '',
+            duration_sec    REAL NOT NULL DEFAULT 0.0,
+            played_at       INTEGER NOT NULL,
+            autodj_session  INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_remote_play_history_time ON remote_play_history(played_at DESC);
+
+        CREATE TABLE IF NOT EXISTS playlist_remote_items (
+            item_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            playlist_id        INTEGER NOT NULL REFERENCES playlists(playlist_id) ON DELETE CASCADE,
+            position           INTEGER NOT NULL,
+            synthetic_track_id INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_playlist_remote_items_pl ON playlist_remote_items(playlist_id, position);
     )SQL";
 
     if (!execute_sql_unlocked(kSchemaSql)) {
@@ -594,6 +721,14 @@ bool DatabaseManager::initialize_schema() {
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE library_folders ADD COLUMN share_on_lan INTEGER NOT NULL DEFAULT 0;",
                  nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE lan_node_config ADD COLUMN firewall_ack_sig TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN audio_hash INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN recording_key INTEGER NOT NULL DEFAULT 0;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN lan_updated_rev INTEGER NOT NULL DEFAULT 1;",
+                 nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "INSERT OR IGNORE INTO lan_node_config(id, lan_enabled, https_port, discovery_port, catalog_revision) VALUES (1, 0, 42871, 42870, 1);",
                  nullptr, nullptr, nullptr);
     // Note (Phase 9 / Phase 16): Never force automatic MIR re-analysis on mir_version bumps;
@@ -642,6 +777,22 @@ bool DatabaseManager::remove_library_folder(const std::string& path) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!db_ || path.empty()) return false;
 
+    // Collect track_ids in this folder before deleting the folder row so paired peers prune them
+    std::vector<uint64_t> folder_tids;
+    {
+        sqlite3_stmt* ts = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT track_id, filepath FROM tracks;", -1, &ts, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(ts) == SQLITE_ROW) {
+                uint64_t tid = static_cast<uint64_t>(sqlite3_column_int64(ts, 0));
+                std::string fp = safe_column_text(ts, 1);
+                if (path_is_within_directory(fp, path)) {
+                    folder_tids.push_back(tid);
+                }
+            }
+            sqlite3_finalize(ts);
+        }
+    }
+
     static constexpr const char* kSql = "DELETE FROM library_folders WHERE path = ?1;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
@@ -650,7 +801,21 @@ bool DatabaseManager::remove_library_folder(const std::string& path) {
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
     if (ok) {
-        bump_lan_catalog_revision_unlocked();
+        const int64_t rev = bump_lan_catalog_revision_unlocked();
+        sqlite3_stmt* del_log = nullptr;
+        if (!folder_tids.empty() &&
+            sqlite3_prepare_v2(db_,
+                               "INSERT INTO lan_deleted_tracks(track_id, deleted_rev) VALUES (?1, ?2) "
+                               "ON CONFLICT(track_id) DO UPDATE SET deleted_rev = excluded.deleted_rev;",
+                               -1, &del_log, nullptr) == SQLITE_OK) {
+            for (uint64_t tid : folder_tids) {
+                sqlite3_reset(del_log);
+                sqlite3_bind_int64(del_log, 1, static_cast<sqlite3_int64>(tid));
+                sqlite3_bind_int64(del_log, 2, rev);
+                sqlite3_step(del_log);
+            }
+            sqlite3_finalize(del_log);
+        }
     }
     return ok;
 }
@@ -708,7 +873,56 @@ bool DatabaseManager::set_library_folder_share_on_lan(const std::string& path, b
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE) && (sqlite3_changes(db_) > 0);
     sqlite3_finalize(stmt);
     if (ok) {
-        bump_lan_catalog_revision_unlocked();
+        const int64_t rev = bump_lan_catalog_revision_unlocked();
+        std::vector<uint64_t> folder_tids;
+        sqlite3_stmt* ts = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT track_id, filepath FROM tracks;", -1, &ts, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(ts) == SQLITE_ROW) {
+                uint64_t tid = static_cast<uint64_t>(sqlite3_column_int64(ts, 0));
+                std::string fp = safe_column_text(ts, 1);
+                if (path_is_within_directory(fp, path)) {
+                    folder_tids.push_back(tid);
+                }
+            }
+            sqlite3_finalize(ts);
+        }
+        if (!folder_tids.empty()) {
+            if (share_on_lan) {
+                sqlite3_stmt* u_stmt = nullptr;
+                sqlite3_stmt* d_stmt = nullptr;
+                sqlite3_prepare_v2(db_, "UPDATE tracks SET lan_updated_rev = ?2 WHERE track_id = ?1;", -1, &u_stmt, nullptr);
+                sqlite3_prepare_v2(db_, "DELETE FROM lan_deleted_tracks WHERE track_id = ?1;", -1, &d_stmt, nullptr);
+                for (uint64_t tid : folder_tids) {
+                    if (u_stmt) {
+                        sqlite3_reset(u_stmt);
+                        sqlite3_bind_int64(u_stmt, 1, static_cast<sqlite3_int64>(tid));
+                        sqlite3_bind_int64(u_stmt, 2, rev);
+                        sqlite3_step(u_stmt);
+                    }
+                    if (d_stmt) {
+                        sqlite3_reset(d_stmt);
+                        sqlite3_bind_int64(d_stmt, 1, static_cast<sqlite3_int64>(tid));
+                        sqlite3_step(d_stmt);
+                    }
+                }
+                if (u_stmt) sqlite3_finalize(u_stmt);
+                if (d_stmt) sqlite3_finalize(d_stmt);
+            } else {
+                sqlite3_stmt* t_stmt = nullptr;
+                if (sqlite3_prepare_v2(db_,
+                                       "INSERT INTO lan_deleted_tracks(track_id, deleted_rev) VALUES (?1, ?2) "
+                                       "ON CONFLICT(track_id) DO UPDATE SET deleted_rev = excluded.deleted_rev;",
+                                       -1, &t_stmt, nullptr) == SQLITE_OK) {
+                    for (uint64_t tid : folder_tids) {
+                        sqlite3_reset(t_stmt);
+                        sqlite3_bind_int64(t_stmt, 1, static_cast<sqlite3_int64>(tid));
+                        sqlite3_bind_int64(t_stmt, 2, rev);
+                        sqlite3_step(t_stmt);
+                    }
+                    sqlite3_finalize(t_stmt);
+                }
+            }
+        }
     }
     return ok;
 }
@@ -819,6 +1033,11 @@ bool DatabaseManager::upsert_track_unlocked(const DbTrackRecord& rec,
     sqlite3_bind_double(stmt_track, 26, static_cast<double>(std::max(0.0f, rec.tag_bpm)));
     sqlite3_bind_int64(stmt_track,  27, added_ts);
     sqlite3_bind_int64(stmt_track,  28, updated_ts);
+    const uint64_t rec_key = (rec.recording_key != 0)
+                                 ? rec.recording_key
+                                 : compute_recording_key(rec.artist, rec.album, rec.disc_num, rec.track_num, rec.title);
+    sqlite3_bind_int64(stmt_track,  29, static_cast<sqlite3_int64>(rec.audio_hash));
+    sqlite3_bind_int64(stmt_track,  30, static_cast<sqlite3_int64>(rec_key));
 
     if (sqlite3_step(stmt_track) != SQLITE_DONE) {
         return false;
@@ -854,13 +1073,15 @@ bool DatabaseManager::upsert_tracks_batch(const std::vector<DbTrackRecord>& reco
             title, artist, artist_hash, album, album_hash,
             album_artist, genre, composer, publisher, comment, codec_type,
             year, track_num, disc_num, duration_sec, bitrate_kbps, sample_rate, channels, rating,
-            album_gain_db, track_gain_db, tag_bpm, date_added, last_updated_at
+            album_gain_db, track_gain_db, tag_bpm, date_added, last_updated_at,
+            audio_hash, recording_key
         ) VALUES (
             ?1, ?2, ?3, ?4,
             ?5, ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
-            ?24, ?25, ?26, ?27, ?28
+            ?24, ?25, ?26, ?27, ?28,
+            ?29, ?30
         )
         ON CONFLICT(filepath) DO UPDATE SET
             mtime           = excluded.mtime,
@@ -887,7 +1108,9 @@ bool DatabaseManager::upsert_tracks_batch(const std::vector<DbTrackRecord>& reco
             track_gain_db   = excluded.track_gain_db,
             tag_bpm         = excluded.tag_bpm,
             date_added      = CASE WHEN tracks.date_added > 0 THEN tracks.date_added ELSE excluded.date_added END,
-            last_updated_at = excluded.last_updated_at;
+            last_updated_at = excluded.last_updated_at,
+            audio_hash      = CASE WHEN excluded.audio_hash != 0 THEN excluded.audio_hash ELSE tracks.audio_hash END,
+            recording_key   = excluded.recording_key;
     )SQL";
 
     static constexpr const char* kUpsertMirSql = R"SQL(
@@ -904,10 +1127,29 @@ bool DatabaseManager::upsert_tracks_batch(const std::vector<DbTrackRecord>& reco
     sqlite3_prepare_v2(db_, kUpsertMirSql, -1, &stmt_mir, nullptr);
 
     execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
+    const int64_t new_rev = bump_lan_catalog_revision_unlocked();
+    sqlite3_stmt* stmt_rev = nullptr;
+    sqlite3_stmt* stmt_clr = nullptr;
+    sqlite3_prepare_v2(db_, "UPDATE tracks SET lan_updated_rev = ?2 WHERE filepath = ?1;", -1, &stmt_rev, nullptr);
+    sqlite3_prepare_v2(db_, "DELETE FROM lan_deleted_tracks WHERE track_id = (SELECT track_id FROM tracks WHERE filepath = ?1);",
+                       -1, &stmt_clr, nullptr);
     for (const auto& rec : records) {
-        upsert_track_unlocked(rec, stmt_track, stmt_mir);
+        if (upsert_track_unlocked(rec, stmt_track, stmt_mir)) {
+            if (stmt_rev) {
+                sqlite3_reset(stmt_rev);
+                sqlite3_bind_text(stmt_rev, 1, rec.filepath.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(stmt_rev, 2, new_rev);
+                sqlite3_step(stmt_rev);
+            }
+            if (stmt_clr) {
+                sqlite3_reset(stmt_clr);
+                sqlite3_bind_text(stmt_clr, 1, rec.filepath.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(stmt_clr);
+            }
+        }
     }
-    bump_lan_catalog_revision_unlocked();
+    if (stmt_rev) sqlite3_finalize(stmt_rev);
+    if (stmt_clr) sqlite3_finalize(stmt_clr);
     bool ok = execute_sql_unlocked("COMMIT;");
 
     if (stmt_mir) sqlite3_finalize(stmt_mir);
@@ -1167,10 +1409,13 @@ bool DatabaseManager::save_track_metadata_override(const DbTrackMetadataOverride
     sqlite3_finalize(stmt);
 
     if (ok) {
+        const int64_t rev = bump_lan_catalog_revision_unlocked();
         sqlite3_stmt* u_stmt = nullptr;
-        if (sqlite3_prepare_v2(db_, "UPDATE tracks SET last_updated_at = ?1 WHERE track_id = ?2;", -1, &u_stmt, nullptr) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(db_, "UPDATE tracks SET last_updated_at = ?1, lan_updated_rev = ?3 WHERE track_id = ?2;",
+                               -1, &u_stmt, nullptr) == SQLITE_OK) {
             sqlite3_bind_int64(u_stmt, 1, now);
             sqlite3_bind_int64(u_stmt, 2, static_cast<sqlite3_int64>(merged.track_id));
+            sqlite3_bind_int64(u_stmt, 3, rev);
             sqlite3_step(u_stmt);
             sqlite3_finalize(u_stmt);
         }
@@ -1190,15 +1435,15 @@ bool DatabaseManager::clear_track_metadata_override(uint64_t track_id, uint32_t 
     std::lock_guard<std::mutex> lock(mutex_);
     if (!db_) return false;
 
+    bool ok = false;
     if (remaining == 0u) {
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(db_, "DELETE FROM track_metadata_overrides WHERE track_id = ?1;", -1, &stmt, nullptr) != SQLITE_OK) {
             return false;
         }
         sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(track_id));
-        bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+        ok = (sqlite3_step(stmt) == SQLITE_DONE);
         sqlite3_finalize(stmt);
-        return ok;
     } else {
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(db_, "UPDATE track_metadata_overrides SET override_mask = ?1, updated_at = ?2 WHERE track_id = ?3;",
@@ -1208,10 +1453,23 @@ bool DatabaseManager::clear_track_metadata_override(uint64_t track_id, uint32_t 
         sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(remaining));
         sqlite3_bind_int64(stmt, 2, current_unix_time());
         sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(track_id));
-        bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+        ok = (sqlite3_step(stmt) == SQLITE_DONE);
         sqlite3_finalize(stmt);
-        return ok;
     }
+
+    if (ok) {
+        const int64_t rev = bump_lan_catalog_revision_unlocked();
+        sqlite3_stmt* u_stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "UPDATE tracks SET last_updated_at = ?1, lan_updated_rev = ?3 WHERE track_id = ?2;",
+                               -1, &u_stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(u_stmt, 1, current_unix_time());
+            sqlite3_bind_int64(u_stmt, 2, static_cast<sqlite3_int64>(track_id));
+            sqlite3_bind_int64(u_stmt, 3, rev);
+            sqlite3_step(u_stmt);
+            sqlite3_finalize(u_stmt);
+        }
+    }
+    return ok;
 }
 
 bool DatabaseManager::update_track_after_file_write(const DbTrackRecord& updated_rec, uint32_t clear_override_mask) {
@@ -1310,6 +1568,18 @@ bool DatabaseManager::update_track_after_file_write(const DbTrackRecord& updated
                 sqlite3_finalize(k_stmt);
             }
         }
+        const int64_t rev = bump_lan_catalog_revision_unlocked();
+        const uint64_t rkey = compute_recording_key(
+            updated_rec.artist, updated_rec.album, updated_rec.disc_num, updated_rec.track_num, updated_rec.title);
+        sqlite3_stmt* r_stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "UPDATE tracks SET lan_updated_rev = ?2, recording_key = ?3 WHERE track_id = ?1;",
+                               -1, &r_stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(r_stmt, 1, static_cast<sqlite3_int64>(persisted_tid));
+            sqlite3_bind_int64(r_stmt, 2, rev);
+            sqlite3_bind_int64(r_stmt, 3, static_cast<sqlite3_int64>(rkey));
+            sqlite3_step(r_stmt);
+            sqlite3_finalize(r_stmt);
+        }
     }
 
     if (clear_override_mask != 0u) {
@@ -1333,15 +1603,29 @@ int DatabaseManager::delete_tracks(const std::vector<uint64_t>& track_ids) {
     }
 
     execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
+    const int64_t rev = bump_lan_catalog_revision_unlocked();
+    sqlite3_stmt* log_stmt = nullptr;
+    sqlite3_prepare_v2(db_,
+                       "INSERT INTO lan_deleted_tracks(track_id, deleted_rev) VALUES (?1, ?2) "
+                       "ON CONFLICT(track_id) DO UPDATE SET deleted_rev = excluded.deleted_rev;",
+                       -1, &log_stmt, nullptr);
     int deleted = 0;
     for (uint64_t tid : track_ids) {
         if (tid == 0) continue;
         sqlite3_reset(del_stmt);
         sqlite3_bind_int64(del_stmt, 1, static_cast<sqlite3_int64>(tid));
         if (sqlite3_step(del_stmt) == SQLITE_DONE) {
-            deleted += sqlite3_changes(db_);
+            int ch = sqlite3_changes(db_);
+            deleted += ch;
+            if (ch > 0 && log_stmt) {
+                sqlite3_reset(log_stmt);
+                sqlite3_bind_int64(log_stmt, 1, static_cast<sqlite3_int64>(tid));
+                sqlite3_bind_int64(log_stmt, 2, rev);
+                sqlite3_step(log_stmt);
+            }
         }
     }
+    if (log_stmt) sqlite3_finalize(log_stmt);
     execute_sql_unlocked("COMMIT;");
     sqlite3_finalize(del_stmt);
     return deleted;
@@ -1373,14 +1657,27 @@ int DatabaseManager::prune_missing_tracks() {
     }
 
     execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
+    const int64_t rev = bump_lan_catalog_revision_unlocked();
+    sqlite3_stmt* log_stmt = nullptr;
+    sqlite3_prepare_v2(db_,
+                       "INSERT INTO lan_deleted_tracks(track_id, deleted_rev) VALUES (?1, ?2) "
+                       "ON CONFLICT(track_id) DO UPDATE SET deleted_rev = excluded.deleted_rev;",
+                       -1, &log_stmt, nullptr);
     int pruned = 0;
     for (uint64_t tid : missing_ids) {
         sqlite3_reset(del_stmt);
         sqlite3_bind_int64(del_stmt, 1, static_cast<sqlite3_int64>(tid));
         if (sqlite3_step(del_stmt) == SQLITE_DONE) {
             pruned++;
+            if (log_stmt) {
+                sqlite3_reset(log_stmt);
+                sqlite3_bind_int64(log_stmt, 1, static_cast<sqlite3_int64>(tid));
+                sqlite3_bind_int64(log_stmt, 2, rev);
+                sqlite3_step(log_stmt);
+            }
         }
     }
+    if (log_stmt) sqlite3_finalize(log_stmt);
     execute_sql_unlocked("COMMIT;");
     sqlite3_finalize(del_stmt);
     return pruned;
@@ -1388,7 +1685,21 @@ int DatabaseManager::prune_missing_tracks() {
 
 bool DatabaseManager::clear_all_tracks() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return execute_sql_unlocked("DELETE FROM tracks;");
+    if (!db_) return false;
+    execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
+    const int64_t rev = bump_lan_catalog_revision_unlocked();
+    sqlite3_stmt* log_stmt = nullptr;
+    if (sqlite3_prepare_v2(db_,
+                           "INSERT INTO lan_deleted_tracks(track_id, deleted_rev) "
+                           "SELECT track_id, ?1 FROM tracks "
+                           "ON CONFLICT(track_id) DO UPDATE SET deleted_rev = excluded.deleted_rev;",
+                           -1, &log_stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(log_stmt, 1, rev);
+        sqlite3_step(log_stmt);
+        sqlite3_finalize(log_stmt);
+    }
+    execute_sql_unlocked("DELETE FROM tracks;");
+    return execute_sql_unlocked("COMMIT;");
 }
 
 // =============================================================================
@@ -1501,6 +1812,10 @@ bool DatabaseManager::save_mir_analysis_batch(const std::vector<MirTrackAnalysis
     }
 
     execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
+    const int64_t rev = bump_lan_catalog_revision_unlocked();
+    sqlite3_stmt* stmt_rev = nullptr;
+    sqlite3_prepare_v2(db_, "UPDATE tracks SET lan_updated_rev = ?2 WHERE track_id = ?1;",
+                       -1, &stmt_rev, nullptr);
 
     std::vector<uint8_t> packed_beats;
     for (const auto& a : batch) {
@@ -1566,8 +1881,16 @@ bool DatabaseManager::save_mir_analysis_batch(const std::vector<MirTrackAnalysis
             sqlite3_bind_double(stmt_cue,13, static_cast<double>(std::clamp(c.onset_density, 0.0f, 1.0f)));
             sqlite3_step(stmt_cue);
         }
+
+        if (stmt_rev) {
+            sqlite3_reset(stmt_rev);
+            sqlite3_bind_int64(stmt_rev, 1, static_cast<sqlite3_int64>(a.track_id));
+            sqlite3_bind_int64(stmt_rev, 2, rev);
+            sqlite3_step(stmt_rev);
+        }
     }
 
+    if (stmt_rev) sqlite3_finalize(stmt_rev);
     bool ok = execute_sql_unlocked("COMMIT;");
     sqlite3_finalize(stmt_cue);
     sqlite3_finalize(stmt_del);
@@ -1610,13 +1933,43 @@ bool DatabaseManager::load_mir_analysis(uint64_t track_id, MirTrackAnalysis& out
     )SQL";
 
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kSelectAnaSql, -1, &stmt, nullptr) != SQLITE_OK) {
-        return false;
-    }
-    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(track_id));
-    if (sqlite3_step(stmt) != SQLITE_ROW) {
+    bool is_remote = false;
+    std::string rem_peer_uuid;
+    uint64_t rem_track_id = 0;
+
+    if (sqlite3_prepare_v2(db_, kSelectAnaSql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(track_id));
+        if (sqlite3_step(stmt) != SQLITE_ROW) {
+            sqlite3_finalize(stmt);
+            stmt = nullptr;
+        }
+    } else if (stmt) {
         sqlite3_finalize(stmt);
-        return false;
+        stmt = nullptr;
+    }
+
+    if (!stmt) {
+        // Fallback: check owner-analyzed remote MIR descriptors by synthetic_track_id
+        static constexpr const char* kSelectRemAnaSql = R"SQL(
+            SELECT ra.status, ra.nominal_bpm, ra.camelot_key, ra.global_energy, ra.num_beats, ra.beats_blob,
+                   COALESCE(ra.mir_version, 0), ra.waveform_blob, COALESCE(ra.arousal, 0.5), COALESCE(ra.valence, 0.5),
+                   rt.peer_uuid, rt.remote_track_id
+            FROM remote_tracks rt
+            INNER JOIN remote_autodj_analysis ra
+                    ON ra.peer_uuid = rt.peer_uuid AND ra.remote_track_id = rt.remote_track_id
+            WHERE rt.synthetic_track_id = ?1;
+        )SQL";
+        if (sqlite3_prepare_v2(db_, kSelectRemAnaSql, -1, &stmt, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(track_id));
+        if (sqlite3_step(stmt) != SQLITE_ROW) {
+            sqlite3_finalize(stmt);
+            return false;
+        }
+        is_remote     = true;
+        rem_peer_uuid = safe_column_text(stmt, 10);
+        rem_track_id  = static_cast<uint64_t>(sqlite3_column_int64(stmt, 11));
     }
 
     out_analysis.track_id      = track_id;
@@ -1649,7 +2002,7 @@ bool DatabaseManager::load_mir_analysis(uint64_t track_id, MirTrackAnalysis& out
     out_analysis.valence = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 9), 0.0, 1.0));
     sqlite3_finalize(stmt);
 
-    static constexpr const char* kSelectCuesSql = R"SQL(
+    static constexpr const char* kSelectLocalCuesSql = R"SQL(
         SELECT section_type, beat_index, timestamp_sec, phrase_bars, camelot_key,
                rms_low, rms_mid, rms_high, vocal_prob, mfcc_blob,
                COALESCE(side_mid_ratio, 0.0), COALESCE(onset_density, 0.0)
@@ -1658,9 +2011,24 @@ bool DatabaseManager::load_mir_analysis(uint64_t track_id, MirTrackAnalysis& out
         ORDER BY timestamp_sec ASC, cue_id ASC;
     )SQL";
 
+    static constexpr const char* kSelectRemoteCuesSql = R"SQL(
+        SELECT section_type, beat_index, timestamp_sec, phrase_bars, camelot_key,
+               rms_low, rms_mid, rms_high, vocal_prob, mfcc_blob,
+               COALESCE(side_mid_ratio, 0.0), COALESCE(onset_density, 0.0)
+        FROM remote_autodj_cues
+        WHERE peer_uuid = ?1 AND remote_track_id = ?2
+        ORDER BY timestamp_sec ASC, cue_index ASC;
+    )SQL";
+
     sqlite3_stmt* cstmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kSelectCuesSql, -1, &cstmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_int64(cstmt, 1, static_cast<sqlite3_int64>(track_id));
+    const char* cue_sql = is_remote ? kSelectRemoteCuesSql : kSelectLocalCuesSql;
+    if (sqlite3_prepare_v2(db_, cue_sql, -1, &cstmt, nullptr) == SQLITE_OK) {
+        if (is_remote) {
+            sqlite3_bind_text(cstmt, 1, rem_peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(cstmt, 2, static_cast<sqlite3_int64>(rem_track_id));
+        } else {
+            sqlite3_bind_int64(cstmt, 1, static_cast<sqlite3_int64>(track_id));
+        }
         float vocal_sum = 0.0f;
         while (sqlite3_step(cstmt) == SQLITE_ROW) {
             CuePoint c{};
@@ -1705,6 +2073,22 @@ std::vector<MirTrackAnalysis> DatabaseManager::load_all_mir_analyses() {
             }
             sqlite3_finalize(stmt);
         }
+
+        static constexpr const char* kRemSql = R"SQL(
+            SELECT rt.synthetic_track_id
+            FROM remote_tracks rt
+            INNER JOIN remote_autodj_analysis ra
+                    ON ra.peer_uuid = rt.peer_uuid AND ra.remote_track_id = rt.remote_track_id
+            INNER JOIN network_peers np ON np.peer_uuid = rt.peer_uuid
+            WHERE ra.status = 1 AND np.muted = 0
+            ORDER BY rt.synthetic_track_id ASC;
+        )SQL";
+        if (sqlite3_prepare_v2(db_, kRemSql, -1, &stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                track_ids.push_back(static_cast<uint64_t>(sqlite3_column_int64(stmt, 0)));
+            }
+            sqlite3_finalize(stmt);
+        }
     }
 
     std::vector<MirTrackAnalysis> out;
@@ -1737,8 +2121,15 @@ bool DatabaseManager::record_play_history(uint64_t track_id, bool autodj_session
         sqlite3_finalize(s1);
     }
 
-    static constexpr const char* kInsertHistSql =
-        "INSERT INTO play_history(track_id, played_at, autodj_session) VALUES (?1, ?2, ?3);";
+    static constexpr const char* kInsertHistSql = R"SQL(
+        INSERT INTO play_history(history_id, track_id, played_at, autodj_session)
+        VALUES (
+            COALESCE((SELECT MAX(m) FROM (SELECT MAX(history_id) AS m FROM play_history
+                                          UNION ALL
+                                          SELECT MAX(history_id) AS m FROM remote_play_history)), 0) + 1,
+            ?1, ?2, ?3
+        );
+    )SQL";
     sqlite3_stmt* s2 = nullptr;
     if (sqlite3_prepare_v2(db_, kInsertHistSql, -1, &s2, nullptr) != SQLITE_OK) return false;
 
@@ -1756,17 +2147,35 @@ std::vector<DbHistoryRecord> DatabaseManager::load_play_history(int limit) {
     if (!db_) return out;
 
     static constexpr const char* kSql = R"SQL(
-        SELECT
-            h.history_id, h.track_id, t.filepath,
-            CASE WHEN (COALESCE(o.override_mask, 0) & 1) != 0 THEN o.title ELSE t.title END,
-            CASE WHEN (COALESCE(o.override_mask, 0) & 2) != 0 THEN o.artist ELSE t.artist END,
-            CASE WHEN (COALESCE(o.override_mask, 0) & 4) != 0 THEN o.album ELSE t.album END,
-            t.duration_sec,
-            h.played_at, h.autodj_session
-        FROM play_history h
-        INNER JOIN tracks t ON t.track_id = h.track_id
-        LEFT JOIN track_metadata_overrides o ON o.track_id = t.track_id
-        ORDER BY h.played_at DESC, h.history_id DESC
+        SELECT history_id, track_id, filepath, title, artist, album, duration_sec, played_at, autodj_session
+        FROM (
+            SELECT
+                h.history_id AS history_id,
+                h.track_id AS track_id,
+                t.filepath AS filepath,
+                CASE WHEN (COALESCE(o.override_mask, 0) & 1) != 0 THEN o.title ELSE t.title END AS title,
+                CASE WHEN (COALESCE(o.override_mask, 0) & 2) != 0 THEN o.artist ELSE t.artist END AS artist,
+                CASE WHEN (COALESCE(o.override_mask, 0) & 4) != 0 THEN o.album ELSE t.album END AS album,
+                t.duration_sec AS duration_sec,
+                h.played_at AS played_at,
+                h.autodj_session AS autodj_session
+            FROM play_history h
+            INNER JOIN tracks t ON t.track_id = h.track_id
+            LEFT JOIN track_metadata_overrides o ON o.track_id = t.track_id
+            UNION ALL
+            SELECT
+                -rh.history_id AS history_id,
+                rh.synthetic_id AS track_id,
+                rh.stream_uri AS filepath,
+                rh.title AS title,
+                rh.artist AS artist,
+                rh.album AS album,
+                rh.duration_sec AS duration_sec,
+                rh.played_at AS played_at,
+                rh.autodj_session AS autodj_session
+            FROM remote_play_history rh
+        )
+        ORDER BY played_at DESC, ABS(history_id) DESC
         LIMIT ?1;
     )SQL";
 
@@ -1793,7 +2202,10 @@ std::vector<DbHistoryRecord> DatabaseManager::load_play_history(int limit) {
 
 bool DatabaseManager::clear_play_history() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return execute_sql_unlocked("DELETE FROM play_history;");
+    if (!db_) return false;
+    bool ok1 = execute_sql_unlocked("DELETE FROM play_history;");
+    bool ok2 = execute_sql_unlocked("DELETE FROM remote_play_history;");
+    return ok1 && ok2;
 }
 
 // =============================================================================
@@ -1864,11 +2276,11 @@ std::vector<DbPlaylistRecord> DatabaseManager::list_playlists() {
 
     static constexpr const char* kSql = R"SQL(
         SELECT
-            p.playlist_id, p.name, COUNT(pi.item_id) AS track_count,
+            p.playlist_id, p.name,
+            (SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = p.playlist_id) +
+            (SELECT COUNT(*) FROM playlist_remote_items pri WHERE pri.playlist_id = p.playlist_id) AS track_count,
             p.created_at, p.updated_at
         FROM playlists p
-        LEFT JOIN playlist_items pi ON pi.playlist_id = p.playlist_id
-        GROUP BY p.playlist_id
         ORDER BY LOWER(p.name) ASC;
     )SQL";
 
@@ -1893,14 +2305,23 @@ bool DatabaseManager::save_playlist_tracks(int64_t playlist_id, const std::vecto
     if (!db_ || playlist_id <= 0) return false;
 
     sqlite3_stmt* del_stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, "DELETE FROM playlist_items WHERE playlist_id = ?1;", -1, &del_stmt, nullptr) != SQLITE_OK) {
-        return false;
-    }
-
+    sqlite3_stmt* del_rem_stmt = nullptr;
+    sqlite3_stmt* chk_local_stmt = nullptr;
     sqlite3_stmt* ins_stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, "INSERT INTO playlist_items(playlist_id, position, track_id) VALUES (?1, ?2, ?3);",
-                           -1, &ins_stmt, nullptr) != SQLITE_OK) {
-        sqlite3_finalize(del_stmt);
+    sqlite3_stmt* ins_rem_stmt = nullptr;
+
+    if (sqlite3_prepare_v2(db_, "DELETE FROM playlist_items WHERE playlist_id = ?1;", -1, &del_stmt, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, "DELETE FROM playlist_remote_items WHERE playlist_id = ?1;", -1, &del_rem_stmt, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, "SELECT 1 FROM tracks WHERE track_id = ?1;", -1, &chk_local_stmt, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, "INSERT INTO playlist_items(playlist_id, position, track_id) VALUES (?1, ?2, ?3);",
+                           -1, &ins_stmt, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, "INSERT INTO playlist_remote_items(playlist_id, position, synthetic_track_id) VALUES (?1, ?2, ?3);",
+                           -1, &ins_rem_stmt, nullptr) != SQLITE_OK) {
+        if (del_stmt) sqlite3_finalize(del_stmt);
+        if (del_rem_stmt) sqlite3_finalize(del_rem_stmt);
+        if (chk_local_stmt) sqlite3_finalize(chk_local_stmt);
+        if (ins_stmt) sqlite3_finalize(ins_stmt);
+        if (ins_rem_stmt) sqlite3_finalize(ins_rem_stmt);
         return false;
     }
 
@@ -1910,14 +2331,35 @@ bool DatabaseManager::save_playlist_tracks(int64_t playlist_id, const std::vecto
     sqlite3_step(del_stmt);
     sqlite3_finalize(del_stmt);
 
+    sqlite3_bind_int64(del_rem_stmt, 1, playlist_id);
+    sqlite3_step(del_rem_stmt);
+    sqlite3_finalize(del_rem_stmt);
+
     for (size_t i = 0; i < track_ids.size(); ++i) {
-        sqlite3_reset(ins_stmt);
-        sqlite3_bind_int64(ins_stmt, 1, playlist_id);
-        sqlite3_bind_int(ins_stmt, 2, static_cast<int>(i));
-        sqlite3_bind_int64(ins_stmt, 3, static_cast<sqlite3_int64>(track_ids[i]));
-        sqlite3_step(ins_stmt);
+        const uint64_t tid = track_ids[i];
+        if (tid == 0) continue;
+
+        sqlite3_reset(chk_local_stmt);
+        sqlite3_bind_int64(chk_local_stmt, 1, static_cast<sqlite3_int64>(tid));
+        const bool is_local = (sqlite3_step(chk_local_stmt) == SQLITE_ROW);
+
+        if (is_local) {
+            sqlite3_reset(ins_stmt);
+            sqlite3_bind_int64(ins_stmt, 1, playlist_id);
+            sqlite3_bind_int(ins_stmt, 2, static_cast<int>(i));
+            sqlite3_bind_int64(ins_stmt, 3, static_cast<sqlite3_int64>(tid));
+            sqlite3_step(ins_stmt);
+        } else {
+            sqlite3_reset(ins_rem_stmt);
+            sqlite3_bind_int64(ins_rem_stmt, 1, playlist_id);
+            sqlite3_bind_int(ins_rem_stmt, 2, static_cast<int>(i));
+            sqlite3_bind_int64(ins_rem_stmt, 3, static_cast<sqlite3_int64>(tid));
+            sqlite3_step(ins_rem_stmt);
+        }
     }
+    sqlite3_finalize(chk_local_stmt);
     sqlite3_finalize(ins_stmt);
+    sqlite3_finalize(ins_rem_stmt);
 
     sqlite3_stmt* upd_stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "UPDATE playlists SET updated_at = ?1 WHERE playlist_id = ?2;", -1, &upd_stmt, nullptr) == SQLITE_OK) {
@@ -1935,8 +2377,13 @@ std::vector<uint64_t> DatabaseManager::load_playlist_tracks(int64_t playlist_id)
     std::vector<uint64_t> out;
     if (!db_ || playlist_id <= 0) return out;
 
-    static constexpr const char* kSql =
-        "SELECT track_id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position ASC;";
+    static constexpr const char* kSql = R"SQL(
+        SELECT track_id FROM (
+            SELECT track_id, position FROM playlist_items WHERE playlist_id = ?1
+            UNION ALL
+            SELECT synthetic_track_id AS track_id, position FROM playlist_remote_items WHERE playlist_id = ?1
+        ) ORDER BY position ASC;
+    )SQL";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return out;
 
@@ -2299,7 +2746,7 @@ bool DatabaseManager::load_lan_node_config(DbLanNodeConfig& out_cfg) {
 
     static constexpr const char* kSql = R"SQL(
         SELECT lan_enabled, node_uuid, display_name, https_port, discovery_port,
-               cert_pem, privkey_pem, cert_fingerprint, catalog_revision
+               cert_pem, privkey_pem, cert_fingerprint, catalog_revision, firewall_ack_sig
         FROM lan_node_config WHERE id = 1;
     )SQL";
     sqlite3_stmt* stmt = nullptr;
@@ -2317,6 +2764,7 @@ bool DatabaseManager::load_lan_node_config(DbLanNodeConfig& out_cfg) {
         out_cfg.privkey_pem      = safe_column_text(stmt, 6);
         out_cfg.cert_fingerprint = safe_column_text(stmt, 7);
         out_cfg.catalog_revision = std::max<int64_t>(1, sqlite3_column_int64(stmt, 8));
+        out_cfg.firewall_ack_sig = safe_column_text(stmt, 9);
     }
     sqlite3_finalize(stmt);
     return found;
@@ -2329,9 +2777,9 @@ bool DatabaseManager::save_lan_node_config(const DbLanNodeConfig& cfg) {
     static constexpr const char* kSql = R"SQL(
         INSERT INTO lan_node_config (
             id, lan_enabled, node_uuid, display_name, https_port, discovery_port,
-            cert_pem, privkey_pem, cert_fingerprint, catalog_revision
+            cert_pem, privkey_pem, cert_fingerprint, catalog_revision, firewall_ack_sig
         ) VALUES (
-            1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+            1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
         )
         ON CONFLICT(id) DO UPDATE SET
             lan_enabled      = excluded.lan_enabled,
@@ -2344,7 +2792,8 @@ bool DatabaseManager::save_lan_node_config(const DbLanNodeConfig& cfg) {
             cert_fingerprint = excluded.cert_fingerprint,
             catalog_revision = CASE WHEN excluded.catalog_revision > lan_node_config.catalog_revision
                                     THEN excluded.catalog_revision
-                                    ELSE lan_node_config.catalog_revision END;
+                                    ELSE lan_node_config.catalog_revision END,
+            firewall_ack_sig = excluded.firewall_ack_sig;
     )SQL";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
@@ -2358,6 +2807,7 @@ bool DatabaseManager::save_lan_node_config(const DbLanNodeConfig& cfg) {
     sqlite3_bind_text(stmt, 7, cfg.privkey_pem.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 8, cfg.cert_fingerprint.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 9, std::max<int64_t>(1, cfg.catalog_revision));
+    sqlite3_bind_text(stmt, 10, cfg.firewall_ack_sig.c_str(), -1, SQLITE_TRANSIENT);
 
     bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
@@ -2543,6 +2993,776 @@ bool DatabaseManager::remove_network_peer(const std::string& peer_uuid) {
 }
 
 // =============================================================================
+// LAN Catalog Delta Export, Remote Cache & Isolated Personal Stats (N1.2)
+// =============================================================================
+namespace {
+
+int file_seek64(FILE* fp, int64_t offset, int origin) {
+#ifdef _WIN32
+    return _fseeki64(fp, offset, origin);
+#else
+    return fseeko(fp, static_cast<off_t>(offset), origin);
+#endif
+}
+
+int64_t file_tell64(FILE* fp) {
+#ifdef _WIN32
+    return _ftelli64(fp);
+#else
+    return static_cast<int64_t>(ftello(fp));
+#endif
+}
+
+std::string make_relative_share_path(const std::string& filepath, const std::string& folder_root) {
+    std::error_code ec;
+    const std::filesystem::path fp = fs_from_utf8(filepath);
+    const std::filesystem::path root = fs_from_utf8(folder_root);
+    std::filesystem::path rel = std::filesystem::relative(fp, root, ec);
+    std::string out = ec ? fs_to_utf8(fp.filename()) : fs_to_utf8(rel);
+    for (char& c : out) {
+        if (c == '\\') c = '/';
+    }
+    return out;
+}
+
+} // namespace
+
+bool DatabaseManager::export_shared_catalog_changes(int64_t since_rev,
+                                                    uint64_t after_track_id,
+                                                    size_t limit,
+                                                    DbLanCatalogPage& out_page) {
+    out_page = DbLanCatalogPage{};
+    limit = std::clamp<size_t>(limit, 1, 500);
+
+    std::vector<std::string> shared_folders;
+    std::vector<DbTrackRecord> raw_candidates;
+    std::vector<std::pair<uint64_t, std::string>> all_local_paths;
+    std::vector<uint64_t> raw_deleted_ids;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!db_) return false;
+
+        sqlite3_stmt* rev_stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT catalog_revision FROM lan_node_config WHERE id = 1;",
+                               -1, &rev_stmt, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(rev_stmt) == SQLITE_ROW) {
+                out_page.server_revision = std::max<int64_t>(1, sqlite3_column_int64(rev_stmt, 0));
+            }
+            sqlite3_finalize(rev_stmt);
+        }
+
+        sqlite3_stmt* f_stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT path FROM library_folders WHERE share_on_lan != 0;",
+                               -1, &f_stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(f_stmt) == SQLITE_ROW) {
+                std::string p = safe_column_text(f_stmt, 0);
+                if (!p.empty()) shared_folders.push_back(std::move(p));
+            }
+            sqlite3_finalize(f_stmt);
+        }
+
+        if (!shared_folders.empty()) {
+            std::string sql = std::string(kSelectTrackFullColumnsSql) +
+                              " WHERE COALESCE(t.lan_updated_rev, 1) > ?1;";
+            sqlite3_stmt* t_stmt = nullptr;
+            if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &t_stmt, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int64(t_stmt, 1, since_rev);
+                while (sqlite3_step(t_stmt) == SQLITE_ROW) {
+                    DbTrackRecord rec;
+                    hydrate_track_row_from_stmt(t_stmt, rec);
+                    raw_candidates.push_back(std::move(rec));
+                }
+                sqlite3_finalize(t_stmt);
+            }
+        }
+
+        if (since_rev > 0 && after_track_id == 0) {
+            sqlite3_stmt* d_stmt = nullptr;
+            if (sqlite3_prepare_v2(db_, "SELECT track_id FROM lan_deleted_tracks WHERE deleted_rev > ?1;",
+                                   -1, &d_stmt, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int64(d_stmt, 1, since_rev);
+                while (sqlite3_step(d_stmt) == SQLITE_ROW) {
+                    const uint64_t tid = static_cast<uint64_t>(sqlite3_column_int64(d_stmt, 0));
+                    if (tid != 0) raw_deleted_ids.push_back(tid);
+                }
+                sqlite3_finalize(d_stmt);
+            }
+
+            if (!raw_deleted_ids.empty() && !shared_folders.empty()) {
+                sqlite3_stmt* a_stmt = nullptr;
+                if (sqlite3_prepare_v2(db_, "SELECT track_id, filepath FROM tracks;",
+                                       -1, &a_stmt, nullptr) == SQLITE_OK) {
+                    while (sqlite3_step(a_stmt) == SQLITE_ROW) {
+                        all_local_paths.emplace_back(
+                            static_cast<uint64_t>(sqlite3_column_int64(a_stmt, 0)),
+                            safe_column_text(a_stmt, 1));
+                    }
+                    sqlite3_finalize(a_stmt);
+                }
+            }
+        }
+    }
+
+    // Filter tombstones so re-shared tracks are not spuriously reported as deleted
+    if (!raw_deleted_ids.empty()) {
+        std::unordered_set<uint64_t> active_shared_ids;
+        for (const auto& kv : all_local_paths) {
+            for (const auto& folder : shared_folders) {
+                if (path_is_within_directory(kv.second, folder)) {
+                    active_shared_ids.insert(kv.first);
+                    break;
+                }
+            }
+        }
+        std::sort(raw_deleted_ids.begin(), raw_deleted_ids.end());
+        raw_deleted_ids.erase(std::unique(raw_deleted_ids.begin(), raw_deleted_ids.end()),
+                              raw_deleted_ids.end());
+        for (uint64_t tid : raw_deleted_ids) {
+            if (active_shared_ids.find(tid) == active_shared_ids.end()) {
+                out_page.deleted_track_ids.push_back(tid);
+            }
+        }
+    }
+
+    if (shared_folders.empty()) {
+        return true;
+    }
+
+    // Filter to tracks inside shared folders and sort by unsigned 64-bit track_id
+    std::vector<DbLanSharedTrackExport> matched;
+    matched.reserve(raw_candidates.size());
+    for (auto& rec : raw_candidates) {
+        if (rec.track_id == 0 || rec.filepath.empty()) continue;
+        const std::string* matched_root = nullptr;
+        for (const auto& folder : shared_folders) {
+            if (path_is_within_directory(rec.filepath, folder)) {
+                matched_root = &folder;
+                break;
+            }
+        }
+        if (!matched_root) continue;
+
+        // Enforce strict personal-stats isolation on the wire
+        rec.rating         = 0;
+        rec.play_count     = 0;
+        rec.last_played_at = 0;
+
+        DbLanSharedTrackExport exp;
+        exp.relative_path = make_relative_share_path(rec.filepath, *matched_root);
+        exp.filename      = fs_to_utf8(fs_from_utf8(rec.filepath).filename());
+        exp.track         = std::move(rec);
+        matched.push_back(std::move(exp));
+    }
+
+    std::sort(matched.begin(), matched.end(),
+              [](const DbLanSharedTrackExport& a, const DbLanSharedTrackExport& b) {
+                  return a.track.track_id < b.track.track_id;
+              });
+
+    size_t start_idx = 0;
+    if (after_track_id != 0) {
+        while (start_idx < matched.size() && matched[start_idx].track.track_id <= after_track_id) {
+            ++start_idx;
+        }
+    }
+
+    const size_t remaining = (start_idx < matched.size()) ? (matched.size() - start_idx) : 0;
+    const size_t take = std::min(limit, remaining);
+    out_page.upserts.reserve(take);
+
+    struct HashBackfill {
+        uint64_t track_id;
+        uint64_t audio_hash;
+        uint64_t recording_key;
+    };
+    std::vector<HashBackfill> backfills;
+
+    for (size_t i = 0; i < take; ++i) {
+        DbLanSharedTrackExport exp = std::move(matched[start_idx + i]);
+
+        bool need_backfill = false;
+        if (exp.track.recording_key == 0) {
+            exp.track.recording_key = compute_recording_key(
+                exp.track.artist, exp.track.album, exp.track.disc_num, exp.track.track_num, exp.track.title);
+            if (exp.track.recording_key != 0) need_backfill = true;
+        }
+        if (exp.track.audio_hash == 0) {
+            exp.track.audio_hash = compute_audio_hash_file(
+                exp.track.filepath, exp.track.codec_type, exp.track.duration_sec, exp.track.file_size);
+            if (exp.track.audio_hash != 0) need_backfill = true;
+        }
+        if (need_backfill) {
+            backfills.push_back({exp.track.track_id, exp.track.audio_hash, exp.track.recording_key});
+        }
+
+        exp.has_artwork = LibraryScanner::has_cover_art_fast(exp.track.filepath);
+        if (exp.track.mir_status == 1) {
+            MirTrackAnalysis mir;
+            if (load_mir_analysis(exp.track.track_id, mir) && mir.status == 1) {
+                mir.camelot_key = exp.track.camelot_key;
+                exp.has_mir     = true;
+                exp.mir         = std::move(mir);
+            }
+        }
+        out_page.upserts.push_back(std::move(exp));
+    }
+
+    if (remaining > take && !out_page.upserts.empty()) {
+        out_page.has_more      = true;
+        out_page.next_after_id = out_page.upserts.back().track.track_id;
+    }
+
+    if (!backfills.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (db_) {
+            sqlite3_stmt* u_stmt = nullptr;
+            if (sqlite3_prepare_v2(db_,
+                                   "UPDATE tracks SET audio_hash = CASE WHEN ?2 != 0 THEN ?2 ELSE audio_hash END, "
+                                   "recording_key = CASE WHEN ?3 != 0 THEN ?3 ELSE recording_key END "
+                                   "WHERE track_id = ?1;",
+                                   -1, &u_stmt, nullptr) == SQLITE_OK) {
+                execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
+                for (const auto& bf : backfills) {
+                    sqlite3_reset(u_stmt);
+                    sqlite3_bind_int64(u_stmt, 1, static_cast<sqlite3_int64>(bf.track_id));
+                    sqlite3_bind_int64(u_stmt, 2, static_cast<sqlite3_int64>(bf.audio_hash));
+                    sqlite3_bind_int64(u_stmt, 3, static_cast<sqlite3_int64>(bf.recording_key));
+                    sqlite3_step(u_stmt);
+                }
+                execute_sql_unlocked("COMMIT;");
+                sqlite3_finalize(u_stmt);
+            }
+        }
+    }
+
+    return true;
+}
+
+bool DatabaseManager::apply_remote_catalog_page(const std::string& peer_uuid,
+                                                const std::vector<DbLanSharedTrackExport>& upserts,
+                                                const std::vector<uint64_t>& deleted_remote_ids,
+                                                int64_t new_synced_rev,
+                                                bool update_synced_rev) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || peer_uuid.empty()) return false;
+
+    // Ensure peer is still paired before inserting FK-dependent rows
+    {
+        sqlite3_stmt* chk = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT 1 FROM network_peers WHERE peer_uuid = ?1;",
+                               -1, &chk, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        sqlite3_bind_text(chk, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+        const bool exists = (sqlite3_step(chk) == SQLITE_ROW);
+        sqlite3_finalize(chk);
+        if (!exists) return false;
+    }
+
+    static constexpr const char* kUpsertRemoteTrackSql = R"SQL(
+        INSERT INTO remote_tracks (
+            peer_uuid, remote_track_id, synthetic_track_id, relative_path, filename,
+            mtime, file_size, title, artist, artist_hash, album, album_hash, album_artist,
+            genre, composer, publisher, comment, codec_type, year, track_num, disc_num,
+            duration_sec, bitrate_kbps, sample_rate, channels,
+            has_album_gain, album_gain_db, has_track_gain, track_gain_db, tag_bpm,
+            date_added, last_updated_at, audio_hash, recording_key, has_artwork
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+            ?22, ?23, ?24, ?25,
+            ?26, ?27, ?28, ?29, ?30,
+            ?31, ?32, ?33, ?34, ?35
+        )
+        ON CONFLICT(peer_uuid, remote_track_id) DO UPDATE SET
+            synthetic_track_id = excluded.synthetic_track_id,
+            relative_path      = excluded.relative_path,
+            filename           = excluded.filename,
+            mtime              = excluded.mtime,
+            file_size          = excluded.file_size,
+            title              = excluded.title,
+            artist             = excluded.artist,
+            artist_hash        = excluded.artist_hash,
+            album              = excluded.album,
+            album_hash         = excluded.album_hash,
+            album_artist       = excluded.album_artist,
+            genre              = excluded.genre,
+            composer           = excluded.composer,
+            publisher          = excluded.publisher,
+            comment            = excluded.comment,
+            codec_type         = excluded.codec_type,
+            year               = excluded.year,
+            track_num          = excluded.track_num,
+            disc_num           = excluded.disc_num,
+            duration_sec       = excluded.duration_sec,
+            bitrate_kbps       = excluded.bitrate_kbps,
+            sample_rate        = excluded.sample_rate,
+            channels           = excluded.channels,
+            has_album_gain     = excluded.has_album_gain,
+            album_gain_db      = excluded.album_gain_db,
+            has_track_gain     = excluded.has_track_gain,
+            track_gain_db      = excluded.track_gain_db,
+            tag_bpm            = excluded.tag_bpm,
+            date_added         = excluded.date_added,
+            last_updated_at    = excluded.last_updated_at,
+            audio_hash         = excluded.audio_hash,
+            recording_key      = excluded.recording_key,
+            has_artwork        = excluded.has_artwork;
+    )SQL";
+
+    static constexpr const char* kUpsertRemAnaSql = R"SQL(
+        INSERT INTO remote_autodj_analysis (
+            peer_uuid, remote_track_id, status, nominal_bpm, camelot_key, global_energy,
+            num_beats, beats_blob, mir_version, waveform_blob, arousal, valence
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        ON CONFLICT(peer_uuid, remote_track_id) DO UPDATE SET
+            status        = excluded.status,
+            nominal_bpm   = excluded.nominal_bpm,
+            camelot_key   = excluded.camelot_key,
+            global_energy = excluded.global_energy,
+            num_beats     = excluded.num_beats,
+            beats_blob    = excluded.beats_blob,
+            mir_version   = excluded.mir_version,
+            waveform_blob = excluded.waveform_blob,
+            arousal       = excluded.arousal,
+            valence       = excluded.valence;
+    )SQL";
+
+    static constexpr const char* kInsertRemCueSql = R"SQL(
+        INSERT INTO remote_autodj_cues (
+            peer_uuid, remote_track_id, cue_index, section_type, beat_index, timestamp_sec,
+            phrase_bars, camelot_key, rms_low, rms_mid, rms_high, vocal_prob, mfcc_blob,
+            side_mid_ratio, onset_density
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15);
+    )SQL";
+
+    sqlite3_stmt* del_track_stmt = nullptr;
+    sqlite3_stmt* trk_stmt       = nullptr;
+    sqlite3_stmt* ana_stmt       = nullptr;
+    sqlite3_stmt* del_ana_stmt   = nullptr;
+    sqlite3_stmt* del_cue_stmt   = nullptr;
+    sqlite3_stmt* cue_stmt       = nullptr;
+
+    if (sqlite3_prepare_v2(db_, "DELETE FROM remote_tracks WHERE peer_uuid = ?1 AND remote_track_id = ?2;",
+                           -1, &del_track_stmt, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, kUpsertRemoteTrackSql, -1, &trk_stmt, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, kUpsertRemAnaSql, -1, &ana_stmt, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, "DELETE FROM remote_autodj_analysis WHERE peer_uuid = ?1 AND remote_track_id = ?2;",
+                           -1, &del_ana_stmt, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, "DELETE FROM remote_autodj_cues WHERE peer_uuid = ?1 AND remote_track_id = ?2;",
+                           -1, &del_cue_stmt, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, kInsertRemCueSql, -1, &cue_stmt, nullptr) != SQLITE_OK) {
+        if (del_track_stmt) sqlite3_finalize(del_track_stmt);
+        if (trk_stmt)       sqlite3_finalize(trk_stmt);
+        if (ana_stmt)       sqlite3_finalize(ana_stmt);
+        if (del_ana_stmt)   sqlite3_finalize(del_ana_stmt);
+        if (del_cue_stmt)   sqlite3_finalize(del_cue_stmt);
+        if (cue_stmt)       sqlite3_finalize(cue_stmt);
+        return false;
+    }
+
+    execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
+
+    for (uint64_t del_id : deleted_remote_ids) {
+        if (del_id == 0) continue;
+        sqlite3_reset(del_track_stmt);
+        sqlite3_bind_text(del_track_stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(del_track_stmt, 2, static_cast<sqlite3_int64>(del_id));
+        sqlite3_step(del_track_stmt);
+    }
+
+    std::vector<uint8_t> packed_beats;
+    for (const auto& exp : upserts) {
+        const DbTrackRecord& r = exp.track;
+        if (r.track_id == 0) continue;
+
+        const uint64_t syn_id = compute_remote_synthetic_track_id(peer_uuid, r.track_id);
+        const uint32_t a_hash = (r.artist_hash != 0)
+            ? r.artist_hash
+            : compute_string_hash32(normalize_for_hash(r.artist));
+        const uint32_t alb_hash = (r.album_hash != 0)
+            ? r.album_hash
+            : compute_string_hash32(normalize_for_hash(r.album));
+        const uint64_t rkey = (r.recording_key != 0)
+            ? r.recording_key
+            : compute_recording_key(r.artist, r.album, r.disc_num, r.track_num, r.title);
+        const std::string fname = !exp.filename.empty()
+            ? exp.filename
+            : fs_to_utf8(fs_from_utf8(exp.relative_path).filename());
+
+        sqlite3_reset(trk_stmt);
+        sqlite3_clear_bindings(trk_stmt);
+        sqlite3_bind_text(trk_stmt,   1,  peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(trk_stmt,  2,  static_cast<sqlite3_int64>(r.track_id));
+        sqlite3_bind_int64(trk_stmt,  3,  static_cast<sqlite3_int64>(syn_id));
+        sqlite3_bind_text(trk_stmt,   4,  exp.relative_path.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(trk_stmt,   5,  fname.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(trk_stmt,  6,  r.mtime);
+        sqlite3_bind_int64(trk_stmt,  7,  static_cast<sqlite3_int64>(r.file_size));
+        sqlite3_bind_text(trk_stmt,   8,  r.title.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(trk_stmt,   9,  r.artist.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(trk_stmt,  10, static_cast<sqlite3_int64>(a_hash));
+        sqlite3_bind_text(trk_stmt,   11, r.album.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(trk_stmt,  12, static_cast<sqlite3_int64>(alb_hash));
+        sqlite3_bind_text(trk_stmt,   13, r.album_artist.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(trk_stmt,   14, r.genre.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(trk_stmt,   15, r.composer.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(trk_stmt,   16, r.publisher.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(trk_stmt,   17, r.comment.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(trk_stmt,   18, r.codec_type.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(trk_stmt,    19, r.year);
+        sqlite3_bind_int(trk_stmt,    20, r.track_num);
+        sqlite3_bind_int(trk_stmt,    21, std::max(1, r.disc_num));
+        sqlite3_bind_double(trk_stmt, 22, r.duration_sec);
+        sqlite3_bind_int(trk_stmt,    23, r.bitrate_kbps);
+        sqlite3_bind_int(trk_stmt,    24, r.sample_rate > 0 ? r.sample_rate : 44100);
+        sqlite3_bind_int(trk_stmt,    25, r.channels > 0 ? r.channels : 2);
+        sqlite3_bind_int(trk_stmt,    26, r.has_album_gain ? 1 : 0);
+        if (r.has_album_gain) {
+            sqlite3_bind_double(trk_stmt, 27, static_cast<double>(r.album_gain_db));
+        } else {
+            sqlite3_bind_null(trk_stmt, 27);
+        }
+        sqlite3_bind_int(trk_stmt,    28, r.has_track_gain ? 1 : 0);
+        if (r.has_track_gain) {
+            sqlite3_bind_double(trk_stmt, 29, static_cast<double>(r.track_gain_db));
+        } else {
+            sqlite3_bind_null(trk_stmt, 29);
+        }
+        sqlite3_bind_double(trk_stmt, 30, static_cast<double>(std::max(0.0f, r.tag_bpm)));
+        sqlite3_bind_int64(trk_stmt,  31, r.date_added > 0 ? r.date_added : current_unix_time());
+        sqlite3_bind_int64(trk_stmt,  32, r.last_updated_at > 0 ? r.last_updated_at : current_unix_time());
+        sqlite3_bind_int64(trk_stmt,  33, static_cast<sqlite3_int64>(r.audio_hash));
+        sqlite3_bind_int64(trk_stmt,  34, static_cast<sqlite3_int64>(rkey));
+        sqlite3_bind_int(trk_stmt,    35, exp.has_artwork ? 1 : 0);
+        sqlite3_step(trk_stmt);
+
+        sqlite3_reset(del_cue_stmt);
+        sqlite3_bind_text(del_cue_stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(del_cue_stmt, 2, static_cast<sqlite3_int64>(r.track_id));
+        sqlite3_step(del_cue_stmt);
+
+        if (exp.has_mir && exp.mir.status == 1) {
+            const MirTrackAnalysis& a = exp.mir;
+            const size_t num_beats = std::min(a.beat_timestamps.size(), a.is_downbeat.size());
+            const size_t ts_bytes  = num_beats * sizeof(double);
+            const size_t db_bytes  = num_beats * sizeof(uint8_t);
+            packed_beats.resize(ts_bytes + db_bytes);
+            if (num_beats > 0) {
+                std::memcpy(packed_beats.data(), a.beat_timestamps.data(), ts_bytes);
+                std::memcpy(packed_beats.data() + ts_bytes, a.is_downbeat.data(), db_bytes);
+            }
+
+            sqlite3_reset(ana_stmt);
+            sqlite3_clear_bindings(ana_stmt);
+            sqlite3_bind_text(ana_stmt,   1,  peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(ana_stmt,  2,  static_cast<sqlite3_int64>(r.track_id));
+            sqlite3_bind_int(ana_stmt,    3,  1);
+            sqlite3_bind_double(ana_stmt, 4,  static_cast<double>(a.nominal_bpm));
+            sqlite3_bind_int(ana_stmt,    5,  static_cast<int>(a.camelot_key % 24));
+            sqlite3_bind_double(ana_stmt, 6,  static_cast<double>(std::clamp(a.global_energy, 0.0f, 1.0f)));
+            sqlite3_bind_int(ana_stmt,    7,  static_cast<int>(num_beats));
+            if (!packed_beats.empty()) {
+                sqlite3_bind_blob(ana_stmt, 8, packed_beats.data(),
+                                  static_cast<int>(packed_beats.size()), SQLITE_TRANSIENT);
+            } else {
+                sqlite3_bind_null(ana_stmt, 8);
+            }
+            sqlite3_bind_int(ana_stmt,    9,  a.mir_version);
+            if (!a.waveform_rgb.empty()) {
+                sqlite3_bind_blob(ana_stmt, 10, a.waveform_rgb.data(),
+                                  static_cast<int>(a.waveform_rgb.size()), SQLITE_TRANSIENT);
+            } else {
+                sqlite3_bind_null(ana_stmt, 10);
+            }
+            sqlite3_bind_double(ana_stmt, 11, static_cast<double>(std::clamp(a.arousal, 0.0f, 1.0f)));
+            sqlite3_bind_double(ana_stmt, 12, static_cast<double>(std::clamp(a.valence, 0.0f, 1.0f)));
+            sqlite3_step(ana_stmt);
+
+            const size_t max_cues = std::min<size_t>(16, a.cues.size());
+            for (size_t i = 0; i < max_cues; ++i) {
+                const CuePoint& c = a.cues[i];
+                sqlite3_reset(cue_stmt);
+                sqlite3_clear_bindings(cue_stmt);
+                sqlite3_bind_text(cue_stmt,   1,  peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(cue_stmt,  2,  static_cast<sqlite3_int64>(r.track_id));
+                sqlite3_bind_int(cue_stmt,    3,  static_cast<int>(i));
+                sqlite3_bind_int(cue_stmt,    4,  static_cast<int>(c.type));
+                sqlite3_bind_int(cue_stmt,    5,  static_cast<int>(c.beat_index));
+                sqlite3_bind_double(cue_stmt, 6,  c.timestamp_sec);
+                sqlite3_bind_int(cue_stmt,    7,  static_cast<int>(c.phrase_length_bars));
+                sqlite3_bind_int(cue_stmt,    8,  static_cast<int>(c.camelot_key % 24));
+                sqlite3_bind_double(cue_stmt, 9,  static_cast<double>(c.rms_low));
+                sqlite3_bind_double(cue_stmt, 10, static_cast<double>(c.rms_mid));
+                sqlite3_bind_double(cue_stmt, 11, static_cast<double>(c.rms_high));
+                sqlite3_bind_double(cue_stmt, 12, static_cast<double>(std::clamp(c.vocal_activity, 0.0f, 1.0f)));
+                sqlite3_bind_blob(cue_stmt,   13, c.mfcc_mean,
+                                  static_cast<int>(sizeof(c.mfcc_mean)), SQLITE_TRANSIENT);
+                sqlite3_bind_double(cue_stmt, 14, static_cast<double>(std::clamp(c.side_mid_ratio, 0.0f, 4.0f)));
+                sqlite3_bind_double(cue_stmt, 15, static_cast<double>(std::clamp(c.onset_density, 0.0f, 1.0f)));
+                sqlite3_step(cue_stmt);
+            }
+        } else {
+            sqlite3_reset(del_ana_stmt);
+            sqlite3_bind_text(del_ana_stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(del_ana_stmt, 2, static_cast<sqlite3_int64>(r.track_id));
+            sqlite3_step(del_ana_stmt);
+        }
+    }
+
+    int cached_cnt = 0;
+    sqlite3_stmt* cnt_stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM remote_tracks WHERE peer_uuid = ?1;",
+                           -1, &cnt_stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(cnt_stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(cnt_stmt) == SQLITE_ROW) {
+            cached_cnt = sqlite3_column_int(cnt_stmt, 0);
+        }
+        sqlite3_finalize(cnt_stmt);
+    }
+
+    sqlite3_stmt* peer_stmt = nullptr;
+    const char* peer_sql = update_synced_rev
+        ? "UPDATE network_peers SET last_synced_rev = ?2, remote_track_cnt = ?3 WHERE peer_uuid = ?1;"
+        : "UPDATE network_peers SET remote_track_cnt = ?2 WHERE peer_uuid = ?1;";
+    if (sqlite3_prepare_v2(db_, peer_sql, -1, &peer_stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(peer_stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+        if (update_synced_rev) {
+            sqlite3_bind_int64(peer_stmt, 2, new_synced_rev);
+            sqlite3_bind_int(peer_stmt, 3, cached_cnt);
+        } else {
+            sqlite3_bind_int(peer_stmt, 2, cached_cnt);
+        }
+        sqlite3_step(peer_stmt);
+        sqlite3_finalize(peer_stmt);
+    }
+
+    const bool ok = execute_sql_unlocked("COMMIT;");
+    sqlite3_finalize(del_track_stmt);
+    sqlite3_finalize(trk_stmt);
+    sqlite3_finalize(ana_stmt);
+    sqlite3_finalize(del_ana_stmt);
+    sqlite3_finalize(del_cue_stmt);
+    sqlite3_finalize(cue_stmt);
+    return ok;
+}
+
+std::vector<DbRemoteTrackRecord> DatabaseManager::load_remote_tracks(const std::string& filter_peer_uuid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbRemoteTrackRecord> out;
+    if (!db_) return out;
+
+    static constexpr const char* kBaseSql = R"SQL(
+        SELECT
+            rt.peer_uuid, rt.remote_track_id, rt.synthetic_track_id, rt.relative_path, rt.filename,
+            rt.mtime, rt.file_size, rt.title, rt.artist, rt.artist_hash, rt.album, rt.album_hash,
+            rt.album_artist, rt.genre, rt.composer, rt.publisher, rt.comment, rt.codec_type,
+            rt.year, rt.track_num, rt.disc_num, rt.duration_sec, rt.bitrate_kbps, rt.sample_rate,
+            rt.channels, rt.has_album_gain, rt.album_gain_db, rt.has_track_gain, rt.track_gain_db,
+            rt.tag_bpm, rt.date_added, rt.last_updated_at, rt.audio_hash, rt.recording_key,
+            rt.has_artwork,
+            COALESCE(rus.rating, 0), COALESCE(rus.play_count, 0), COALESCE(rus.last_played_at, 0),
+            COALESCE(ra.status, 0), COALESCE(ra.mir_version, 0), COALESCE(ra.nominal_bpm, 0.0),
+            COALESCE(ra.camelot_key, 7), COALESCE(ra.global_energy, 0.7),
+            COALESCE((SELECT AVG(rc.vocal_prob) FROM remote_autodj_cues rc
+                      WHERE rc.peer_uuid = rt.peer_uuid AND rc.remote_track_id = rt.remote_track_id), 0.25),
+            COALESCE(ra.arousal, 0.5), COALESCE(ra.valence, 0.5), COALESCE(ra.num_beats, 0)
+        FROM remote_tracks rt
+        LEFT JOIN remote_autodj_analysis ra
+               ON ra.peer_uuid = rt.peer_uuid AND ra.remote_track_id = rt.remote_track_id
+        LEFT JOIN remote_user_stats rus
+               ON rus.recording_key = COALESCE(NULLIF(rt.recording_key, 0), rt.synthetic_track_id)
+    )SQL";
+
+    std::string sql = std::string(kBaseSql) +
+        (filter_peer_uuid.empty()
+            ? " ORDER BY LOWER(rt.artist) ASC, rt.year ASC, LOWER(rt.album) ASC, rt.disc_num ASC, rt.track_num ASC;"
+            : " WHERE rt.peer_uuid = ?1 ORDER BY LOWER(rt.artist) ASC, rt.year ASC, LOWER(rt.album) ASC, rt.disc_num ASC, rt.track_num ASC;");
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
+    if (!filter_peer_uuid.empty()) {
+        sqlite3_bind_text(stmt, 1, filter_peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+    }
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        DbRemoteTrackRecord r;
+        r.peer_uuid          = safe_column_text(stmt, 0);
+        r.remote_track_id    = static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
+        r.synthetic_track_id = static_cast<uint64_t>(sqlite3_column_int64(stmt, 2));
+        r.relative_path      = safe_column_text(stmt, 3);
+        r.filename           = safe_column_text(stmt, 4);
+        r.mtime              = sqlite3_column_int64(stmt, 5);
+        r.file_size          = static_cast<uint64_t>(sqlite3_column_int64(stmt, 6));
+        r.title              = safe_column_text(stmt, 7);
+        r.artist             = safe_column_text(stmt, 8);
+        r.artist_hash        = static_cast<uint32_t>(sqlite3_column_int64(stmt, 9));
+        r.album              = safe_column_text(stmt, 10);
+        r.album_hash         = static_cast<uint32_t>(sqlite3_column_int64(stmt, 11));
+        r.album_artist       = safe_column_text(stmt, 12);
+        r.genre              = safe_column_text(stmt, 13);
+        r.composer           = safe_column_text(stmt, 14);
+        r.publisher          = safe_column_text(stmt, 15);
+        r.comment            = safe_column_text(stmt, 16);
+        r.codec_type         = safe_column_text(stmt, 17);
+        r.year               = sqlite3_column_int(stmt, 18);
+        r.track_num          = sqlite3_column_int(stmt, 19);
+        r.disc_num           = std::max(1, sqlite3_column_int(stmt, 20));
+        r.duration_sec       = sqlite3_column_double(stmt, 21);
+        r.bitrate_kbps       = sqlite3_column_int(stmt, 22);
+        r.sample_rate        = sqlite3_column_int(stmt, 23);
+        r.channels           = sqlite3_column_int(stmt, 24);
+        r.has_album_gain     = (sqlite3_column_int(stmt, 25) != 0) && (sqlite3_column_type(stmt, 26) != SQLITE_NULL);
+        r.album_gain_db      = r.has_album_gain ? static_cast<float>(sqlite3_column_double(stmt, 26)) : 0.0f;
+        r.has_track_gain     = (sqlite3_column_int(stmt, 27) != 0) && (sqlite3_column_type(stmt, 28) != SQLITE_NULL);
+        r.track_gain_db      = r.has_track_gain ? static_cast<float>(sqlite3_column_double(stmt, 28)) : 0.0f;
+        r.tag_bpm            = static_cast<float>(sqlite3_column_double(stmt, 29));
+        r.date_added         = sqlite3_column_int64(stmt, 30);
+        r.last_updated_at    = sqlite3_column_int64(stmt, 31);
+        r.audio_hash         = static_cast<uint64_t>(sqlite3_column_int64(stmt, 32));
+        r.recording_key      = static_cast<uint64_t>(sqlite3_column_int64(stmt, 33));
+        r.has_artwork        = (sqlite3_column_int(stmt, 34) != 0);
+        r.local_rating       = std::clamp(sqlite3_column_int(stmt, 35), 0, 5);
+        r.local_play_count   = std::max(0, sqlite3_column_int(stmt, 36));
+        r.local_last_played  = sqlite3_column_int64(stmt, 37);
+        r.mir_status         = sqlite3_column_int(stmt, 38);
+        r.mir_version        = sqlite3_column_int(stmt, 39);
+        r.mir_bpm            = static_cast<float>(sqlite3_column_double(stmt, 40));
+        r.nominal_bpm        = (r.mir_bpm > 1.0f) ? r.mir_bpm : ((r.tag_bpm > 1.0f) ? r.tag_bpm : 120.0f);
+        r.camelot_key        = static_cast<uint8_t>(std::clamp(sqlite3_column_int(stmt, 41), 0, 23));
+        r.global_energy      = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 42), 0.0, 1.0));
+        r.vocal_activity     = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 43), 0.0, 1.0));
+        r.arousal            = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 44), 0.0, 1.0));
+        r.valence            = static_cast<float>(std::clamp(sqlite3_column_double(stmt, 45), 0.0, 1.0));
+        r.num_beats          = static_cast<uint32_t>(std::max(0, sqlite3_column_int(stmt, 46)));
+        out.push_back(std::move(r));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+bool DatabaseManager::clear_remote_peer_catalog(const std::string& peer_uuid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || peer_uuid.empty()) return false;
+
+    sqlite3_stmt* del_stmt = nullptr;
+    sqlite3_stmt* upd_stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "DELETE FROM remote_tracks WHERE peer_uuid = ?1;", -1, &del_stmt, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, "UPDATE network_peers SET last_synced_rev = 0, remote_track_cnt = 0 WHERE peer_uuid = ?1;",
+                           -1, &upd_stmt, nullptr) != SQLITE_OK) {
+        if (del_stmt) sqlite3_finalize(del_stmt);
+        if (upd_stmt) sqlite3_finalize(upd_stmt);
+        return false;
+    }
+
+    execute_sql_unlocked("BEGIN IMMEDIATE TRANSACTION;");
+    sqlite3_bind_text(del_stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(del_stmt);
+    sqlite3_finalize(del_stmt);
+
+    sqlite3_bind_text(upd_stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(upd_stmt);
+    sqlite3_finalize(upd_stmt);
+    return execute_sql_unlocked("COMMIT;");
+}
+
+size_t DatabaseManager::count_cached_remote_tracks(const std::string& peer_uuid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return 0;
+
+    const char* sql = peer_uuid.empty()
+        ? "SELECT COUNT(*) FROM remote_tracks;"
+        : "SELECT COUNT(*) FROM remote_tracks WHERE peer_uuid = ?1;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return 0;
+    if (!peer_uuid.empty()) {
+        sqlite3_bind_text(stmt, 1, peer_uuid.c_str(), -1, SQLITE_TRANSIENT);
+    }
+    size_t cnt = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        cnt = static_cast<size_t>(std::max<sqlite3_int64>(0, sqlite3_column_int64(stmt, 0)));
+    }
+    sqlite3_finalize(stmt);
+    return cnt;
+}
+
+bool DatabaseManager::update_remote_user_rating(uint64_t recording_key, int rating) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || recording_key == 0) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        INSERT INTO remote_user_stats(recording_key, rating, play_count, last_played_at)
+        VALUES (?1, ?2, 0, 0)
+        ON CONFLICT(recording_key) DO UPDATE SET rating = excluded.rating;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(recording_key));
+    sqlite3_bind_int(stmt, 2, std::clamp(rating, 0, 5));
+    const bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool DatabaseManager::record_remote_play_history(const std::string& peer_uuid,
+                                                 uint64_t remote_track_id,
+                                                 uint64_t recording_key,
+                                                 const std::string& stream_uri,
+                                                 const std::string& title,
+                                                 const std::string& artist,
+                                                 const std::string& album,
+                                                 double duration_sec,
+                                                 bool autodj_session) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || peer_uuid.empty() || remote_track_id == 0) return false;
+
+    const int64_t now      = current_unix_time();
+    const uint64_t syn_id  = compute_remote_synthetic_track_id(peer_uuid, remote_track_id);
+    const uint64_t stat_id = (recording_key != 0) ? recording_key : syn_id;
+
+    static constexpr const char* kUpsertStatSql = R"SQL(
+        INSERT INTO remote_user_stats(recording_key, rating, play_count, last_played_at)
+        VALUES (?1, 0, 1, ?2)
+        ON CONFLICT(recording_key) DO UPDATE SET
+            play_count     = remote_user_stats.play_count + 1,
+            last_played_at = excluded.last_played_at;
+    )SQL";
+    sqlite3_stmt* s1 = nullptr;
+    if (sqlite3_prepare_v2(db_, kUpsertStatSql, -1, &s1, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(s1, 1, static_cast<sqlite3_int64>(stat_id));
+        sqlite3_bind_int64(s1, 2, now);
+        sqlite3_step(s1);
+        sqlite3_finalize(s1);
+    }
+
+    static constexpr const char* kInsertHistSql = R"SQL(
+        INSERT INTO remote_play_history (
+            history_id, synthetic_id, stream_uri, title, artist, album, duration_sec, played_at, autodj_session
+        ) VALUES (
+            COALESCE((SELECT MAX(m) FROM (SELECT MAX(history_id) AS m FROM play_history
+                                          UNION ALL
+                                          SELECT MAX(history_id) AS m FROM remote_play_history)), 0) + 1,
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+        );
+    )SQL";
+    sqlite3_stmt* s2 = nullptr;
+    if (sqlite3_prepare_v2(db_, kInsertHistSql, -1, &s2, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(s2, 1, static_cast<sqlite3_int64>(syn_id));
+    sqlite3_bind_text(s2,  2, stream_uri.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(s2,  3, title.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(s2,  4, artist.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(s2,  5, album.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(s2, 6, duration_sec);
+    sqlite3_bind_int64(s2, 7, now);
+    sqlite3_bind_int(s2,   8, autodj_session ? 1 : 0);
+    const bool ok = (sqlite3_step(s2) == SQLITE_DONE);
+    sqlite3_finalize(s2);
+    return ok;
+}
+
+// =============================================================================
 // Hashing Utilities
 // =============================================================================
 uint64_t DatabaseManager::compute_track_id(const std::string& canonical_path, int64_t mtime) {
@@ -2552,7 +3772,290 @@ uint64_t DatabaseManager::compute_track_id(const std::string& canonical_path, in
     XXH64_update(state, &mtime, sizeof(mtime));
     uint64_t hash = XXH64_digest(state);
     XXH64_freeState(state);
-    return hash;
+    return (hash != 0) ? hash : 1ULL;
+}
+
+uint64_t DatabaseManager::compute_remote_synthetic_track_id(const std::string& peer_uuid,
+                                                            uint64_t remote_track_id) {
+    static constexpr const char kPrefix[] = "xcm_remote|";
+    XXH64_state_t* state = XXH64_createState();
+    XXH64_reset(state, 0x58434D52454D4F54ULL);
+    XXH64_update(state, kPrefix, sizeof(kPrefix) - 1);
+    XXH64_update(state, peer_uuid.data(), peer_uuid.size());
+    const char sep = '|';
+    XXH64_update(state, &sep, 1);
+    XXH64_update(state, &remote_track_id, sizeof(remote_track_id));
+    const uint64_t hash = XXH64_digest(state);
+    XXH64_freeState(state);
+    return (hash != 0) ? hash : 1ULL;
+}
+
+uint64_t DatabaseManager::compute_recording_key(const std::string& artist,
+                                                const std::string& album,
+                                                int disc_num,
+                                                int track_num,
+                                                const std::string& title) {
+    const std::string n_title = normalize_for_hash(title);
+    if (n_title.empty()) return 0;
+    const std::string n_artist = normalize_for_hash(artist);
+    const std::string n_album  = normalize_for_hash(album);
+    const int32_t d_num = static_cast<int32_t>(std::max(1, disc_num));
+    const int32_t t_num = static_cast<int32_t>(std::max(0, track_num));
+
+    XXH64_state_t* state = XXH64_createState();
+    XXH64_reset(state, 0x58434D5245434B59ULL);
+    const char sep = '|';
+    XXH64_update(state, n_artist.data(), n_artist.size());
+    XXH64_update(state, &sep, 1);
+    XXH64_update(state, n_album.data(), n_album.size());
+    XXH64_update(state, &sep, 1);
+    XXH64_update(state, &d_num, sizeof(d_num));
+    XXH64_update(state, &sep, 1);
+    XXH64_update(state, &t_num, sizeof(t_num));
+    XXH64_update(state, &sep, 1);
+    XXH64_update(state, n_title.data(), n_title.size());
+    const uint64_t hash = XXH64_digest(state);
+    XXH64_freeState(state);
+    return (hash != 0) ? hash : 1ULL;
+}
+
+uint64_t DatabaseManager::compute_audio_hash_file(const std::string& filepath,
+                                                  const std::string& /*codec_type*/,
+                                                  double /*duration_sec*/,
+                                                  uint64_t /*file_size*/) {
+    if (filepath.empty()) return 0;
+    FILE* fp = fopen_utf8(filepath, "rb");
+    if (!fp) return 0;
+
+    if (file_seek64(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        return 0;
+    }
+    const int64_t total_len = file_tell64(fp);
+    if (total_len <= 0) {
+        std::fclose(fp);
+        return 0;
+    }
+
+    int64_t start = 0;
+    int64_t end   = total_len;
+
+    // 1. Skip leading ID3v2 header if present
+    uint8_t hdr[16] = {};
+    if (file_seek64(fp, 0, SEEK_SET) == 0 && std::fread(hdr, 1, 12, fp) == 12) {
+        if (hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3' &&
+            hdr[6] < 0x80 && hdr[7] < 0x80 && hdr[8] < 0x80 && hdr[9] < 0x80) {
+            const int64_t tag_sz = (static_cast<int64_t>(hdr[6]) << 21) |
+                                   (static_cast<int64_t>(hdr[7]) << 14) |
+                                   (static_cast<int64_t>(hdr[8]) << 7)  |
+                                    static_cast<int64_t>(hdr[9]);
+            const int64_t footer_sz = ((hdr[5] & 0x10) != 0) ? 10 : 0;
+            if (10 + tag_sz + footer_sz < end) {
+                start = 10 + tag_sz + footer_sz;
+            }
+        }
+    }
+
+    // 2. Strip trailing ID3v1 / APEv2 tags if present
+    if (end - start > 160) {
+        uint8_t tail3[3] = {};
+        if (file_seek64(fp, end - 128, SEEK_SET) == 0 && std::fread(tail3, 1, 3, fp) == 3) {
+            if (tail3[0] == 'T' && tail3[1] == 'A' && tail3[2] == 'G') {
+                end -= 128;
+            }
+        }
+        uint8_t ape[32] = {};
+        if (end - start > 64 && file_seek64(fp, end - 32, SEEK_SET) == 0 && std::fread(ape, 1, 32, fp) == 32) {
+            if (std::memcmp(ape, "APETAGEX", 8) == 0) {
+                const uint32_t ape_sz = static_cast<uint32_t>(ape[12]) |
+                                        (static_cast<uint32_t>(ape[13]) << 8) |
+                                        (static_cast<uint32_t>(ape[14]) << 16) |
+                                        (static_cast<uint32_t>(ape[15]) << 24);
+                const int64_t total_ape = static_cast<int64_t>(ape_sz) + (((ape[23] & 0x80u) != 0) ? 32 : 0);
+                if (total_ape > 0 && end - total_ape > start) {
+                    end -= total_ape;
+                }
+            }
+        }
+    }
+
+    // 3. Container-specific metadata block skipping (FLAC, WAV RIFF, Ogg, MP4/M4A)
+    uint8_t magic[12] = {};
+    if (end - start >= 12 && file_seek64(fp, start, SEEK_SET) == 0 && std::fread(magic, 1, 12, fp) == 12) {
+        if (std::memcmp(magic, "fLaC", 4) == 0) {
+            int64_t pos = start + 4;
+            for (int blk = 0; blk < 64 && pos + 4 <= end; ++blk) {
+                uint8_t bh[4] = {};
+                if (file_seek64(fp, pos, SEEK_SET) != 0 || std::fread(bh, 1, 4, fp) != 4) break;
+                const bool is_last = (bh[0] & 0x80u) != 0;
+                const int64_t blen = (static_cast<int64_t>(bh[1]) << 16) |
+                                     (static_cast<int64_t>(bh[2]) << 8) |
+                                      static_cast<int64_t>(bh[3]);
+                pos += 4 + blen;
+                if (is_last && pos < end) {
+                    start = pos;
+                    break;
+                }
+            }
+        } else if (std::memcmp(magic, "RIFF", 4) == 0 && std::memcmp(magic + 8, "WAVE", 4) == 0) {
+            int64_t pos = start + 12;
+            for (int chk = 0; chk < 32 && pos + 8 <= end; ++chk) {
+                uint8_t ch[8] = {};
+                if (file_seek64(fp, pos, SEEK_SET) != 0 || std::fread(ch, 1, 8, fp) != 8) break;
+                const int64_t clen = static_cast<int64_t>(
+                    static_cast<uint32_t>(ch[4]) |
+                    (static_cast<uint32_t>(ch[5]) << 8) |
+                    (static_cast<uint32_t>(ch[6]) << 16) |
+                    (static_cast<uint32_t>(ch[7]) << 24));
+                if (std::memcmp(ch, "data", 4) == 0 && clen > 0) {
+                    start = pos + 8;
+                    end   = std::min(end, start + clen);
+                    break;
+                }
+                pos += 8 + clen + (clen & 1);
+            }
+        } else if (std::memcmp(magic, "OggS", 4) == 0) {
+            int64_t pos = start;
+            for (int pg = 0; pg < 16 && pos + 27 <= end; ++pg) {
+                uint8_t oh[27] = {};
+                if (file_seek64(fp, pos, SEEK_SET) != 0 || std::fread(oh, 1, 27, fp) != 27) break;
+                if (std::memcmp(oh, "OggS", 4) != 0) break;
+                uint64_t granule = 0;
+                for (int b = 0; b < 8; ++b) {
+                    granule |= (static_cast<uint64_t>(oh[6 + b]) << (b * 8));
+                }
+                const uint8_t nsegs = oh[26];
+                uint8_t segs[255] = {};
+                if (nsegs > 0 && std::fread(segs, 1, nsegs, fp) != nsegs) break;
+                int64_t body_sz = 0;
+                for (uint8_t i = 0; i < nsegs; ++i) body_sz += segs[i];
+                if (pg >= 2 && granule != 0 && granule != ~uint64_t{0}) {
+                    start = pos;
+                    break;
+                }
+                pos += 27 + nsegs + body_sz;
+            }
+        } else if (std::memcmp(magic + 4, "ftyp", 4) == 0) {
+            int64_t pos = start;
+            for (int atom = 0; atom < 32 && pos + 8 <= end; ++atom) {
+                uint8_t ah[16] = {};
+                if (file_seek64(fp, pos, SEEK_SET) != 0 || std::fread(ah, 1, 8, fp) != 8) break;
+                int64_t asz = (static_cast<int64_t>(ah[0]) << 24) |
+                              (static_cast<int64_t>(ah[1]) << 16) |
+                              (static_cast<int64_t>(ah[2]) << 8)  |
+                               static_cast<int64_t>(ah[3]);
+                int64_t hdr_sz = 8;
+                if (asz == 1) {
+                    if (std::fread(ah + 8, 1, 8, fp) != 8) break;
+                    asz = 0;
+                    for (int b = 0; b < 8; ++b) asz = (asz << 8) | ah[8 + b];
+                    hdr_sz = 16;
+                } else if (asz == 0) {
+                    asz = end - pos;
+                }
+                if (asz < hdr_sz) break;
+                if (std::memcmp(ah + 4, "mdat", 4) == 0 && asz > hdr_sz) {
+                    start = pos + hdr_sz;
+                    end   = std::min(end, pos + asz);
+                    break;
+                }
+                pos += asz;
+            }
+        }
+    }
+
+    const int64_t payload_len = end - start;
+    if (payload_len <= 0) {
+        std::fclose(fp);
+        return 0;
+    }
+
+    XXH64_state_t* state = XXH64_createState();
+    XXH64_reset(state, 0x58434D415544494FULL);
+    XXH64_update(state, &payload_len, sizeof(payload_len));
+
+    static constexpr int64_t kSampleWindow = 65536;
+    std::vector<uint8_t> buf(static_cast<size_t>(kSampleWindow));
+
+    auto hash_window = [&](int64_t offset, int64_t len) {
+        if (len <= 0) return;
+        if (file_seek64(fp, offset, SEEK_SET) != 0) return;
+        const size_t got = std::fread(buf.data(), 1, static_cast<size_t>(len), fp);
+        if (got > 0) {
+            XXH64_update(state, buf.data(), got);
+        }
+    };
+
+    if (payload_len <= kSampleWindow * 3) {
+        int64_t rem = payload_len;
+        int64_t cur = start;
+        while (rem > 0) {
+            const int64_t chunk = std::min(rem, kSampleWindow);
+            hash_window(cur, chunk);
+            cur += chunk;
+            rem -= chunk;
+        }
+    } else {
+        hash_window(start, kSampleWindow);
+        hash_window(start + (payload_len - kSampleWindow) / 2, kSampleWindow);
+        hash_window(end - kSampleWindow, kSampleWindow);
+    }
+
+    std::fclose(fp);
+    const uint64_t hash = XXH64_digest(state);
+    XXH64_freeState(state);
+    return (hash != 0) ? hash : 1ULL;
+}
+
+std::string DatabaseManager::make_remote_stream_uri(const std::string& peer_uuid,
+                                                    uint64_t remote_track_id,
+                                                    const std::string& filename) {
+    std::string safe_name;
+    safe_name.reserve(filename.size());
+    for (unsigned char ch : filename) {
+        if (ch < 0x20 || ch == '/' || ch == '\\' || ch == '?' || ch == '#') {
+            safe_name.push_back('_');
+        } else {
+            safe_name.push_back(static_cast<char>(ch));
+        }
+    }
+    if (safe_name.empty()) safe_name = "stream.bin";
+    return "xcm://peer/" + peer_uuid + "/" + std::to_string(remote_track_id) + "/" + safe_name;
+}
+
+bool DatabaseManager::parse_remote_stream_uri(const std::string& uri,
+                                              std::string& out_peer_uuid,
+                                              uint64_t& out_remote_track_id,
+                                              std::string* out_filename) {
+    out_peer_uuid.clear();
+    out_remote_track_id = 0;
+    if (out_filename) out_filename->clear();
+
+    static constexpr const char kScheme[] = "xcm://peer/";
+    static constexpr size_t kSchemeLen = sizeof(kScheme) - 1;
+    if (uri.rfind(kScheme, 0) != 0) return false;
+
+    const size_t slash1 = uri.find('/', kSchemeLen);
+    if (slash1 == std::string::npos || slash1 == kSchemeLen) return false;
+
+    const std::string peer = uri.substr(kSchemeLen, slash1 - kSchemeLen);
+    const size_t id_start = slash1 + 1;
+    const size_t slash2 = uri.find('/', id_start);
+    const std::string id_str = (slash2 == std::string::npos)
+        ? uri.substr(id_start)
+        : uri.substr(id_start, slash2 - id_start);
+    if (id_str.empty()) return false;
+
+    char* endp = nullptr;
+    const unsigned long long parsed_id = std::strtoull(id_str.c_str(), &endp, 10);
+    if (!endp || *endp != '\0' || parsed_id == 0ULL) return false;
+
+    out_peer_uuid       = peer;
+    out_remote_track_id = static_cast<uint64_t>(parsed_id);
+    if (out_filename && slash2 != std::string::npos && slash2 + 1 < uri.size()) {
+        *out_filename = uri.substr(slash2 + 1);
+    }
+    return true;
 }
 
 uint32_t DatabaseManager::compute_string_hash32(const std::string& normalized_str) {

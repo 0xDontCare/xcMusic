@@ -194,6 +194,7 @@ add_library(xcmusic_core STATIC
     src/core/app_paths.cpp
     src/dsp/dsp_primitives.c
     src/dsp/fft_analyzer.cpp
+    src/audio/remote_track_cache.cpp
     src/audio/decoder.cpp
     src/audio/audio_engine.cpp
     src/audio/replaygain_scanner.cpp
@@ -206,6 +207,7 @@ add_library(xcmusic_core STATIC
     src/net/net_socket.cpp
     src/net/net_identity.cpp
     src/net/http_tls.cpp
+    src/net/lan_firewall.cpp
     src/net/lan_service.cpp
     src/ui/ui_async_worker.cpp
     src/ui/ui_state_core.cpp
@@ -367,11 +369,22 @@ if(NOT WIN32)
             DESTINATION .
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcmusic.xml")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcmusic.xml"
+            DESTINATION .
+        )
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/run_xcmusic.sh" AND
        EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/install_desktop.sh")
         install(PROGRAMS
             "${CMAKE_CURRENT_SOURCE_DIR}/packaging/run_xcmusic.sh"
             "${CMAKE_CURRENT_SOURCE_DIR}/packaging/install_desktop.sh"
+            DESTINATION .
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/configure_firewall.sh")
+        install(PROGRAMS
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/configure_firewall.sh"
             DESTINATION .
         )
     endif()
@@ -409,6 +422,12 @@ if(XCMUSIC_BUILD_TESTS)
     target_link_libraries(xcMusic_tests PRIVATE
         xcmusic_core
     )
+
+    pkg_check_modules(VORBISENC IMPORTED_TARGET vorbisenc)
+    if(VORBISENC_FOUND)
+        target_compile_definitions(xcMusic_tests PRIVATE XCMUSIC_HAS_VORBISENC=1)
+        target_link_libraries(xcMusic_tests PRIVATE PkgConfig::VORBISENC)
+    endif()
 
     if(MINGW)
         # Override -mwindows inherited from sdl3.pc so test output flows to console/pipes

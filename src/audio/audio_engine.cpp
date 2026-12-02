@@ -5,6 +5,7 @@
 #include <stb_image.h>
 
 #include "audio/audio_engine.hpp"
+#include "audio/remote_track_cache.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -407,23 +408,100 @@ void AudioEngine::shutdown() {
     }
 }
 
+void AudioEngine::detach_lan_service() noexcept {
+    lan_service_.store(nullptr, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    if (deck_a_.is_remote()) {
+        target_playing_.store(false, std::memory_order_release);
+        playing_.store(false, std::memory_order_release);
+        fade_gain_.store(0.0f, std::memory_order_relaxed);
+        deck_a_.close();
+        deck_a_filepath_.clear();
+        request_master_ring_flush();
+    }
+    if (deck_b_.is_remote()) {
+        deck_b_.close();
+        deck_b_filepath_.clear();
+    }
+    if (queue_next_decoder_.is_remote()) {
+        queue_next_decoder_.close();
+        queue_next_filepath_.clear();
+        queue_next_ready_.store(false, std::memory_order_release);
+        std_xfade_active_.store(false, std::memory_order_release);
+        std_xfade_elapsed_sec_ = 0.0;
+        std_xfade_dur_sec_     = 0.0;
+    }
+    remote_buffering_.store(false, std::memory_order_release);
+    deck_a_stream_failed_.store(false, std::memory_order_release);
+    deck_a_failed_uri_.clear();
+    deck_b_stream_failed_.store(false, std::memory_order_release);
+    queue_next_stream_failed_.store(false, std::memory_order_release);
+}
+
+bool AudioEngine::consume_deck_a_stream_failed(double* out_failed_pos_sec,
+                                               std::string* out_failed_uri) {
+    if (!deck_a_stream_failed_.exchange(false, std::memory_order_acq_rel)) {
+        return false;
+    }
+    if (out_failed_pos_sec) {
+        *out_failed_pos_sec = deck_a_failed_pos_sec_.load(std::memory_order_relaxed);
+    }
+    if (out_failed_uri) {
+        std::lock_guard<std::mutex> lock(deck_mutex_);
+        *out_failed_uri = deck_a_failed_uri_;
+    }
+    return true;
+}
+
+RemoteStreamTelemetry AudioEngine::remote_stream_telemetry() const {
+    RemoteStreamTelemetry out{};
+    std::lock_guard<std::mutex> lock(deck_mutex_);
+    if (auto ca = deck_a_.remote_cache()) {
+        const RemoteCacheStats st = ca->stats();
+        out.deck_a_remote       = true;
+        out.deck_a_buffering    = remote_buffering_.load(std::memory_order_acquire);
+        out.deck_a_cached_bytes = st.cached_bytes;
+        out.deck_a_total_bytes  = st.total_size_bytes;
+    }
+    if (auto cb = deck_b_.remote_cache()) {
+        const RemoteCacheStats st = cb->stats();
+        out.deck_b_remote       = true;
+        out.deck_b_ready        = deck_b_.is_remote_ready_for_dsp();
+        out.deck_b_cached_bytes = st.cached_bytes;
+        out.deck_b_total_bytes  = st.total_size_bytes;
+    }
+    return out;
+}
+
 bool AudioEngine::load_track(const std::string& filepath,
                              float nominal_bpm,
                              uint8_t /*camelot_key*/,
-                             double /*duration_hint_sec*/,
+                             double duration_hint_sec,
                              bool auto_play) {
+    // Open and pre-stage remote/local decoder outside deck_mutex_ so active DSP rendering
+    // never blocks on network handshakes or disk header probing
+    TrackDecoder temp_decoder;
+    const bool ok = temp_decoder.open_uri(
+        filepath, lan_service_.load(std::memory_order_acquire),
+        static_cast<uint32_t>(sample_rate_), duration_hint_sec);
+    if (ok && temp_decoder.is_remote()) {
+        temp_decoder.prestage_for_second(0.0, 4.0, 5000);
+    }
+
     std::lock_guard<std::mutex> lock(deck_mutex_);
-    bool ok = deck_a_.open(filepath, static_cast<uint32_t>(sample_rate_));
     if (!ok) {
-        last_error_ = deck_a_.last_error();
+        last_error_ = temp_decoder.last_error();
         target_playing_.store(false, std::memory_order_release);
         playing_.store(false, std::memory_order_release);
         fade_gain_.store(0.0f, std::memory_order_relaxed);
         track_duration_sec_.store(0.0, std::memory_order_relaxed);
         playback_pos_sec_.store(0.0, std::memory_order_relaxed);
+        remote_buffering_.store(false, std::memory_order_release);
         return false;
     }
 
+    deck_a_.close();
+    deck_a_ = std::move(temp_decoder);
     last_error_.clear();
     deck_a_filepath_ = filepath;
     queue_next_decoder_.close();
@@ -434,6 +512,10 @@ bool AudioEngine::load_track(const std::string& filepath,
     std_xfade_elapsed_sec_ = 0.0;
     std_xfade_dur_sec_     = 0.0;
     deck_a_eof_draining_.store(false, std::memory_order_release);
+    remote_buffering_.store(false, std::memory_order_release);
+    deck_a_stream_failed_.store(false, std::memory_order_release);
+    deck_b_stream_failed_.store(false, std::memory_order_release);
+    queue_next_stream_failed_.store(false, std::memory_order_release);
     autodj_mixer_.reset();
     autodj_mixer_.set_deck_a_grid(nominal_bpm, {}, {});
     {
@@ -458,17 +540,32 @@ bool AudioEngine::load_track(const std::string& filepath,
 bool AudioEngine::load_deck_b(const std::string& filepath,
                               float nominal_bpm,
                               uint8_t /*camelot_key*/,
-                              double /*duration_hint_sec*/) {
-    // Decode file header outside deck_mutex_ so active real-time DSP rendering on Deck A
-    // (including post-transition pitch/tempo recovery glide) is never blocked on disk I/O
+                              double duration_hint_sec,
+                              double prestage_in_cue_sec,
+                              double prestage_window_sec) {
+    // Open and pre-stage Deck B (including remote HTTP 206 in_cue + T2 loop region) OUTSIDE
+    // deck_mutex_ so active real-time DSP rendering on Deck A never blocks on disk or LAN I/O
     TrackDecoder temp_decoder;
-    bool ok = temp_decoder.open(filepath, static_cast<uint32_t>(sample_rate_));
+    const bool ok = temp_decoder.open_uri(
+        filepath, lan_service_.load(std::memory_order_acquire),
+        static_cast<uint32_t>(sample_rate_), duration_hint_sec);
     if (!ok) {
         return false;
     }
+    if (temp_decoder.is_remote()) {
+        const double stage_sec = (prestage_in_cue_sec >= 0.0) ? prestage_in_cue_sec : 0.0;
+        const double stage_win = std::clamp(prestage_window_sec, 2.0, 12.0);
+        if (!temp_decoder.prestage_for_second(stage_sec, stage_win, 6000) &&
+            temp_decoder.is_remote_stream_failed()) {
+            return false;
+        }
+    }
+
     std::lock_guard<std::mutex> lock(deck_mutex_);
+    deck_b_.close();
     deck_b_ = std::move(temp_decoder);
     deck_b_filepath_ = filepath;
+    deck_b_stream_failed_.store(false, std::memory_order_release);
     autodj_mixer_.set_deck_b_grid(nominal_bpm, {}, {});
     {
         std::lock_guard<std::mutex> tlock(telemetry_mutex_);
@@ -569,16 +666,26 @@ void AudioEngine::set_standard_crossfade_sec(float seconds) noexcept {
     standard_crossfade_sec_.store(std::clamp(seconds, 0.0f, 12.0f), std::memory_order_relaxed);
 }
 
-bool AudioEngine::preload_next_queue_track(const std::string& filepath, float replaygain_db) {
+bool AudioEngine::preload_next_queue_track(const std::string& filepath,
+                                           float replaygain_db,
+                                           double duration_hint_sec) {
     if (filepath.empty()) {
         clear_next_queue_track();
         return false;
     }
 
-    // Open & validate next track header outside deck_mutex_ so active playback DSP never stalls
+    // Open & pre-stage next track header (and opening remote chunks) outside deck_mutex_
+    // so active playback DSP never stalls on disk or LAN I/O
     TrackDecoder temp_decoder;
-    if (!temp_decoder.open(filepath, static_cast<uint32_t>(sample_rate_))) {
+    if (!temp_decoder.open_uri(filepath, lan_service_.load(std::memory_order_acquire),
+                               static_cast<uint32_t>(sample_rate_), duration_hint_sec)) {
         return false;
+    }
+    if (temp_decoder.is_remote()) {
+        if (!temp_decoder.prestage_for_second(0.0, 5.0, 5000) &&
+            temp_decoder.is_remote_stream_failed()) {
+            return false;
+        }
     }
 
     std::lock_guard<std::mutex> lock(deck_mutex_);
@@ -586,8 +693,10 @@ bool AudioEngine::preload_next_queue_track(const std::string& filepath, float re
         // Never swap out a preloaded track while an equal-power standard crossfade is actively reading it
         return false;
     }
+    queue_next_decoder_.close();
     queue_next_decoder_ = std::move(temp_decoder);
     queue_next_filepath_ = filepath;
+    queue_next_stream_failed_.store(false, std::memory_order_release);
     if (!std::isfinite(replaygain_db)) replaygain_db = 0.0f;
     queue_next_rg_db_.store(std::clamp(replaygain_db, -24.0f, 18.0f), std::memory_order_relaxed);
     queue_next_ready_.store(true, std::memory_order_release);
@@ -611,8 +720,9 @@ AutoDjTelemetry AudioEngine::autodj_telemetry() const {
 
 void AudioEngine::set_playing(bool play) {
     if (play && (track_finished_.load(std::memory_order_acquire) ||
-                 deck_a_eof_draining_.load(std::memory_order_acquire))) {
-        // Never re-wake an already-exhausted EOF deck before UI loads the next track or seeks
+                 deck_a_eof_draining_.load(std::memory_order_acquire) ||
+                 deck_a_stream_failed_.load(std::memory_order_acquire))) {
+        // Never re-wake an already-exhausted EOF or failed remote deck before UI loads next/failover
         return;
     }
     bool prev_target = target_playing_.exchange(play, std::memory_order_acq_rel);
@@ -630,6 +740,8 @@ void AudioEngine::stop() {
     playback_pos_sec_.store(0.0, std::memory_order_relaxed);
     deck_a_eof_draining_.store(false, std::memory_order_release);
     track_finished_.store(false, std::memory_order_release);
+    remote_buffering_.store(false, std::memory_order_release);
+    deck_a_stream_failed_.store(false, std::memory_order_release);
 
     if (device_started_ && playing_.load(std::memory_order_relaxed) &&
         fade_gain_.load(std::memory_order_relaxed) > 0.01f) {
@@ -656,6 +768,13 @@ void AudioEngine::stop() {
 void AudioEngine::seek(double position_sec) {
     std::lock_guard<std::mutex> lock(deck_mutex_);
     deck_a_.seek_to_second(position_sec);
+    remote_buffering_.store(false, std::memory_order_release);
+    if (deck_a_.is_remote() && deck_a_.is_remote_stream_failed()) {
+        last_error_        = deck_a_.remote_error();
+        deck_a_failed_uri_ = deck_a_filepath_;
+        deck_a_failed_pos_sec_.store(std::max(0.0, position_sec), std::memory_order_relaxed);
+        deck_a_stream_failed_.store(true, std::memory_order_release);
+    }
     deck_a_eof_draining_.store(false, std::memory_order_release);
     track_finished_.store(false, std::memory_order_release);
     if (std_xfade_active_.load(std::memory_order_relaxed)) {
@@ -766,7 +885,42 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
         block_gen = stream_generation_.load(std::memory_order_acquire);
         if (!deck_a_.is_open()) {
             playing_.store(false, std::memory_order_release);
+            remote_buffering_.store(false, std::memory_order_release);
             return 0;
+        }
+
+        // Strict RT-safety guard: codec callbacks invoked during render_dsp_block()
+        // must NEVER wait on condition variables or network sockets.
+        RemoteTrackCache::ScopedDspNonBlocking guard_a(deck_a_.remote_cache().get(), true);
+        RemoteTrackCache::ScopedDspNonBlocking guard_b(deck_b_.remote_cache().get(), true);
+        RemoteTrackCache::ScopedDspNonBlocking guard_q(queue_next_decoder_.remote_cache().get(), true);
+
+        // Hard remote stream failure checks (trigger clean multi-source failover on UI thread)
+        if (deck_a_.is_remote() && deck_a_.is_remote_stream_failed()) {
+            last_error_        = deck_a_.remote_error();
+            deck_a_failed_uri_ = deck_a_filepath_;
+            deck_a_failed_pos_sec_.store(playback_pos_sec_.load(std::memory_order_relaxed),
+                                         std::memory_order_relaxed);
+            deck_a_stream_failed_.store(true, std::memory_order_release);
+            remote_buffering_.store(false, std::memory_order_release);
+            playing_.store(false, std::memory_order_release);
+            target_playing_.store(false, std::memory_order_release);
+            fade_gain_.store(0.0f, std::memory_order_relaxed);
+            return 0;
+        }
+        if (deck_b_.is_remote() && deck_b_.is_remote_stream_failed()) {
+            deck_b_.close();
+            deck_b_filepath_.clear();
+            deck_b_stream_failed_.store(true, std::memory_order_release);
+        }
+        if (queue_next_decoder_.is_remote() && queue_next_decoder_.is_remote_stream_failed()) {
+            queue_next_decoder_.close();
+            queue_next_filepath_.clear();
+            queue_next_ready_.store(false, std::memory_order_release);
+            std_xfade_active_.store(false, std::memory_order_release);
+            std_xfade_elapsed_sec_ = 0.0;
+            std_xfade_dur_sec_     = 0.0;
+            queue_next_stream_failed_.store(true, std::memory_order_release);
         }
 
         const bool  adj_on      = autodj_enabled_.load(std::memory_order_relaxed);
@@ -776,7 +930,21 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
         bool        rg_applied  = false;
         AutoDjTelemetry cur_tel{};
 
+        constexpr size_t kDspReadyBytes = 128u * 1024u;
+
         auto finalize_eof_or_drain = [&]() -> size_t {
+            if (deck_a_.is_remote() && deck_a_.is_remote_stream_failed()) {
+                last_error_        = deck_a_.remote_error();
+                deck_a_failed_uri_ = deck_a_filepath_;
+                deck_a_failed_pos_sec_.store(playback_pos_sec_.load(std::memory_order_relaxed),
+                                             std::memory_order_relaxed);
+                deck_a_stream_failed_.store(true, std::memory_order_release);
+                remote_buffering_.store(false, std::memory_order_release);
+                playing_.store(false, std::memory_order_release);
+                target_playing_.store(false, std::memory_order_release);
+                fade_gain_.store(0.0f, std::memory_order_relaxed);
+                return 0;
+            }
             if (has_hw_device_.load(std::memory_order_relaxed) &&
                 xcm_spsc_available_read(&master_ring_) > 0) {
                 deck_a_eof_draining_.store(true, std::memory_order_release);
@@ -815,6 +983,24 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
                 std_xfade_elapsed_sec_ = 0.0;
                 std_xfade_dur_sec_     = 0.0;
             }
+
+            // Non-blocking RAM readiness gate for remote Deck A & Deck B before touching codecs
+            const AutoDjTelemetry pre_tel = autodj_mixer_.telemetry();
+            const bool approaching_out_cue =
+                pre_tel.transition_scheduled &&
+                (pre_tel.out_cue_sec > 0.0) &&
+                (deck_a_.current_time_sec() + 0.50 >= pre_tel.out_cue_sec);
+            const size_t need_a = approaching_out_cue ? (256u * 1024u) : kDspReadyBytes;
+            const bool need_b_now =
+                deck_b_.is_open() && deck_b_.is_remote() &&
+                (pre_tel.transition_active || xfade_on || approaching_out_cue);
+
+            if ((deck_a_.is_remote() && !deck_a_.is_remote_ready_for_dsp(need_a)) ||
+                (need_b_now && !deck_b_.is_remote_ready_for_dsp(kDspReadyBytes))) {
+                remote_buffering_.store(true, std::memory_order_release);
+                return 0;
+            }
+            remote_buffering_.store(false, std::memory_order_release);
 
             if (xfade_on && !adj_on) {
                 autodj_mixer_.set_manual_override(
@@ -887,6 +1073,13 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
             }
 
             if (std_xfade_active_.load(std::memory_order_relaxed) && next_ready) {
+                if ((deck_a_.is_remote() && !deck_a_.is_remote_ready_for_dsp(kDspReadyBytes)) ||
+                    (queue_next_decoder_.is_remote() && !queue_next_decoder_.is_remote_ready_for_dsp(kDspReadyBytes))) {
+                    remote_buffering_.store(true, std::memory_order_release);
+                    return 0;
+                }
+                remote_buffering_.store(false, std::memory_order_release);
+
                 float buf_b[kMaxBlock * 2] = {0.0f};
                 const size_t ra = deck_a_.read_stereo_frames(buf_a, n);
                 const size_t rb = queue_next_decoder_.read_stereo_frames(buf_b, n);
@@ -917,6 +1110,20 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
                     playback_pos_sec_.store(deck_a_.current_time_sec(), std::memory_order_relaxed);
                 }
             } else {
+                if (deck_a_.is_remote() && !deck_a_.is_remote_ready_for_dsp(kDspReadyBytes)) {
+                    remote_buffering_.store(true, std::memory_order_release);
+                    return 0;
+                }
+                // Near EOF with remote Gapless next track: ensure next track's opening bytes are warm in RAM
+                if (next_ready && queue_next_decoder_.is_remote() &&
+                    deck_a_.duration_sec() > 0.0 &&
+                    (deck_a_.duration_sec() - deck_a_.current_time_sec()) <= 0.15 &&
+                    !queue_next_decoder_.is_remote_ready_for_dsp(kDspReadyBytes)) {
+                    remote_buffering_.store(true, std::memory_order_release);
+                    return 0;
+                }
+                remote_buffering_.store(false, std::memory_order_release);
+
                 got_a = deck_a_.read_stereo_frames(buf_a, n);
 
                 if (got_a < n && next_ready && ((gapless_on && std_xf_sec <= 0.05f) || got_a == 0)) {

@@ -136,13 +136,22 @@ void AppWindow::render_track_context_menu(TrackContextSource source,
     std::vector<int> unique_targets;
     unique_targets.reserve(targets.size());
     std::unordered_set<int> seen_idx;
-    bool any_tracked = false;
+    bool any_tracked       = false;
+    bool any_local_tracked = false;
+    bool any_ratable       = false;
     for (int tidx : targets) {
         if (tidx < 0 || tidx >= static_cast<int>(state_.all_tracks.size())) continue;
         if (seen_idx.insert(tidx).second) {
             unique_targets.push_back(tidx);
-            if (state_.all_tracks[tidx].in_library && state_.all_tracks[tidx].track_id != 0) {
+            const UiTrack& tr = state_.all_tracks[tidx];
+            if (tr.in_library && tr.track_id != 0) {
                 any_tracked = true;
+                if (!tr.is_remote_only()) {
+                    any_local_tracked = true;
+                }
+            }
+            if ((tr.in_library || tr.is_offline_remote) && tr.track_id != 0) {
+                any_ratable = true;
             }
         }
     }
@@ -159,12 +168,40 @@ void AppWindow::render_track_context_menu(TrackContextSource source,
         ImGui::Separator();
     }
 
-    // --- Group 1: Playback ---
-    if (ImGui::MenuItem("Play")) {
+    // --- Group 1: Playback & Multi-Source Selection ---
+    if (ImGui::MenuItem("Play", nullptr, false, !primary.is_offline_remote || sel_count > 1)) {
         state_.queue_play_tracks(targets);
     }
+    if (unique_targets.size() == 1 &&
+        (primary.source_kind == TrackSourceKind::Both || primary.remote_sources.size() > 1)) {
+        if (begin_aligned_submenu("Play From Source", true)) {
+            if (!primary.local_filepath.empty()) {
+                const bool using_local = primary.active_source_peer_uuid.empty();
+                char loc_lbl[128];
+                std::snprintf(loc_lbl, sizeof(loc_lbl), "Local Disk (Self — Preferred)  [%s %d kbps]",
+                              primary.codec_type.c_str(), primary.bitrate_kbps);
+                if (ImGui::MenuItem(loc_lbl, nullptr, using_local)) {
+                    state_.play_track_from_source(primary_track_idx, "");
+                }
+            }
+            for (const auto& rs : primary.remote_sources) {
+                const bool using_this = (primary.active_source_peer_uuid == rs.peer_uuid);
+                char peer_lbl[192];
+                std::snprintf(peer_lbl, sizeof(peer_lbl), "%s  [%s %d kbps | %.0fms | %.0f%%]",
+                              rs.peer_name.c_str(),
+                              rs.codec_type.c_str(),
+                              rs.bitrate_kbps,
+                              rs.ewma_rtt_ms,
+                              rs.reliability_score * 100.0f);
+                if (ImGui::MenuItem(peer_lbl, nullptr, using_this, rs.online)) {
+                    state_.play_track_from_source(primary_track_idx, rs.peer_uuid);
+                }
+            }
+            ImGui::EndMenu();
+        }
+    }
     if (source == TrackContextSource::ActiveQueue && queue_pos >= 0) {
-        if (ImGui::MenuItem("Jump to File")) {
+        if (ImGui::MenuItem("Jump to File", nullptr, false, !primary.is_offline_remote)) {
             state_.queue_jump_to(queue_pos);
         }
     }
@@ -178,7 +215,7 @@ void AppWindow::render_track_context_menu(TrackContextSource source,
         }
     }
 
-    const bool can_add_playlist = (any_tracked && !state_.playlists.empty());
+    const bool can_add_playlist = (any_ratable && !state_.playlists.empty());
     if (begin_aligned_submenu("Add to Playlist", can_add_playlist)) {
         for (int p = 0; p < static_cast<int>(state_.playlists.size()); ++p) {
             if (ImGui::MenuItem(state_.playlists[p].name.c_str())) {
@@ -187,7 +224,7 @@ void AppWindow::render_track_context_menu(TrackContextSource source,
         }
         ImGui::EndMenu();
     }
-    if (!any_tracked && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+    if (!any_ratable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip("Untracked external files cannot be added to SQLite playlists");
     }
 
@@ -196,12 +233,15 @@ void AppWindow::render_track_context_menu(TrackContextSource source,
         state_.workspace_tab = WorkspaceTab::AutoDJ;
     }
     if (!primary_tracked && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Untracked external files are disallowed in AutoDJ");
+        ImGui::SetTooltip("Untracked or offline files are disallowed in AutoDJ");
     }
 
     if (source == TrackContextSource::LocalMedia) {
-        if (ImGui::MenuItem("Remove from Library", nullptr, false, any_tracked)) {
+        if (ImGui::MenuItem("Remove from Library", nullptr, false, any_local_tracked)) {
             state_.remove_tracks_from_library(unique_targets);
+        }
+        if (!any_local_tracked && any_tracked && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Remote LAN peer tracks are managed on their owning peer");
         }
     }
     if (source == TrackContextSource::ActiveQueue) {
@@ -216,7 +256,7 @@ void AppWindow::render_track_context_menu(TrackContextSource source,
     ImGui::Separator();
 
     // --- Group 3: Metadata ---
-    if (begin_aligned_submenu("Set Rating", any_tracked)) {
+    if (begin_aligned_submenu("Set Rating", any_ratable)) {
         for (int r = 5; r >= 0; --r) {
             char r_lbl[32];
             if (r == 0) {
@@ -224,7 +264,7 @@ void AppWindow::render_track_context_menu(TrackContextSource source,
             } else {
                 std::snprintf(r_lbl, sizeof(r_lbl), "%d Star%s", r, (r == 1) ? "" : "s");
             }
-            const bool is_cur = (unique_targets.size() == 1 && primary_tracked && primary.rating == r);
+            const bool is_cur = (unique_targets.size() == 1 && any_ratable && primary.rating == r);
             if (ImGui::MenuItem(r_lbl, nullptr, is_cur)) {
                 for (int tidx : unique_targets) {
                     state_.set_track_rating(tidx, r);
@@ -233,13 +273,15 @@ void AppWindow::render_track_context_menu(TrackContextSource source,
         }
         ImGui::EndMenu();
     }
-    if (!any_tracked && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Ratings are stored for tracked library files only");
+    if (!any_ratable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Ratings are stored for tracked library & LAN peer tracks only");
     }
 
-    char fi_lbl[64];
+    char fi_lbl[80];
     if (unique_targets.size() > 1) {
         std::snprintf(fi_lbl, sizeof(fi_lbl), "File Info... (%zu)", unique_targets.size());
+    } else if (primary.is_remote_only()) {
+        std::snprintf(fi_lbl, sizeof(fi_lbl), "Inspect Remote File Info... (Read-Only)");
     } else {
         std::snprintf(fi_lbl, sizeof(fi_lbl), "File Info...");
     }
@@ -256,7 +298,7 @@ void AppWindow::render_track_context_menu(TrackContextSource source,
     if (ImGui::MenuItem("Search Album", nullptr, false, !primary.album.empty())) {
         state_.search_library_album(primary.album);
     }
-    if (ImGui::MenuItem("Explore Item Folder", nullptr, false, !primary.filepath.empty())) {
+    if (ImGui::MenuItem("Explore Item Folder", nullptr, false, !primary.filepath.empty() && !primary.is_remote_only())) {
         explore_item_folder(primary.filepath);
     }
 }
@@ -389,12 +431,22 @@ void AppWindow::render_playlist_queue(float width, float height, const ThemePale
         const bool is_sel_row     = state_.is_queue_pos_selected(i);
 
         ImGui::PushID(i);
-        char row_text[320];
+        char row_text[360];
+        bool pushed_row_col = false;
         if (is_playing_row) {
             std::snprintf(row_text, sizeof(row_text), "> %d. %s - %s (%s) <",
                           i + 1, t.artist.c_str(), t.title.c_str(),
                           UiState::format_time(t.duration_sec).c_str());
             ImGui::PushStyleColor(ImGuiCol_Text, pal.accent_primary);
+            pushed_row_col = true;
+        } else if (t.is_offline_remote) {
+            std::snprintf(row_text, sizeof(row_text), "%d. [Offline: %s] %s - %s (%s)",
+                          i + 1,
+                          t.offline_peer_name.empty() ? "LAN Peer" : t.offline_peer_name.c_str(),
+                          t.artist.c_str(), t.title.c_str(),
+                          UiState::format_time(t.duration_sec).c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, pal.text_secondary);
+            pushed_row_col = true;
         } else {
             std::snprintf(row_text, sizeof(row_text), "%d. %s - %s (%s)",
                           i + 1, t.artist.c_str(), t.title.c_str(),
@@ -406,16 +458,19 @@ void AppWindow::render_playlist_queue(float width, float height, const ThemePale
             state_.select_queue_pos(i, io.KeyCtrl, io.KeyShift);
             queue_pane_focused_    = true;
             library_table_focused_ = false;
-            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !t.is_offline_remote) {
                 state_.queue_jump_to(i);
             }
         }
         if (ImGui::IsItemHovered() && !t.filepath.empty()) {
-            if (!t.in_library) {
+            if (t.is_offline_remote) {
+                ImGui::SetTooltip("Peer '%s' is currently offline or muted.\nKept in queue without interfering with playback; skipped automatically until peer reconnects.",
+                                  t.offline_peer_name.empty() ? "LAN Peer" : t.offline_peer_name.c_str());
+            } else if (!t.in_library) {
                 ImGui::SetTooltip("%s\n[Untracked / Queue-Only — Excluded from Library DB & AutoDJ]",
                                   t.filepath.c_str());
             } else {
-                ImGui::SetTooltip("%s", t.filepath.c_str());
+                ImGui::SetTooltip("%s  [%s]", t.filepath.c_str(), t.source_label());
             }
         }
 
@@ -432,7 +487,7 @@ void AppWindow::render_playlist_queue(float width, float height, const ThemePale
             ImGui::EndPopup();
         }
 
-        if (is_playing_row) {
+        if (pushed_row_col) {
             ImGui::PopStyleColor();
         }
         ImGui::PopID();

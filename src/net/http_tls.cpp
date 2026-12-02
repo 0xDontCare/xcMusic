@@ -19,7 +19,7 @@ namespace {
 
 constexpr size_t kMaxHttpHeaderBytes   = 64u * 1024u;
 constexpr size_t kMaxBufferedBodyBytes = 32u * 1024u * 1024u; // 32 MB for JSON/API bodies (streams use sink)
-constexpr int    kMaxKeepAliveReqs     = 128;
+constexpr int    kMaxKeepAliveReqs     = 512;
 constexpr size_t kMaxConcurrentClients = 32;
 
 bool iequals_ascii(const std::string& a, const char* b) noexcept {
@@ -637,18 +637,20 @@ struct HttpsClientConnection::Impl {
     bool                tls_inited  = false;
     bool                connected   = false;
 
-    NetSocket           sock;
-    BioContext          bio{};
-    std::string         host_hdr;
-    std::string         server_fp;
-    std::string         tls_ver;
-    std::string         rx_buf;
+    NetSocket              sock;
+    std::atomic<intptr_t>  active_fd{NetSocket::kInvalid};
+    BioContext             bio{};
+    std::string            host_hdr;
+    std::string            server_fp;
+    std::string            tls_ver;
+    std::string            rx_buf;
 
     ~Impl() {
         teardown();
     }
 
     void teardown() noexcept {
+        active_fd.store(NetSocket::kInvalid, std::memory_order_release);
         if (connected) {
             mbedtls_ssl_close_notify(&ssl);
             connected = false;
@@ -691,6 +693,14 @@ void HttpsClientConnection::close() noexcept {
     }
 }
 
+void HttpsClientConnection::abort_io() noexcept {
+    if (!impl_) return;
+    const intptr_t fd = impl_->active_fd.load(std::memory_order_acquire);
+    if (fd != NetSocket::kInvalid) {
+        tcp_shutdown_both(fd);
+    }
+}
+
 bool HttpsClientConnection::connect(const HttpsClientOptions& opts, std::string* out_err) {
     close();
     if (!ensure_crypto_initialized() || !ensure_network_initialized()) {
@@ -701,6 +711,7 @@ bool HttpsClientConnection::connect(const HttpsClientOptions& opts, std::string*
     if (!tcp_connect(opts.host, opts.port, opts.connect_timeout_ms, impl_->sock, nullptr, out_err)) {
         return false;
     }
+    impl_->active_fd.store(impl_->sock.raw(), std::memory_order_release);
 
     mbedtls_ssl_init(&impl_->ssl);
     mbedtls_ssl_config_init(&impl_->conf);

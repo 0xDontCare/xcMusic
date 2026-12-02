@@ -3,6 +3,7 @@
 #include "autodj/planner.hpp"
 #include "db/library_scanner.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -15,6 +16,7 @@
 namespace xcm {
 
 class AudioEngine;
+namespace net { class LanMeshService; }
 
 struct AsyncCoverResult {
     uint64_t             gen             = 0;
@@ -32,30 +34,35 @@ struct AsyncCoverResult {
 struct AsyncPreloadNextResult {
     uint64_t    gen         = 0;
     bool        ok          = false;
+    bool        failed_over = false;
     int         target_qpos = -1;
     std::string filepath;
 };
 
 struct AsyncAutoDjPlanRequest {
-    uint64_t                            gen                   = 0;
-    AutoDjPlanner                       planner_snapshot{};
-    uint64_t                            deck_a_tid            = 0;
-    bool                                commit_step           = false;
-    bool                                deterministic_preview = false;
-    bool                                preload_deck_b        = false;
-    uint64_t                            already_loaded_b_id   = 0;
-    AudioEngine*                        engine                = nullptr;
-    std::unordered_map<uint64_t, float> track_rg_db_map;
+    uint64_t                                             gen                   = 0;
+    AutoDjPlanner                                        planner_snapshot{};
+    uint64_t                                             deck_a_tid            = 0;
+    bool                                                 commit_step           = false;
+    bool                                                 deterministic_preview = false;
+    bool                                                 preload_deck_b        = false;
+    uint64_t                                             already_loaded_b_id   = 0;
+    AudioEngine*                                         engine                = nullptr;
+    std::unordered_map<uint64_t, float>                  track_rg_db_map;
+    std::unordered_map<uint64_t, std::vector<std::string>> track_fallback_uris;
 };
 
 struct AsyncAutoDjPlanResult {
-    uint64_t             gen              = 0;
-    uint64_t             deck_a_tid       = 0;
-    bool                 commit_step      = false;
+    uint64_t             gen                = 0;
+    uint64_t             deck_a_tid         = 0;
+    bool                 commit_step        = false;
     TransitionPlanResult plan{};
-    uint32_t             next_prng_state  = 0;
-    bool                 deck_b_loaded    = false;
-    uint64_t             loaded_deck_b_id = 0;
+    uint32_t             next_prng_state    = 0;
+    bool                 deck_b_loaded      = false;
+    bool                 deck_b_failed_over = false;
+    bool                 deck_b_load_failed = false;
+    uint64_t             loaded_deck_b_id   = 0;
+    std::string          loaded_deck_b_uri;
 };
 
 /**
@@ -77,6 +84,9 @@ public:
 
     void stop();
     void wait_idle();
+    void set_lan_service(net::LanMeshService* svc) noexcept {
+        lan_service_.store(svc, std::memory_order_release);
+    }
 
     uint64_t enqueue_active_cover(const std::string& filepath);
     void     cancel_active_cover();
@@ -93,7 +103,9 @@ public:
     uint64_t enqueue_preload_next(AudioEngine* engine,
                                   int target_qpos,
                                   const std::string& filepath,
-                                  float replaygain_db);
+                                  float replaygain_db,
+                                  double duration_hint_sec = 0.0,
+                                  std::vector<std::string> fallback_filepaths = {});
     void     cancel_preload_next();
     std::optional<AsyncPreloadNextResult> take_preload_next_result();
 
@@ -117,11 +129,13 @@ private:
     };
 
     struct PreloadNextRequest {
-        uint64_t     gen           = 0;
-        AudioEngine* engine        = nullptr;
-        int          target_qpos   = -1;
-        std::string  filepath;
-        float        replaygain_db = 0.0f;
+        uint64_t                 gen               = 0;
+        AudioEngine*             engine            = nullptr;
+        int                      target_qpos       = -1;
+        std::string              filepath;
+        float                    replaygain_db     = 0.0f;
+        double                   duration_hint_sec = 0.0;
+        std::vector<std::string> fallback_filepaths;
     };
 
     void ensure_started_unlocked();
@@ -151,6 +165,7 @@ private:
     std::optional<AsyncCoverResult>       completed_viewer_cover_;
     std::optional<AsyncPreloadNextResult> completed_preload_next_;
     std::optional<AsyncAutoDjPlanResult>  completed_autodj_plan_;
+    std::atomic<net::LanMeshService*>     lan_service_{nullptr};
 };
 
 } // namespace xcm

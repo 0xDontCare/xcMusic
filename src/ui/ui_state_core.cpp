@@ -144,6 +144,8 @@ int compare_tracks_by_col(const UiTrack& a, const UiTrack& b, int col_id) {
             return compare_case_insensitive(a.extension, b.extension);
         case COL_DATE_ADDED:
             return (a.date_added < b.date_added) ? -1 : (a.date_added > b.date_added ? 1 : 0);
+        case COL_SOURCE:
+            return compare_case_insensitive(a.source_label(), b.source_label());
         default:
             return 0;
     }
@@ -190,6 +192,7 @@ UiTrack db_record_to_ui_track(const DbTrackRecord& r, bool in_lib) {
     t.track_id        = r.track_id;
     t.in_library      = in_lib;
     t.filepath        = r.filepath;
+    t.local_filepath  = r.filepath;
     populate_derived_path_fields(t);
     t.title           = r.title;
     t.artist          = r.artist;
@@ -230,6 +233,100 @@ UiTrack db_record_to_ui_track(const DbTrackRecord& r, bool in_lib) {
     t.mir_version     = r.mir_version;
     t.num_beats       = r.num_beats;
     t.override_mask   = r.override_mask;
+    t.source_kind     = TrackSourceKind::LocalOnly;
+    t.audio_hash      = r.audio_hash;
+    t.recording_key   = r.recording_key;
+    return t;
+}
+
+bool is_lossless_codec_name(const std::string& codec_type) {
+    return equals_case_insensitive(codec_type, "FLAC") ||
+           equals_case_insensitive(codec_type, "WAV")  ||
+           equals_case_insensitive(codec_type, "AIFF") ||
+           equals_case_insensitive(codec_type, "ALAC");
+}
+
+UiTrack remote_record_to_ui_track(const DbRemoteTrackRecord& r,
+                                  const std::string& peer_name,
+                                  bool online_in_lib,
+                                  float reliability_score,
+                                  float ewma_rtt_ms) {
+    UiTrack t;
+    t.track_id                = r.synthetic_track_id;
+    t.in_library              = online_in_lib;
+    t.is_offline_remote       = !online_in_lib;
+    t.offline_peer_name       = online_in_lib ? std::string() : peer_name;
+    t.source_kind             = TrackSourceKind::PeersOnly;
+    t.active_source_peer_uuid = r.peer_uuid;
+    t.filepath                = DatabaseManager::make_remote_stream_uri(r.peer_uuid, r.remote_track_id, r.filename);
+    t.filename                = !r.filename.empty()
+                                    ? r.filename
+                                    : fs_to_utf8(fs_from_utf8(r.relative_path).filename());
+    {
+        std::string ext = fs_to_utf8(fs_from_utf8(t.filename).extension());
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        t.extension = std::move(ext);
+    }
+    t.title           = r.title.empty() ? t.filename : r.title;
+    t.artist          = r.artist;
+    t.album           = r.album;
+    t.album_artist    = r.album_artist;
+    t.genre           = r.genre;
+    t.composer        = r.composer;
+    t.publisher       = r.publisher;
+    t.comment         = r.comment;
+    t.codec_type      = r.codec_type;
+    t.year            = r.year;
+    t.track_num       = r.track_num;
+    t.disc_num        = std::max(1, r.disc_num);
+    t.duration_sec    = r.duration_sec;
+    t.bitrate_kbps    = r.bitrate_kbps;
+    t.sample_rate_hz  = r.sample_rate;
+    t.channels        = r.channels;
+    t.file_size_bytes = r.file_size;
+    t.mtime           = r.mtime;
+    t.date_added      = r.date_added;
+    t.last_updated_at = r.last_updated_at;
+    t.rating          = r.local_rating;
+    t.play_count      = r.local_play_count;
+    t.last_played_at  = r.local_last_played;
+    t.has_album_gain  = r.has_album_gain;
+    t.album_gain_db   = r.album_gain_db;
+    t.has_track_gain  = r.has_track_gain;
+    t.track_gain_db   = r.track_gain_db;
+    t.tag_bpm         = r.tag_bpm;
+    t.mir_bpm         = r.mir_bpm;
+    t.bpm             = (r.tag_bpm > 0.0f) ? r.tag_bpm : r.nominal_bpm;
+    t.camelot_key     = r.camelot_key;
+    t.global_energy   = r.global_energy;
+    t.vocal_activity  = r.vocal_activity;
+    t.arousal         = r.arousal;
+    t.valence         = r.valence;
+    t.mir_status      = r.mir_status;
+    t.mir_version     = r.mir_version;
+    t.num_beats       = r.num_beats;
+    t.override_mask   = 0;
+    t.audio_hash      = r.audio_hash;
+    t.recording_key   = r.recording_key;
+
+    if (online_in_lib) {
+        RemoteTrackSource rs;
+        rs.peer_uuid          = r.peer_uuid;
+        rs.peer_name          = peer_name;
+        rs.remote_track_id    = r.remote_track_id;
+        rs.synthetic_track_id = r.synthetic_track_id;
+        rs.stream_uri         = t.filepath;
+        rs.codec_type         = r.codec_type;
+        rs.bitrate_kbps       = r.bitrate_kbps;
+        rs.sample_rate_hz     = r.sample_rate;
+        rs.file_size_bytes    = r.file_size;
+        rs.online             = true;
+        rs.reliability_score  = reliability_score;
+        rs.ewma_rtt_ms        = ewma_rtt_ms;
+        rs.mir_status         = r.mir_status;
+        rs.mir_version        = r.mir_version;
+        t.remote_sources.push_back(std::move(rs));
+    }
     return t;
 }
 
@@ -307,8 +404,13 @@ UiState::~UiState() {
 }
 
 void UiState::stop_background_workers() {
-    lan_service.shutdown();
+    // Strict ordered teardown: stop async loaders -> detach & join AudioEngine remote caches
+    // -> shut down LanMeshService -> stop offline scanners.
     async_worker.stop();
+    if (audio_engine) {
+        audio_engine->detach_lan_service();
+    }
+    lan_service.shutdown();
     scanner.stop();
     mir_indexer.stop();
     replaygain_scanner.stop();
@@ -503,7 +605,15 @@ void UiState::poll_async_tasks() {
         preload_inflight_filepath.clear();
         if (pre->ok && !autodj_enabled) {
             preloaded_next_queue_pos = pre->target_qpos;
-            preloaded_next_filepath  = std::move(pre->filepath);
+            preloaded_next_filepath  = pre->filepath;
+            if (pre->failed_over && pre->target_qpos >= 0 &&
+                pre->target_qpos < static_cast<int>(queue_track_indices.size())) {
+                const int tidx = queue_track_indices[pre->target_qpos];
+                if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size())) {
+                    const std::string src_name = apply_resolved_source_uri(all_tracks[tidx], pre->filepath);
+                    library_status_msg = "Next track preloaded via fallback source (" + src_name + ").";
+                }
+            }
         }
     }
 
@@ -523,6 +633,20 @@ void UiState::poll_async_tasks() {
             }
             if (adj->deck_b_loaded && adj->loaded_deck_b_id != 0) {
                 autodj_loaded_deck_b_id = adj->loaded_deck_b_id;
+                if (adj->deck_b_failed_over && autodj_deck_b_track >= 0 &&
+                    autodj_deck_b_track < static_cast<int>(all_tracks.size()) &&
+                    !adj->loaded_deck_b_uri.empty()) {
+                    const std::string src_name =
+                        apply_resolved_source_uri(all_tracks[autodj_deck_b_track], adj->loaded_deck_b_uri);
+                    library_status_msg = "AutoDJ Deck B failed over to " + src_name + ".";
+                }
+            } else if (adj->deck_b_load_failed) {
+                autodj_loaded_deck_b_id   = 0;
+                autodj_prefetch_triggered = false;
+                if (lan_service.is_enabled()) {
+                    lan_service.trigger_immediate_heartbeat();
+                }
+                library_status_msg = "AutoDJ Deck B remote source unavailable; refreshing LAN peers.";
             }
 
             const UiTrack* cur = current_track();
@@ -642,6 +766,13 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
     session_dirty_          = false;
     queue_dirty_            = false;
     session_persisted_once_ = false;
+    selected_shared_peer_uuid.clear();
+    shared_peer_browser_tracks.clear();
+    selected_shared_peer_track_row = 0;
+    async_worker.set_lan_service(&lan_service);
+    if (audio_engine) {
+        audio_engine->set_lan_service(&lan_service);
+    }
 
     if (db_manager) {
         watched_folder_records = db_manager->list_library_folders();
@@ -659,15 +790,16 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
             }
         }
 
-        reload_from_database();
-
-        // Initialize LAN Mesh Federation service (opt-in: stays stopped unless lan_enabled == true in DB)
+        // Initialize LAN Mesh Federation service BEFORE reload_from_database() so paired peer
+        // statuses & cached catalogs are ready (stays stopped unless lan_enabled == true in DB).
         lan_service.init(db_manager);
         {
             DbLanNodeConfig lan_cfg = lan_service.get_node_config_snapshot();
             std::snprintf(lan_node_name_input, sizeof(lan_node_name_input), "%s", lan_cfg.display_name.c_str());
             lan_https_port_input = static_cast<int>(lan_cfg.https_port);
         }
+
+        reload_from_database();
 
         // If library is empty on initial launch and we have watched folders, start background metadata scan.
         // MIR analysis is never forced automatically on startup; users trigger [Analyze MIR] per Mix Pool.
@@ -756,23 +888,194 @@ void UiState::reload_from_database() {
         watched_folders.push_back(f.path);
     }
 
-    // Reload tracked library tracks
+    // Reload tracked local library tracks
     auto db_tracks = db_manager->load_all_tracks();
+    auto rem_tracks = db_manager->load_remote_tracks();
+    auto peer_statuses = lan_service.list_paired_peers_status();
+
+    std::unordered_map<std::string, net::PairedPeerStatus> peer_map;
+    peer_map.reserve(peer_statuses.size());
+    for (auto& ps : peer_statuses) {
+        peer_map.emplace(ps.peer_uuid, std::move(ps));
+    }
+    for (const auto& dbp : db_manager->list_network_peers()) {
+        if (peer_map.find(dbp.peer_uuid) == peer_map.end()) {
+            net::PairedPeerStatus ps;
+            ps.peer_uuid    = dbp.peer_uuid;
+            ps.display_name = dbp.display_name;
+            ps.muted        = dbp.muted;
+            ps.online       = false;
+            peer_map.emplace(dbp.peer_uuid, std::move(ps));
+        }
+    }
+
     all_tracks.clear();
-    all_tracks.reserve(db_tracks.size());
+    all_tracks.reserve(db_tracks.size() + rem_tracks.size());
     std::unordered_map<uint64_t, int> id_to_idx;
     std::unordered_map<std::string, int> path_to_idx;
-    id_to_idx.reserve(db_tracks.size());
-    path_to_idx.reserve(db_tracks.size());
+    std::unordered_map<uint64_t, int> audio_hash_to_idx;
+    std::unordered_map<uint64_t, std::vector<int>> rec_key_to_indices;
+    id_to_idx.reserve(db_tracks.size() + rem_tracks.size());
+    path_to_idx.reserve(db_tracks.size() + rem_tracks.size());
 
     for (const auto& r : db_tracks) {
-        int idx = static_cast<int>(all_tracks.size());
-        id_to_idx[r.track_id] = idx;
+        const int idx = static_cast<int>(all_tracks.size());
+        id_to_idx[r.track_id]   = idx;
         path_to_idx[r.filepath] = idx;
+        if (r.audio_hash != 0 && audio_hash_to_idx.find(r.audio_hash) == audio_hash_to_idx.end()) {
+            audio_hash_to_idx[r.audio_hash] = idx;
+        }
+        if (r.recording_key != 0) {
+            rec_key_to_indices[r.recording_key].push_back(idx);
+        }
         all_tracks.push_back(db_record_to_ui_track(r, true));
     }
 
-    // Rebuild queue indices mapped to new all_tracks vector (preserving untracked ephemeral items & selection)
+    // Partition remote tracks into online-unmuted vs offline/muted (strictly excluded from Local Media!)
+    struct OnlineRemoteCandidate {
+        DbRemoteTrackRecord rec;
+        std::string         peer_name;
+        float               reliability = 0.0f;
+        float               rtt_ms      = 0.0f;
+    };
+    std::vector<OnlineRemoteCandidate> online_remote;
+    std::unordered_map<uint64_t, std::pair<DbRemoteTrackRecord, std::string>> offline_remote_by_syn;
+
+    for (auto& rt : rem_tracks) {
+        if (rt.synthetic_track_id == 0 || rt.peer_uuid.empty()) continue;
+        auto pit = peer_map.find(rt.peer_uuid);
+        const bool is_online = (pit != peer_map.end()) && pit->second.online && !pit->second.muted;
+        const std::string pname = (pit != peer_map.end() && !pit->second.display_name.empty())
+                                      ? pit->second.display_name
+                                      : rt.peer_uuid;
+        if (is_online) {
+            OnlineRemoteCandidate cand;
+            cand.rec         = std::move(rt);
+            cand.peer_name   = pname;
+            cand.reliability = pit->second.reliability_score;
+            cand.rtt_ms      = pit->second.ewma_rtt_ms;
+            online_remote.push_back(std::move(cand));
+        } else {
+            offline_remote_by_syn.emplace(rt.synthetic_track_id, std::make_pair(std::move(rt), pname));
+        }
+    }
+
+    // Sort online peer candidates by Source Election priority: Reliability > Lossless > Bitrate > SampleRate
+    std::sort(online_remote.begin(), online_remote.end(),
+              [](const OnlineRemoteCandidate& a, const OnlineRemoteCandidate& b) {
+                  if (std::fabs(a.reliability - b.reliability) > 0.02f) {
+                      return a.reliability > b.reliability;
+                  }
+                  const bool ll_a = is_lossless_codec_name(a.rec.codec_type);
+                  const bool ll_b = is_lossless_codec_name(b.rec.codec_type);
+                  if (ll_a != ll_b) return ll_a > ll_b;
+                  if (a.rec.bitrate_kbps != b.rec.bitrate_kbps) {
+                      return a.rec.bitrate_kbps > b.rec.bitrate_kbps;
+                  }
+                  if (a.rec.sample_rate != b.rec.sample_rate) {
+                      return a.rec.sample_rate > b.rec.sample_rate;
+                  }
+                  if (a.rec.peer_uuid != b.rec.peer_uuid) {
+                      return a.rec.peer_uuid < b.rec.peer_uuid;
+                  }
+                  return a.rec.remote_track_id < b.rec.remote_track_id;
+              });
+
+    auto find_dedup_match_idx = [&](const DbRemoteTrackRecord& rt) -> int {
+        if (rt.audio_hash != 0) {
+            auto ait = audio_hash_to_idx.find(rt.audio_hash);
+            if (ait != audio_hash_to_idx.end()) {
+                return ait->second;
+            }
+        }
+        if (rt.recording_key != 0 && (!rt.artist.empty() || !rt.album.empty())) {
+            auto rkit = rec_key_to_indices.find(rt.recording_key);
+            if (rkit != rec_key_to_indices.end()) {
+                for (int cidx : rkit->second) {
+                    const UiTrack& ct = all_tracks[cidx];
+                    if ((!ct.artist.empty() || !ct.album.empty()) &&
+                        std::fabs(ct.duration_sec - rt.duration_sec) <= 2.0) {
+                        return cidx;
+                    }
+                }
+            }
+        }
+        return -1;
+    };
+
+    for (auto& cand : online_remote) {
+        const DbRemoteTrackRecord& rt = cand.rec;
+        const std::string stream_uri = DatabaseManager::make_remote_stream_uri(
+            rt.peer_uuid, rt.remote_track_id, rt.filename);
+
+        const int match_idx = find_dedup_match_idx(rt);
+        if (match_idx >= 0) {
+            UiTrack& target = all_tracks[match_idx];
+            if (target.source_kind == TrackSourceKind::LocalOnly) {
+                target.source_kind = TrackSourceKind::Both;
+            }
+            bool dup_src = false;
+            for (const auto& existing_rs : target.remote_sources) {
+                if (existing_rs.peer_uuid == rt.peer_uuid &&
+                    existing_rs.remote_track_id == rt.remote_track_id) {
+                    dup_src = true;
+                    break;
+                }
+            }
+            if (!dup_src) {
+                RemoteTrackSource rs;
+                rs.peer_uuid          = rt.peer_uuid;
+                rs.peer_name          = cand.peer_name;
+                rs.remote_track_id    = rt.remote_track_id;
+                rs.synthetic_track_id = rt.synthetic_track_id;
+                rs.stream_uri         = stream_uri;
+                rs.codec_type         = rt.codec_type;
+                rs.bitrate_kbps       = rt.bitrate_kbps;
+                rs.sample_rate_hz     = rt.sample_rate;
+                rs.file_size_bytes    = rt.file_size;
+                rs.online             = true;
+                rs.reliability_score  = cand.reliability;
+                rs.ewma_rtt_ms        = cand.rtt_ms;
+                rs.mir_status         = rt.mir_status;
+                rs.mir_version        = rt.mir_version;
+                target.remote_sources.push_back(std::move(rs));
+            }
+            id_to_idx[rt.synthetic_track_id] = match_idx;
+            path_to_idx[stream_uri]          = match_idx;
+            continue;
+        }
+
+        const int idx = static_cast<int>(all_tracks.size());
+        UiTrack ui_rem = remote_record_to_ui_track(rt, cand.peer_name, true, cand.reliability, cand.rtt_ms);
+        id_to_idx[rt.synthetic_track_id] = idx;
+        path_to_idx[ui_rem.filepath]     = idx;
+        if (rt.audio_hash != 0 && audio_hash_to_idx.find(rt.audio_hash) == audio_hash_to_idx.end()) {
+            audio_hash_to_idx[rt.audio_hash] = idx;
+        }
+        if (rt.recording_key != 0) {
+            rec_key_to_indices[rt.recording_key].push_back(idx);
+        }
+        all_tracks.push_back(std::move(ui_rem));
+    }
+
+    auto materialize_offline_remote_by_id = [&](uint64_t syn_id) -> int {
+        auto oit = offline_remote_by_syn.find(syn_id);
+        if (oit == offline_remote_by_syn.end()) return -1;
+        const DbRemoteTrackRecord& ort = oit->second.first;
+        const int fallback_idx = find_dedup_match_idx(ort);
+        if (fallback_idx >= 0) {
+            id_to_idx[syn_id] = fallback_idx;
+            return fallback_idx;
+        }
+        const int new_idx = static_cast<int>(all_tracks.size());
+        UiTrack off_ui = remote_record_to_ui_track(ort, oit->second.second, false, 0.0f, 0.0f);
+        id_to_idx[syn_id]          = new_idx;
+        path_to_idx[off_ui.filepath] = new_idx;
+        all_tracks.push_back(std::move(off_ui));
+        return new_idx;
+    };
+
+    // Rebuild queue indices mapped to new all_tracks vector (preserving untracked & offline-peer items)
     queue_track_indices.clear();
     selected_queue_mask.clear();
     int restored_active_pos = -1;
@@ -782,13 +1085,27 @@ void UiState::reload_from_database() {
         int mapped_idx = -1;
         if (e.track_id != 0) {
             auto it = id_to_idx.find(e.track_id);
-            if (it != id_to_idx.end()) mapped_idx = it->second;
+            if (it != id_to_idx.end()) {
+                mapped_idx = it->second;
+            } else {
+                mapped_idx = materialize_offline_remote_by_id(e.track_id);
+            }
         }
         if (mapped_idx < 0 && !e.filepath.empty()) {
             auto pit = path_to_idx.find(e.filepath);
-            if (pit != path_to_idx.end()) mapped_idx = pit->second;
+            if (pit != path_to_idx.end()) {
+                mapped_idx = pit->second;
+            } else {
+                std::string r_peer;
+                uint64_t r_tid = 0;
+                if (DatabaseManager::parse_remote_stream_uri(e.filepath, r_peer, r_tid)) {
+                    const uint64_t syn = DatabaseManager::compute_remote_synthetic_track_id(r_peer, r_tid);
+                    auto sit = id_to_idx.find(syn);
+                    mapped_idx = (sit != id_to_idx.end()) ? sit->second : materialize_offline_remote_by_id(syn);
+                }
+            }
         }
-        if (mapped_idx < 0 && !e.in_library) {
+        if (mapped_idx < 0 && !e.in_library && !e.ephemeral_copy.is_offline_remote) {
             mapped_idx = static_cast<int>(all_tracks.size());
             path_to_idx[e.filepath] = mapped_idx;
             all_tracks.push_back(e.ephemeral_copy);
@@ -849,6 +1166,8 @@ void UiState::reload_from_database() {
     }
     refresh_selected_playlist_tracks();
     history_records = db_manager->load_play_history(200);
+    refresh_shared_peer_browser();
+    last_lan_catalog_gen = lan_service.catalog_generation();
 
     rebuild_library_filters();
     rebuild_autodj_planner_pool();
@@ -982,13 +1301,16 @@ int UiState::remove_tracks_from_library(const std::vector<int>& track_indices) {
     for (int tidx : track_indices) {
         if (tidx < 0 || tidx >= static_cast<int>(all_tracks.size())) continue;
         const UiTrack& t = all_tracks[tidx];
-        if (t.in_library && t.track_id != 0 && seen.insert(t.track_id).second) {
+        if (t.in_library && !t.is_remote_only() && t.track_id != 0 && seen.insert(t.track_id).second) {
             tids.push_back(t.track_id);
         }
     }
     if (tids.empty()) return 0;
 
     int deleted = db_manager->delete_tracks(tids);
+    if (lan_service.is_enabled()) {
+        lan_service.broadcast_discovery_beacon_now();
+    }
     mark_queue_dirty();
     reload_from_database();
 
@@ -1000,33 +1322,44 @@ int UiState::remove_tracks_from_library(const std::vector<int>& track_indices) {
 
 void UiState::set_track_rating(int track_idx, int rating) {
     if (track_idx < 0 || track_idx >= static_cast<int>(all_tracks.size())) return;
-    if (!all_tracks[track_idx].in_library || all_tracks[track_idx].track_id == 0) return;
+    UiTrack& target = all_tracks[track_idx];
+    if ((!target.in_library && !target.is_offline_remote) || target.track_id == 0) return;
 
     int clamped = std::clamp(rating, 0, 5);
-    all_tracks[track_idx].rating = clamped;
-    if (has_cached_active_track &&
-        cached_active_track.in_library &&
-        cached_active_track.track_id == all_tracks[track_idx].track_id) {
+    target.rating = clamped;
+    if (has_cached_active_track && cached_active_track.track_id == target.track_id) {
         cached_active_track.rating = clamped;
     }
     if (db_manager) {
-        db_manager->update_track_rating(all_tracks[track_idx].track_id, clamped);
+        if (target.is_remote_only()) {
+            const uint64_t stats_key = (target.recording_key != 0) ? target.recording_key : target.track_id;
+            db_manager->update_remote_user_rating(stats_key, clamped);
+        } else {
+            db_manager->update_track_rating(target.track_id, clamped);
+        }
     }
 }
 
 void UiState::set_current_track_rating(int rating) {
     const UiTrack* cur = current_track();
-    if (!cur || !cur->in_library || cur->track_id == 0) return;
+    if (!cur || (!cur->in_library && !cur->is_offline_remote) || cur->track_id == 0) return;
     int clamped = std::clamp(rating, 0, 5);
     if (has_cached_active_track) {
         cached_active_track.rating = clamped;
         for (auto& t : all_tracks) {
-            if (t.in_library && t.track_id == cached_active_track.track_id) {
+            if (t.track_id == cached_active_track.track_id) {
                 t.rating = clamped;
             }
         }
         if (db_manager) {
-            db_manager->update_track_rating(cached_active_track.track_id, clamped);
+            if (cached_active_track.is_remote_only()) {
+                const uint64_t stats_key = (cached_active_track.recording_key != 0)
+                                               ? cached_active_track.recording_key
+                                               : cached_active_track.track_id;
+                db_manager->update_remote_user_rating(stats_key, clamped);
+            } else {
+                db_manager->update_track_rating(cached_active_track.track_id, clamped);
+            }
         }
         return;
     }
@@ -1034,6 +1367,201 @@ void UiState::set_current_track_rating(int rating) {
         active_queue_pos >= 0 &&
         active_queue_pos < static_cast<int>(queue_track_indices.size())) {
         set_track_rating(queue_track_indices[active_queue_pos], clamped);
+    }
+}
+
+void UiState::record_track_play_stats(const UiTrack& track, bool autodj_session) {
+    if (!db_manager) return;
+    if (track.is_remote_only()) {
+        std::string peer_uuid;
+        uint64_t rem_tid = 0;
+        if (!DatabaseManager::parse_remote_stream_uri(track.filepath, peer_uuid, rem_tid) &&
+            !track.remote_sources.empty()) {
+            peer_uuid = track.remote_sources.front().peer_uuid;
+            rem_tid   = track.remote_sources.front().remote_track_id;
+        }
+        if (!peer_uuid.empty() && rem_tid != 0) {
+            db_manager->record_remote_play_history(
+                peer_uuid, rem_tid, track.recording_key, track.filepath,
+                track.title, track.artist, track.album, track.duration_sec, autodj_session);
+            history_records = db_manager->load_play_history(200);
+        }
+        return;
+    }
+    if (track.in_library && track.track_id != 0) {
+        db_manager->record_play_history(track.track_id, autodj_session);
+        history_records = db_manager->load_play_history(200);
+    }
+}
+
+void UiState::play_track_from_source(int track_idx, const std::string& peer_uuid) {
+    if (track_idx < 0 || track_idx >= static_cast<int>(all_tracks.size())) return;
+    UiTrack& t = all_tracks[track_idx];
+    if (peer_uuid.empty()) {
+        if (!t.local_filepath.empty()) {
+            t.filepath = t.local_filepath;
+            t.active_source_peer_uuid.clear();
+        }
+    } else {
+        for (const auto& rs : t.remote_sources) {
+            if (rs.peer_uuid == peer_uuid && rs.online && !rs.stream_uri.empty()) {
+                t.filepath                = rs.stream_uri;
+                t.active_source_peer_uuid = rs.peer_uuid;
+                break;
+            }
+        }
+    }
+    queue_play_tracks({track_idx});
+}
+
+std::vector<std::string> UiState::build_playback_source_candidates(const UiTrack& track,
+                                                                   const std::string& exclude_uri) const {
+    std::vector<std::string> out;
+    auto push_unique = [&](const std::string& uri) {
+        if (uri.empty() || uri == exclude_uri) return;
+        for (const auto& existing : out) {
+            if (existing == uri) return;
+        }
+        out.push_back(uri);
+    };
+
+    // Priority: Active/selected URI -> Local Disk copy (if Both) -> Online Peers by reliability/quality
+    push_unique(track.filepath);
+    push_unique(track.local_filepath);
+    for (const auto& rs : track.remote_sources) {
+        if (rs.online) {
+            push_unique(rs.stream_uri);
+        }
+    }
+    return out;
+}
+
+std::string UiState::apply_resolved_source_uri(UiTrack& track, const std::string& resolved_uri) {
+    track.filepath = resolved_uri;
+    std::string p_uuid;
+    uint64_t r_tid = 0;
+    if (DatabaseManager::parse_remote_stream_uri(resolved_uri, p_uuid, r_tid)) {
+        track.active_source_peer_uuid = p_uuid;
+        for (const auto& rs : track.remote_sources) {
+            if (rs.peer_uuid == p_uuid && !rs.peer_name.empty()) {
+                return rs.peer_name;
+            }
+        }
+        return "LAN Peer";
+    }
+    track.active_source_peer_uuid.clear();
+    return "Local Disk";
+}
+
+bool UiState::attempt_deck_a_failover(double resume_pos_sec,
+                                      bool auto_play,
+                                      const std::string& failed_uri) {
+    if (!audio_engine) return false;
+    UiTrack* mut_cur = current_track_mut();
+    if (!mut_cur) return false;
+
+    const std::string exclude_uri = failed_uri.empty() ? mut_cur->filepath : failed_uri;
+    const auto fallbacks = build_playback_source_candidates(*mut_cur, exclude_uri);
+    if (fallbacks.empty()) {
+        return false;
+    }
+
+    const bool prefer_album = (!shuffle_enabled && !autodj_enabled);
+    for (const std::string& cand : fallbacks) {
+        audio_engine->set_replaygain_enabled(replaygain_enabled);
+        audio_engine->set_deck_a_replaygain_db(mut_cur->effective_replaygain_db(prefer_album));
+        if (!audio_engine->load_track(cand, mut_cur->bpm, mut_cur->camelot_key,
+                                      mut_cur->duration_sec, auto_play)) {
+            continue;
+        }
+        if (resume_pos_sec > 0.05) {
+            audio_engine->seek(resume_pos_sec);
+        }
+        if (mut_cur->in_library && mut_cur->track_id != 0) {
+            if (const PlannerTrackNode* pn_a = autodj_planner.find_node(mut_cur->track_id)) {
+                audio_engine->set_deck_a_beat_grid(pn_a->nominal_bpm, pn_a->beat_timestamps, pn_a->is_downbeat);
+            }
+        }
+
+        const std::string src_name = apply_resolved_source_uri(*mut_cur, cand);
+        if (has_cached_active_track && mut_cur->track_id != 0) {
+            for (auto& t : all_tracks) {
+                if (t.track_id == mut_cur->track_id) {
+                    apply_resolved_source_uri(t, cand);
+                    break;
+                }
+            }
+        }
+        playback_status = auto_play ? PlaybackStatus::Playing : PlaybackStatus::Paused;
+        elapsed_sec     = audio_engine->playback_pos_sec();
+        library_status_msg = "LAN stream interrupted — seamlessly failed over to " + src_name + ".";
+        if (lan_service.is_enabled()) {
+            lan_service.trigger_immediate_heartbeat();
+        }
+        return true;
+    }
+    return false;
+}
+
+void UiState::refresh_shared_peer_browser() {
+    shared_peer_browser_tracks.clear();
+    if (!db_manager) return;
+    auto paired = lan_service.list_paired_peers_status();
+    if (paired.empty()) {
+        selected_shared_peer_uuid.clear();
+        selected_shared_peer_track_row = 0;
+        return;
+    }
+    bool found_sel = false;
+    for (const auto& p : paired) {
+        if (p.peer_uuid == selected_shared_peer_uuid) {
+            found_sel = true;
+            break;
+        }
+    }
+    if (!found_sel) {
+        selected_shared_peer_uuid = paired.front().peer_uuid;
+        selected_shared_peer_track_row = 0;
+    }
+    if (!selected_shared_peer_uuid.empty()) {
+        shared_peer_browser_tracks = db_manager->load_remote_tracks(selected_shared_peer_uuid);
+        if (selected_shared_peer_track_row >= static_cast<int>(shared_peer_browser_tracks.size())) {
+            selected_shared_peer_track_row = std::max(0, static_cast<int>(shared_peer_browser_tracks.size()) - 1);
+        }
+    }
+}
+
+void UiState::play_shared_peer_browser_row(int row, bool enqueue_only) {
+    if (row < 0 || row >= static_cast<int>(shared_peer_browser_tracks.size())) return;
+    const DbRemoteTrackRecord& rt = shared_peer_browser_tracks[row];
+    const std::string stream_uri = DatabaseManager::make_remote_stream_uri(
+        rt.peer_uuid, rt.remote_track_id, rt.filename);
+
+    // Find matching track in all_tracks (either PeersOnly or deduplicated Both)
+    int found_idx = -1;
+    for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
+        if (all_tracks[i].track_id == rt.synthetic_track_id || all_tracks[i].filepath == stream_uri) {
+            found_idx = i;
+            break;
+        }
+        for (const auto& rs : all_tracks[i].remote_sources) {
+            if (rs.synthetic_track_id == rt.synthetic_track_id) {
+                found_idx = i;
+                break;
+            }
+        }
+        if (found_idx >= 0) break;
+    }
+
+    if (found_idx < 0) {
+        library_status_msg = "Selected peer is currently offline or muted; bring peer online to stream.";
+        return;
+    }
+
+    if (enqueue_only) {
+        queue_enqueue_tracks({found_idx});
+    } else {
+        play_track_from_source(found_idx, rt.peer_uuid);
     }
 }
 
@@ -1127,12 +1655,48 @@ void UiState::refresh_selected_playlist_tracks() {
     std::unordered_map<uint64_t, int> id_map;
     id_map.reserve(all_tracks.size());
     for (int i = 0; i < static_cast<int>(all_tracks.size()); ++i) {
-        id_map[all_tracks[i].track_id] = i;
+        if (all_tracks[i].track_id != 0) {
+            id_map[all_tracks[i].track_id] = i;
+        }
+        for (const auto& rs : all_tracks[i].remote_sources) {
+            if (rs.synthetic_track_id != 0) {
+                id_map[rs.synthetic_track_id] = i;
+            }
+        }
     }
+
+    std::unordered_map<uint64_t, DbRemoteTrackRecord> cached_rem;
+    std::unordered_map<std::string, std::string> peer_names;
+    bool loaded_rem = false;
+
     for (uint64_t tid : tids) {
         auto it = id_map.find(tid);
         if (it != id_map.end()) {
             selected_playlist_track_indices.push_back(it->second);
+            continue;
+        }
+        if (!loaded_rem) {
+            loaded_rem = true;
+            for (const auto& p : db_manager->list_network_peers()) {
+                peer_names[p.peer_uuid] = p.display_name.empty() ? p.peer_uuid : p.display_name;
+            }
+            for (auto& rt : db_manager->load_remote_tracks()) {
+                if (rt.synthetic_track_id != 0) {
+                    cached_rem.emplace(rt.synthetic_track_id, std::move(rt));
+                }
+            }
+        }
+        auto rit = cached_rem.find(tid);
+        if (rit != cached_rem.end()) {
+            const DbRemoteTrackRecord& rt = rit->second;
+            std::string pname = "LAN Peer";
+            if (auto pit = peer_names.find(rt.peer_uuid); pit != peer_names.end()) {
+                pname = pit->second;
+            }
+            const int new_idx = static_cast<int>(all_tracks.size());
+            all_tracks.push_back(remote_record_to_ui_track(rt, pname, false, 0.0f, 0.0f));
+            id_map[tid] = new_idx;
+            selected_playlist_track_indices.push_back(new_idx);
         }
     }
 }
@@ -1160,7 +1724,8 @@ void UiState::save_current_queue_to_selected_playlist() {
     tids.reserve(queue_track_indices.size());
     for (int tidx : queue_track_indices) {
         if (tidx >= 0 && tidx < static_cast<int>(all_tracks.size()) &&
-            all_tracks[tidx].in_library && all_tracks[tidx].track_id != 0) {
+            (all_tracks[tidx].in_library || all_tracks[tidx].is_offline_remote) &&
+            all_tracks[tidx].track_id != 0) {
             tids.push_back(all_tracks[tidx].track_id);
         }
     }
@@ -1306,11 +1871,26 @@ void UiState::tick(double dt_sec) {
     // Check if background TagLib scanner finished (MIR analysis is triggered explicitly per Mix Pool)
     if (scanner.consume_scan_completed()) {
         reload_from_database();
+        if (lan_service.is_enabled()) {
+            lan_service.broadcast_discovery_beacon_now();
+        }
     }
 
     // Check if background AutoDJ MIR STFT indexer finished
     if (mir_indexer.consume_indexing_completed()) {
         reload_from_database();
+        if (lan_service.is_enabled()) {
+            lan_service.broadcast_discovery_beacon_now();
+        }
+    }
+
+    // Check if LAN Mesh peer online/mute status or synced catalog changed
+    {
+        const uint64_t cur_lan_gen = lan_service.catalog_generation();
+        if (cur_lan_gen != last_lan_catalog_gen) {
+            last_lan_catalog_gen = cur_lan_gen;
+            reload_from_database();
+        }
     }
 
     // Check if standalone ReplayGain 2.0 (EBU R128) scanner finished
@@ -1333,6 +1913,43 @@ void UiState::tick(double dt_sec) {
         audio_engine->set_autodj_enabled(autodj_enabled);
         audio_engine->set_gapless_enabled(gapless_playback);
         audio_engine->set_standard_crossfade_sec(standard_crossfade_sec);
+
+        // 0. Handle mid-stream remote LAN failures via automatic multi-source failover
+        {
+            double failed_pos = 0.0;
+            std::string failed_uri;
+            if (audio_engine->consume_deck_a_stream_failed(&failed_pos, &failed_uri)) {
+                const bool was_playing = (playback_status == PlaybackStatus::Playing);
+                if (!attempt_deck_a_failover(failed_pos, was_playing, failed_uri)) {
+                    if (lan_service.is_enabled()) {
+                        lan_service.trigger_immediate_heartbeat();
+                    }
+                    library_status_msg = "LAN peer disconnected during playback.";
+                    const int next_pos = peek_next_queue_pos();
+                    if (was_playing && !has_cached_active_track && next_pos >= 0 && next_pos != active_queue_pos) {
+                        transport_next();
+                    } else {
+                        transport_stop();
+                    }
+                }
+            }
+            if (audio_engine->consume_deck_b_stream_failed()) {
+                autodj_loaded_deck_b_id   = 0;
+                autodj_prefetch_triggered = false;
+                if (lan_service.is_enabled()) {
+                    lan_service.trigger_immediate_heartbeat();
+                }
+                if (autodj_enabled && autodj_pool_status.ready && !autodj_transition_active) {
+                    request_autodj_next_plan_async(false, false);
+                }
+            }
+            if (audio_engine->consume_queue_next_stream_failed()) {
+                invalidate_standard_next_preload();
+                if (lan_service.is_enabled()) {
+                    lan_service.trigger_immediate_heartbeat();
+                }
+            }
+        }
 
         // 1. Handle seamless Standard Queue promotion (Sample-Accurate Gapless or Equal-Power Crossfade)
         //    BEFORE calling set_playing() to prevent any EOF/state race with the DSP worker.
@@ -1384,12 +2001,12 @@ void UiState::tick(double dt_sec) {
                 if (const UiTrack* promoted = current_track()) {
                     request_cover_art_async(promoted->filepath);
                     if (db_manager && promoted->in_library && promoted->track_id != 0) {
-                        db_manager->record_play_history(promoted->track_id, false);
+                        const UiTrack snap = *promoted;
                         if (UiTrack* mut_cur = current_track_mut()) {
                             mut_cur->play_count++;
                             mut_cur->last_played_at = static_cast<int64_t>(std::time(nullptr));
                         }
-                        history_records = db_manager->load_play_history(200);
+                        record_track_play_stats(snap, false);
                     }
                     if (promoted->in_library && promoted->track_id != 0 && autodj_pool_status.ready) {
                         request_autodj_next_plan_async(false, true);
@@ -1434,8 +2051,12 @@ void UiState::tick(double dt_sec) {
             if (const UiTrack* promoted = current_track()) {
                 request_cover_art_async(promoted->filepath);
                 if (db_manager && promoted->track_id != 0) {
-                    db_manager->record_play_history(promoted->track_id, true);
-                    history_records = db_manager->load_play_history(200);
+                    const UiTrack snap = *promoted;
+                    if (UiTrack* mut_cur = current_track_mut()) {
+                        mut_cur->play_count++;
+                        mut_cur->last_played_at = static_cast<int64_t>(std::time(nullptr));
+                    }
+                    record_track_play_stats(snap, true);
                 }
             }
 

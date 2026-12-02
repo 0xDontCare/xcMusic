@@ -53,6 +53,9 @@ mkdir -p "${STAGE_DIR}/lib"
 cmake --install "${BUILD_DIR}" --prefix "${STAGE_DIR}"
 
 chmod 0755 "${STAGE_DIR}/xcMusic" "${STAGE_DIR}/run_xcmusic.sh" "${STAGE_DIR}/install_desktop.sh"
+if [ -f "${STAGE_DIR}/configure_firewall.sh" ]; then
+    chmod 0755 "${STAGE_DIR}/configure_firewall.sh"
+fi
 
 # Strip debug & unneeded symbols from the Release executable
 if command -v strip >/dev/null 2>&1; then
@@ -138,6 +141,11 @@ Optional Desktop Menu & Icon Integration (user-space, no root required):
   ./install_desktop.sh --portable  # Registers app launcher (Portable mode)
   ./install_desktop.sh --uninstall # Removes launcher and icons
 
+Optional LAN Library Federation Host Firewall Rule (Linux firewalld / ufw):
+  ./configure_firewall.sh          # Opens 42870/udp (discovery) & 42871/tcp (TLS 1.3)
+  ./configure_firewall.sh --status # Displays active firewalld/ufw port status
+  ./configure_firewall.sh --remove # Removes xcMusic firewall rules
+
 Custom Themes:
   Built-in themes live in ./themes/*.theme.
   Place personal overrides or new .theme files in ~/.config/xcMusic/themes/.
@@ -178,7 +186,7 @@ tar -C "${VERIFY_ROOT}" -xzf "${TARBALL_PATH}"
 EXTRACTED="${VERIFY_ROOT}/${BUNDLE_NAME}"
 
 # 6a. Bundle layout & zero test binaries check
-for req in xcMusic run_xcmusic.sh install_desktop.sh xcMusic.desktop LICENSE.md README-PORTABLE.txt \
+for req in xcMusic run_xcmusic.sh install_desktop.sh configure_firewall.sh xcmusic.xml xcMusic.desktop LICENSE.md README-PORTABLE.txt \
            assets/icons/xcmusic.svg assets/icons/xcmusic.png \
            themes/classic_dark.theme themes/winamp_retro.theme themes/amber_crt.theme \
            themes/wireframe_light.theme themes/windows7_aero.theme; do

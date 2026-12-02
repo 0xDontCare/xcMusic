@@ -127,6 +127,7 @@ public:
 
     bool connect(const HttpsClientOptions& opts, std::string* out_err = nullptr);
     void close() noexcept;
+    void abort_io() noexcept; // Thread-safe socket shutdown to cancel an in-flight request immediately
     bool is_open() const noexcept;
 
     const std::string& server_cert_fingerprint() const noexcept;

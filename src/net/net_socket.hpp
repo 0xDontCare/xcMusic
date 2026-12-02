@@ -8,9 +8,11 @@
 namespace xcm::net {
 
 struct LocalIpv4Interface {
+    std::string name;
     std::string ip;
     std::string broadcast_ip;
-    bool        is_loopback = false;
+    bool        is_loopback       = false;
+    bool        is_virtual_bridge = false;
 };
 
 class NetSocket {
@@ -82,6 +84,15 @@ void tcp_shutdown_both(intptr_t raw_fd) noexcept;
 bool udp_open_discovery(uint16_t bind_port, const std::string& multicast_group,
                         NetSocket& out_sock, uint16_t* out_bound_port = nullptr,
                         std::string* out_err = nullptr);
+
+void udp_join_multicast_all_interfaces(const NetSocket& sock,
+                                       const std::string& multicast_group) noexcept;
+
+void udp_send_multicast_all_interfaces(const NetSocket& sock,
+                                       const std::string& multicast_group,
+                                       uint16_t port,
+                                       const void* data,
+                                       size_t len) noexcept;
 
 bool udp_send_to(const NetSocket& sock, const std::string& ip, uint16_t port,
                  const void* data, size_t len) noexcept;

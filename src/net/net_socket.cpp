@@ -219,7 +219,8 @@ std::vector<LocalIpv4Interface> list_local_ipv4_interfaces() {
     ULONG buf_len = 16384;
     std::vector<unsigned char> buf(buf_len);
     PIP_ADAPTER_ADDRESSES addrs = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
-    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                  GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_PREFIX;
     ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &buf_len);
     if (rc == ERROR_BUFFER_OVERFLOW) {
         buf.resize(buf_len);
@@ -230,21 +231,47 @@ std::vector<LocalIpv4Interface> list_local_ipv4_interfaces() {
         for (PIP_ADAPTER_ADDRESSES cur = addrs; cur != nullptr; cur = cur->Next) {
             if (cur->OperStatus != IfOperStatusUp) continue;
             bool is_lo = (cur->IfType == IF_TYPE_SOFTWARE_LOOPBACK);
+
+            std::string adapter_desc;
+            if (cur->Description) {
+                int u8_len = WideCharToMultiByte(CP_UTF8, 0, cur->Description, -1, nullptr, 0, nullptr, nullptr);
+                if (u8_len > 1) {
+                    adapter_desc.resize(static_cast<size_t>(u8_len - 1));
+                    WideCharToMultiByte(CP_UTF8, 0, cur->Description, -1, adapter_desc.data(), u8_len - 1, nullptr, nullptr);
+                }
+            }
+            std::string desc_low = adapter_desc;
+            for (char& c : desc_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            bool is_virt = (desc_low.find("virtualbox") != std::string::npos ||
+                            desc_low.find("vmware")     != std::string::npos ||
+                            desc_low.find("hyper-v")    != std::string::npos ||
+                            desc_low.find("vethernet")  != std::string::npos);
+
             for (PIP_ADAPTER_UNICAST_ADDRESS ua = cur->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
                 if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
                 const auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
                 uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
+                // Ignore unconfigured APIPA 169.254.0.0/16 fallback if desired? Keep it usable for ad-hoc link-local,
+                // using /16 broadcast on 169.254.x.x and /24 fallback if OnLinkPrefixLength is 0 or >= 32 (e.g. 255).
                 uint8_t prefix = ua->OnLinkPrefixLength;
-                uint32_t mask_h = (prefix == 0) ? 0xFFFFFF00u
-                                                : (prefix >= 32 ? 0xFFFFFFFFu : (~0u << (32 - prefix)));
+                uint32_t mask_h = 0xFFFFFF00u;
+                if (is_lo) {
+                    mask_h = 0xFF000000u;
+                } else if (prefix > 0 && prefix < 32) {
+                    mask_h = (~0u) << (32 - prefix);
+                } else if ((ip_h & 0xFFFF0000u) == 0xA9FE0000u) {
+                    mask_h = 0xFFFF0000u;
+                }
                 uint32_t bcast_h = (ip_h & mask_h) | (~mask_h);
                 struct in_addr bcast_addr{};
                 bcast_addr.s_addr = htonl(bcast_h);
 
                 LocalIpv4Interface iface;
-                iface.ip           = ipv4_to_string(sin->sin_addr);
-                iface.broadcast_ip = is_lo ? "127.255.255.255" : ipv4_to_string(bcast_addr);
-                iface.is_loopback  = is_lo;
+                iface.name              = adapter_desc.empty() ? (cur->AdapterName ? cur->AdapterName : "eth") : adapter_desc;
+                iface.ip                = ipv4_to_string(sin->sin_addr);
+                iface.broadcast_ip      = is_lo ? "127.255.255.255" : ipv4_to_string(bcast_addr);
+                iface.is_loopback       = is_lo;
+                iface.is_virtual_bridge = is_virt;
                 result.push_back(std::move(iface));
             }
         }
@@ -258,6 +285,13 @@ std::vector<LocalIpv4Interface> list_local_ipv4_interfaces() {
 
             const auto* sin = reinterpret_cast<const struct sockaddr_in*>(ifa->ifa_addr);
             bool is_lo = ((ifa->ifa_flags & IFF_LOOPBACK) != 0);
+            std::string ifname = ifa->ifa_name ? ifa->ifa_name : "";
+            bool is_virt = (ifname.rfind("virbr", 0) == 0 ||
+                            ifname.rfind("docker", 0) == 0 ||
+                            ifname.rfind("br-", 0) == 0 ||
+                            ifname.rfind("veth", 0) == 0 ||
+                            ifname.rfind("cni", 0) == 0 ||
+                            ifname.rfind("podman", 0) == 0);
 
             std::string bcast = "255.255.255.255";
             if (!is_lo && (ifa->ifa_flags & IFF_BROADCAST) && ifa->ifa_broadaddr &&
@@ -274,9 +308,11 @@ std::vector<LocalIpv4Interface> list_local_ipv4_interfaces() {
             }
 
             LocalIpv4Interface iface;
-            iface.ip           = ipv4_to_string(sin->sin_addr);
-            iface.broadcast_ip = std::move(bcast);
-            iface.is_loopback  = is_lo;
+            iface.name              = std::move(ifname);
+            iface.ip                = ipv4_to_string(sin->sin_addr);
+            iface.broadcast_ip      = std::move(bcast);
+            iface.is_loopback       = is_lo;
+            iface.is_virtual_bridge = is_virt;
             result.push_back(std::move(iface));
         }
         ::freeifaddrs(ifaddr);
@@ -445,6 +481,8 @@ bool tcp_connect(const std::string& host, uint16_t port, int timeout_ms,
     }
 
     bool connected = false;
+    bool timed_out = false;
+    int  last_err  = 0;
     for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
         auto raw_s = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         NetSocket sock(from_native_sock(raw_s));
@@ -466,8 +504,10 @@ bool tcp_connect(const std::string& host, uint16_t port, int timeout_ms,
 #ifdef _WIN32
             int werr = WSAGetLastError();
             in_progress = (werr == WSAEWOULDBLOCK || werr == WSAEINPROGRESS);
+            if (!in_progress) last_err = werr;
 #else
             in_progress = (errno == EINPROGRESS || errno == EWOULDBLOCK);
+            if (!in_progress) last_err = errno;
 #endif
         }
 
@@ -483,9 +523,12 @@ bool tcp_connect(const std::string& host, uint16_t port, int timeout_ms,
                     socklen_t optlen = sizeof(so_err);
 #endif
                     if (::getsockopt(to_native_sock(sock.raw()), SOL_SOCKET, SO_ERROR,
-                                     reinterpret_cast<char*>(&so_err), &optlen) == 0 && so_err == 0) {
-                        ok = true;
+                                     reinterpret_cast<char*>(&so_err), &optlen) == 0) {
+                        if (so_err == 0) ok = true;
+                        else             last_err = so_err;
                     }
+                } else if (w == 0) {
+                    timed_out = true;
                 }
             }
             if (ok) {
@@ -504,7 +547,27 @@ bool tcp_connect(const std::string& host, uint16_t port, int timeout_ms,
 
     ::freeaddrinfo(res);
     if (!connected && out_err) {
-        *out_err = "Connection timed out or refused (" + host + ":" + std::to_string(port) + ")";
+        const std::string ep = host + ":" + std::to_string(port);
+        bool refused = false;
+        bool host_blocked = false;
+#ifdef _WIN32
+        refused      = (last_err == WSAECONNREFUSED);
+        host_blocked = (last_err == WSAEHOSTUNREACH || last_err == WSAENETUNREACH || last_err == WSAEACCES);
+        if (last_err == WSAETIMEDOUT) timed_out = true;
+#else
+        refused      = (last_err == ECONNREFUSED);
+        host_blocked = (last_err == EHOSTUNREACH || last_err == ENETUNREACH || last_err == EACCES || last_err == EPERM);
+        if (last_err == ETIMEDOUT) timed_out = true;
+#endif
+        if (refused) {
+            *out_err = "Connection refused by " + ep + " (peer LAN service closed or on a different port)";
+        } else if (host_blocked) {
+            *out_err = "Host unreachable or blocked by peer firewall (" + ep + " — allow TCP " + std::to_string(port) + " on peer)";
+        } else if (timed_out) {
+            *out_err = "Connection timed out (" + ep + " — check peer firewall allows inbound TCP " + std::to_string(port) + ")";
+        } else {
+            *out_err = "Connection timed out or refused (" + ep + ")";
+        }
     }
     return connected;
 }
@@ -616,18 +679,13 @@ bool udp_open_discovery(uint16_t bind_port, const std::string& multicast_group,
     }
 
     if (!multicast_group.empty()) {
-        struct ip_mreq mreq{};
-        if (parse_ipv4_literal(multicast_group, mreq.imr_multiaddr)) {
-            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-            ::setsockopt(to_native_sock(sock.raw()), IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                         reinterpret_cast<const char*>(&mreq), sizeof(mreq));
-            unsigned char ttl = 2;
-            ::setsockopt(to_native_sock(sock.raw()), IPPROTO_IP, IP_MULTICAST_TTL,
-                         reinterpret_cast<const char*>(&ttl), sizeof(ttl));
-            unsigned char loop = 1;
-            ::setsockopt(to_native_sock(sock.raw()), IPPROTO_IP, IP_MULTICAST_LOOP,
-                         reinterpret_cast<const char*>(&loop), sizeof(loop));
-        }
+        udp_join_multicast_all_interfaces(sock, multicast_group);
+        unsigned char ttl = 2;
+        ::setsockopt(to_native_sock(sock.raw()), IPPROTO_IP, IP_MULTICAST_TTL,
+                     reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+        unsigned char loop = 1;
+        ::setsockopt(to_native_sock(sock.raw()), IPPROTO_IP, IP_MULTICAST_LOOP,
+                     reinterpret_cast<const char*>(&loop), sizeof(loop));
     }
 
     if (out_bound_port) {
@@ -646,6 +704,64 @@ bool udp_open_discovery(uint16_t bind_port, const std::string& multicast_group,
 
     out_sock = std::move(sock);
     return true;
+}
+
+void udp_join_multicast_all_interfaces(const NetSocket& sock,
+                                       const std::string& multicast_group) noexcept {
+    if (!sock.valid() || multicast_group.empty()) return;
+    struct in_addr maddr{};
+    if (!parse_ipv4_literal(multicast_group, maddr)) return;
+
+    // 1. Default route interface membership
+    {
+        struct ip_mreq mreq{};
+        mreq.imr_multiaddr        = maddr;
+        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+        ::setsockopt(to_native_sock(sock.raw()), IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                     reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+    }
+
+    // 2. Explicit membership on every UP IPv4 interface so virtual bridges (virbr0/VMware/VPN)
+    //    never prevent physical LAN Ethernet/Wi-Fi adapters from receiving multicast beacons!
+    for (const auto& iface : list_local_ipv4_interfaces()) {
+        if (iface.is_loopback || iface.ip.empty()) continue;
+        struct ip_mreq mreq{};
+        mreq.imr_multiaddr = maddr;
+        if (parse_ipv4_literal(iface.ip, mreq.imr_interface)) {
+            ::setsockopt(to_native_sock(sock.raw()), IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                         reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+        }
+    }
+}
+
+void udp_send_multicast_all_interfaces(const NetSocket& sock,
+                                       const std::string& multicast_group,
+                                       uint16_t port,
+                                       const void* data,
+                                       size_t len) noexcept {
+    if (!sock.valid() || multicast_group.empty() || !data || len == 0 || port == 0) return;
+
+    bool sent_any_iface = false;
+    for (const auto& iface : list_local_ipv4_interfaces()) {
+        if (iface.is_loopback || iface.ip.empty()) continue;
+        struct in_addr if_addr{};
+        if (!parse_ipv4_literal(iface.ip, if_addr)) continue;
+        if (::setsockopt(to_native_sock(sock.raw()), IPPROTO_IP, IP_MULTICAST_IF,
+                         reinterpret_cast<const char*>(&if_addr), sizeof(if_addr)) == 0) {
+            udp_send_to(sock, multicast_group, port, data, len);
+            sent_any_iface = true;
+        }
+    }
+
+    // Restore default multicast interface (`INADDR_ANY`)
+    struct in_addr any_addr{};
+    any_addr.s_addr = htonl(INADDR_ANY);
+    ::setsockopt(to_native_sock(sock.raw()), IPPROTO_IP, IP_MULTICAST_IF,
+                 reinterpret_cast<const char*>(&any_addr), sizeof(any_addr));
+
+    if (!sent_any_iface) {
+        udp_send_to(sock, multicast_group, port, data, len);
+    }
 }
 
 bool udp_send_to(const NetSocket& sock, const std::string& ip, uint16_t port,
