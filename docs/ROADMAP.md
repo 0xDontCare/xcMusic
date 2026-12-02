@@ -336,7 +336,7 @@ The following tracks run on **independent parallel branches** branched off `deve
 - [x] **Milestone W3 — Windows 7 Portable Packaging & `v1.0.1` Release (`scripts/package_win7.sh`)**:
   - [x] Produce a self-contained `xcMusic-<version>-win7-x64.zip` release verified on Windows 7 SP1 x64 across audio playback (`WASAPI`/`DirectSound`/`WinMM`), ReplayGain 2.0, AutoDJ `T1`–`T10`, multi-script UTF-16 I/O, Win32 tray/`ITaskbarList3`, compact `1024×768` XGA layout, and native Win32 + Direct3D rendering; merge `feat/win7-port` $\rightarrow$ `develop` $\rightarrow$ `main` and tag **`v1.0.1`**.
 
-### Track N1 (`feat/lan-mesh`): LAN Library Federation & Hybrid Local/Streamed Mixing
+### Track N1 (`v1.1.0`, Merged from `feat/lan-mesh`): LAN Library Federation & Hybrid Local/Streamed Mixing
 - [x] **Milestone N1.1 — TLS 1.3 Foundation (`mbedTLS`), Opt-In Per-Folder Sharing, Discovery & PIN/TOFU Pairing (`src/net/`, `third_party/mbedtls`)**:
   - [x] Vendor static `mbedTLS 3.6 LTS` (`Apache-2.0`, zero Win8+ PE imports on Windows 7 SP1 `_WIN32_WINNT=0x0601`) in `scripts/setup_deps.sh` + `CMakeLists.txt`, and credit `mbedTLS` in `LICENSE.md` and `About xcMusic`.
   - [x] Implement opt-in LAN Federation (`lan_enabled` default `Off`) + granular per-folder `"Share on LAN"` checkboxes (`library_folders.share_on_lan` default `0` in `[Manage Library Folders]`).
@@ -370,5 +370,5 @@ The following tracks run on **independent parallel branches** branched off `deve
 | **`v0.9.0`** *(Released)* | Phase 16 | AutoDJ MIR `v5` (`side_mid_ratio`, `onset_density`) & Expanded Classical DSP Strategies (`T5`–`T10`) + Mood/FX Gating | `main` |
 | **`v1.0.0`** *(Released)* | Phase 17 | Self-Contained Portable Linux `.tar.gz` Packaging Script (`$ORIGIN/lib`, `themes/`, Desktop Launcher) & Production Release | `main` |
 | **`v1.0.1`** *(Released)* | Track W + Patch | Windows 7 SP1+ x64 Native Port (`Win32` + `D3D9 HAL`/`D3D11 WARP`, DWM Aero, UTF-16, `5.9 MB` Zip), `mmap` Fonts, Streaming MIR, Hibernation & XGA Scaling | `main` |
-| **Track N1** | Parallel | LAN Library Federation, Peer MIR Sync & RT-Safe Hybrid Local/Streamed AutoDJ Mixing | `feat/lan-mesh` |
+| **`v1.1.0`** *(Released)* | Track N1 | LAN Library Federation (TLS 1.3 `mbedTLS`, PIN TOFU Pairing, Delta Catalog/MIR v5 Sync, `COL_SOURCE`, RT-Safe `RemoteTrackCache` & Hybrid AutoDJ `T1`–`T10`) | `main` |
 | **Track N2** | Parallel | Self-Hosted WAN Gateway (`/xcmusic/v1/*` + OpenSubsonic Compat + Opus Transcoding) & Android Companion App | `feat/wan-gateway` |

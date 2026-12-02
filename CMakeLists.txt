@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(xcMusic
-    VERSION 1.0.1
+    VERSION 1.1.0
     DESCRIPTION "High-density cross-platform (Linux/Wayland & Windows 7+) music player with Classical DSP AutoDJ Engine"
     LANGUAGES C CXX
 )

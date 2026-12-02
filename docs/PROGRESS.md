@@ -5,15 +5,26 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Track N1 (`feat/lan-mesh`): LAN Library Federation & Hybrid Local/Streamed Mixing — All Milestones (`N1.1`, `N1.2`, `N1.3`) Completed & Verified on Linux + Live Windows 7 SP1 x64 (`7/7` CTest suites passing on both OSes)**.
-- **Active Branch**: `feat/lan-mesh` (branched off `develop` / `main` at `v1.0.1`; uncommitted working tree contains N1.2, firewall fixes, and N1.3 ready for review/commit).
+- **Current Phase**: **Release `v1.1.0` Completed & Tagged on `main` (Track N1 `feat/lan-mesh` merged into `develop` & `main`: LAN Library Federation, Peer Owner-MIR v5 Sync & RT-Safe Hybrid Local/Streamed AutoDJ `T1`–`T10` Mixing across Linux/Wayland and Windows 7 SP1+ x64)**.
+- **Active Branch**: `develop` (synced with `main` at **`v1.1.0`**).
 - **Build Status**:
-  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, `7/7` CTest suites passing in `4.11 s` including full `lan_mesh` `N1.1`–`N1.3`) and `Release` (`./scripts/package_linux.sh`, `dist/xcMusic-v1.0.1-linux-x86_64.tar.gz` `9.7M` verified outside repo tree with zero extra runtime `.so` libraries).
-  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, **live Windows 7 SP1 x64 QEMU VM execution: `7/7` suites passing** with exit code `0x00000000`) and `Release` (`./scripts/package_win7.sh`, `dist/xcMusic-v1.0.1-win7-x64.zip` `6.5M` verified with exact 15 runtime DLLs, 0 `SDL3`/OpenGL/`libvorbisenc` DLLs, and 0 Win8+/UCRT PE imports across 16 PE binaries).
+  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug`, `7/7` CTest suites passing) and `Release` (`./scripts/package_linux.sh`, `dist/xcMusic-v1.1.0-linux-x86_64.tar.gz` verified outside repo tree with zero extra runtime `.so` libraries).
+  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug`, **live Windows 7 SP1 x64 QEMU VM execution: `7/7` suites passing** with exit code `0x00000000`) and `Release` (`./scripts/package_win7.sh`, `dist/xcMusic-v1.1.0-win7-x64.zip` verified with 15 runtime DLLs, 0 `SDL3`/OpenGL/`libvorbisenc` DLLs, and 0 Win8+/UCRT PE imports across 16 PE binaries).
 
 ---
 
 ## Session Log
+
+### Session 34 — 2026-12-02: Release `v1.1.0` — Merge `feat/lan-mesh` into `develop` & `main`, Version Bump & Dual-OS Release Packaging
+- **Completed**:
+  1. **Branch Integration & `v1.1.0` Version Bump (`src/core/version.hpp`, `CMakeLists.txt`, `packaging/win7/xcmusic.{rc,manifest}`, `docs/*`)**:
+     - Following real-LAN verification of Track N1 (`N1.1`–`N1.3`), committed remaining Track N1 changes on `feat/lan-mesh` and merged `feat/lan-mesh` (`--no-ff`) into `develop`.
+     - Bumped application and Windows resource metadata to **`v1.1.0`** (`1.1.0`, build date `2026-12-02`) and updated `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, and `docs/PROGRESS.md` to promote LAN Library Federation & Hybrid Local/Streamed Mixing to mainline `develop` and `main`.
+  2. **Full Dual-OS Release Verification & Tagging (`dist/`, `main`)**:
+     - Rebuilt and verified Linux `Debug` + `ctest -j6` (`7/7` passing), Windows 7 SP1 `Debug` (`0` warnings), `dist/xcMusic-v1.1.0-linux-x86_64.tar.gz` (`package_linux.sh`), and `dist/xcMusic-v1.1.0-win7-x64.zip` (`package_win7.sh`).
+     - Merged `develop` $\rightarrow$ `main` (`--no-ff`), created annotated release tag **`v1.1.0`**, cleaned up the merged `feat/lan-mesh` branch, and checked out `develop`.
+- **Immediate Next Steps for Next Session**:
+  1. Review next roadmap items and upcoming parallel tracks (e.g., Track N2 `feat/wan-gateway` or planned enhancements).
 
 ### Session 33 — 2026-12-02: Track N1 (`feat/lan-mesh`) — Milestone `N1.3`: RT-Safe `RemoteTrackCache`, Multi-Codec TLS 1.3 HTTP `206` Streaming, Hybrid AutoDJ `T1`–`T10` & Multi-Source Failover
 - **Completed**:
