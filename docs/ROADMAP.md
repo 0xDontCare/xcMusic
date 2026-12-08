@@ -359,6 +359,17 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 
 ---
 
+## Phase 19.5 (`v1.2.1`): Explicit Search Commit / Debounce & Structured Query Error Diagnostics
+- [ ] **1. Deferred Search Execution (`src/ui/ui_state.hpp`, `src/ui/ui_state_search.cpp`, `src/ui/panels/media_library_panel.cpp`)**:
+  - [ ] Decouple the editable search input buffer from the committed active query so typing does not trigger full-library filter/sort rebuilds on every keystroke (reducing CPU/UI load on large libraries and legacy hardware).
+  - [ ] Execute search on explicit **`Enter`** or **`[Search]`** button click (with `[Clear]` and context-menu `Search Artist`/`Search Album` committing immediately), plus optional configurable idle auto-commit debounce.
+- [ ] **2. Structured Query Syntax Error Reporting (`src/ui/ui_state.hpp`, `src/ui/ui_state_search.cpp`, `src/ui/panels/media_library_panel.cpp`, `tests/test_db_library.cpp`)**:
+  - [ ] Extend `ParsedSearchQuery` with rich diagnostics (`has_error`, `error_message`, `error_pos`, `error_len`) reporting exact failure locations and reasons (unknown attribute name, unterminated quote, disallowed cross-attribute `|`, relational operator on text field, empty/dangling `|`, invalid numeric value/unit, or unrecognized `?mir`/`?source` value).
+  - [ ] Display concise inline syntax error feedback in the Local Media search strip (error border highlight + exact position/reason banner or tooltip) while preserving the user's draft text for immediate correction.
+- [ ] **Release `v1.2.1` Checkpoint**: Add unit tests for deferred commit state and exact error positions/messages, verify clean Linux & Windows 7 SP1 builds + `ctest`, bump version to `v1.2.1`, rebuild portable bundles, merge `develop` $\rightarrow$ `main`, and tag `v1.2.1`.
+
+---
+
 ## Long-Term Parallel Development Tracks (Dedicated Feature Branches)
 
 The following tracks run on **independent parallel branches** branched off `develop` (post-Phase 14) so mainline Linux stability is never disrupted.
@@ -429,5 +440,6 @@ The following tracks run on **independent parallel branches** branched off `deve
 | **`v1.1.0`** *(Released)* | Track N1 | LAN Library Federation (TLS 1.3 `mbedTLS`, PIN TOFU Pairing, Delta Catalog/MIR v5 Sync, `COL_SOURCE`, RT-Safe `RemoteTrackCache` & Hybrid AutoDJ `T1`–`T10`) | `main` |
 | **`v1.1.1`** *(Released)* | Phase 18 | LAN Idle CPU Fix & Resource Audit, Tag-Calibrated MIR (Key/RG/Mood), Light/Aero Vis Polish, Unified `build/` + Clean Scripts & Local HTML Manual | `main` |
 | **`v1.2.0`** *(Released)* | Phase 19 | Query Engine Attribute-Scoped OR (`|`) & `?mir` Filter + Docs, AutoDJ Strict `audio_hash` Peer MIR Fallback, and Single-Instance Startup + IPC Forwarding | `main` |
+| **`v1.2.1`** *(Planned)* | Phase 19.5 | Explicit Search Commit (`[Search]` / `Enter` / Optional Debounce) & Structured `?` Query Syntax Error Diagnostics | `develop` |
 | **Track L1** | Parallel | Media Library Overhaul (Many-to-Many Artists/Albums, Multi-Release Deduplication, Opt-In Advanced Library Management & Cross-System Migration) | `feat/advanced-library` |
 | **Track N2** | Parallel | Live Ogg/Opus Internet Radio Broadcast, Null Audio Sink, Host User/QR Auth, Headless Terminal/CMD Mode & Native Android Remote/Listener Companion (`clients/android/`) | `feat/live-radio` |
