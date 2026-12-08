@@ -112,30 +112,49 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
         ImVec2 cp0 = ImGui::GetWindowPos();
 
         if (state_.library_nav == LibraryNavNode::LocalMedia) {
-            const float search_bar_h = std::round(32.0f * s);
-            // 1. Focused Structured Search Bar + Sort / Rescan Controls (32px base)
-            //    (Column visibility/reordering is now accessed via right-click on any column header)
+            const float search_row_h   = std::round(32.0f * s);
+            const bool  has_search_err = state_.active_parsed_query.has_error;
+            const bool  search_dirty   = state_.is_search_input_dirty();
+            const float err_row_h      = has_search_err ? std::round(24.0f * s) : 0.0f;
+            const float search_bar_h   = search_row_h + err_row_h;
+            // 1. Deferred Structured Search Bar ([Search] / Enter) + Sort / Rescan Controls
+            //    (Column visibility/reordering is accessed via right-click on any column header)
             const float sb_btn_h  = std::round(22.0f * s);
-            const float sb_btn_y  = std::floor((search_bar_h - sb_btn_h) * 0.5f);
+            const float sb_btn_y  = std::floor((search_row_h - sb_btn_h) * 0.5f);
             const float sb_sp     = std::round(5.0f * s);
+            const float srch_w    = std::max(std::round(64.0f * s), ImGui::CalcTextSize("[Search]").x + std::round(10.0f * s));
             const float clr_w     = std::max(std::round(56.0f * s), ImGui::CalcTextSize("[Clear]").x + std::round(10.0f * s));
             const float rst_w     = std::max(std::round(88.0f * s), ImGui::CalcTextSize("[Reset Sort]").x + std::round(10.0f * s));
             const float rsc_w     = std::max(std::round(68.0f * s), ImGui::CalcTextSize("[Rescan]").x + std::round(10.0f * s));
             const float srch_lbl_w = ImGui::CalcTextSize("Search:").x;
 
-            ImGui::SetCursorPos(ImVec2(8.0f * s, std::floor((search_bar_h - ImGui::GetFontSize()) * 0.5f)));
+            ImGui::SetCursorPos(ImVec2(8.0f * s, std::floor((search_row_h - ImGui::GetFontSize()) * 0.5f)));
             ImGui::Text("Search:");
             ImGui::SameLine(0.0f, 8.0f * s);
             ImGui::SetCursorPosY(sb_btn_y);
             const float input_w = std::max(100.0f * s,
-                                           kContentWidth - (8.0f * s + srch_lbl_w + 8.0f * s + clr_w + rst_w + rsc_w + sb_sp * 3.0f + 8.0f * s));
+                                           kContentWidth - (8.0f * s + srch_lbl_w + 8.0f * s + srch_w + clr_w + rst_w + rsc_w + sb_sp * 4.0f + 8.0f * s));
             ImGui::SetNextItemWidth(input_w);
-            if (ImGui::InputTextWithHint("##LibSearch", "Search or ?artist=\"A\"|\"B\"&year>=2010&mir=true...",
-                                         state_.search_query, sizeof(state_.search_query))) {
-                state_.rebuild_library_filters();
+            const bool show_err_border = has_search_err && !search_dirty;
+            if (show_err_border) {
+                ImGui::PushStyleColor(ImGuiCol_Border, pal.vis_peak);
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f);
+            }
+            if (ImGui::InputTextWithHint("##LibSearch", "Search or ?artist=\"A\"|\"B\"&year>=2010&mir=true  (Enter)",
+                                         state_.search_input, sizeof(state_.search_input),
+                                         ImGuiInputTextFlags_EnterReturnsTrue)) {
+                state_.commit_search_query();
+            }
+            if (ImGui::IsItemActive() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                state_.revert_search_input();
+            }
+            if (show_err_border) {
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Free text searches Title/Artist/Album/Genre/Filename.\n"
+                ImGui::SetTooltip("Press Enter or click [Search] to apply filter (Esc reverts unsent edits).\n"
+                                  "Free text searches Title/Artist/Album/Genre/Filename.\n"
                                   "Prefix with '?' for structured queries: '&' = AND across fields,\n"
                                   "'|' = OR within one field (e.g. ?artist=\"Daft Punk\"|\"Kavinsky\"&mir=true).\n"
                                   "See Help -> Search Query Reference... for full syntax.");
@@ -144,10 +163,26 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f * s, 0.0f));
             ImGui::SameLine(0.0f, sb_sp);
             ImGui::SetCursorPosY(sb_btn_y);
+            if (search_dirty) {
+                ImGui::PushStyleColor(ImGuiCol_Button, pal.accent_primary);
+                ImGui::PushStyleColor(ImGuiCol_Text,   pal.text_on_accent);
+            }
+            if (ImGui::Button("[Search]", ImVec2(srch_w, sb_btn_h))) {
+                state_.commit_search_query();
+            }
+            if (search_dirty) {
+                ImGui::PopStyleColor(2);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", search_dirty
+                                            ? "Apply edited search query (Enter)"
+                                            : "Run search query (Enter)");
+            }
+
+            ImGui::SameLine(0.0f, sb_sp);
+            ImGui::SetCursorPosY(sb_btn_y);
             if (ImGui::Button("[Clear]", ImVec2(clr_w, sb_btn_h))) {
-                state_.search_query[0] = '\0';
-                state_.reset_library_filter_selections();
-                state_.rebuild_library_filters();
+                state_.clear_search_query();
             }
 
             ImGui::SameLine(0.0f, sb_sp);
@@ -166,6 +201,40 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
                 state_.trigger_library_rescan();
             }
             ImGui::PopStyleVar();
+
+            if (has_search_err) {
+                dl->AddRectFilled(ImVec2(cp0.x, cp0.y + search_row_h),
+                                  ImVec2(cp0.x + kContentWidth, cp0.y + search_bar_h),
+                                  pal.bg_recessed);
+                dl->AddLine(ImVec2(cp0.x, cp0.y + search_row_h),
+                            ImVec2(cp0.x + kContentWidth, cp0.y + search_row_h),
+                            pal.border_subtle, 1.0f);
+
+                const float help_w = std::max(std::round(82.0f * s), ImGui::CalcTextSize("[? Syntax]").x + std::round(10.0f * s));
+                const float help_h = std::round(18.0f * s);
+                const float err_text_max_w = std::max(100.0f * s, kContentWidth - help_w - 22.0f * s);
+                char err_buf[320];
+                std::snprintf(err_buf, sizeof(err_buf), "Query error (col %zu): %s",
+                              state_.active_parsed_query.error_pos + 1,
+                              state_.active_parsed_query.error_message.c_str());
+                ImGui::SetCursorPos(ImVec2(8.0f * s, search_row_h + std::floor((err_row_h - ImGui::GetFontSize()) * 0.5f)));
+                ImGui::PushClipRect(ImVec2(cp0.x + 6.0f * s, cp0.y + search_row_h),
+                                    ImVec2(cp0.x + 8.0f * s + err_text_max_w, cp0.y + search_bar_h), true);
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.vis_peak), "%s", err_buf);
+                ImGui::PopClipRect();
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", err_buf);
+                }
+
+                ImGui::SetCursorPos(ImVec2(kContentWidth - help_w - 8.0f * s,
+                                           search_row_h + std::floor((err_row_h - help_h) * 0.5f)));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f * s, 0.0f));
+                if (ImGui::Button("[? Syntax]", ImVec2(help_w, help_h))) {
+                    state_.show_search_help_modal = true;
+                }
+                ImGui::PopStyleVar();
+            }
+
             dl->AddLine(ImVec2(cp0.x, cp0.y + search_bar_h), ImVec2(cp0.x + kContentWidth, cp0.y + search_bar_h), pal.border_strong, 1.0f);
 
             // 2. Top Filter Panes (42% height: Artists Table | Albums Table)

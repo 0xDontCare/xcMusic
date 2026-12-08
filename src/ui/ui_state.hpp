@@ -197,6 +197,10 @@ struct ParsedSearchQuery {
     bool                           is_structured = false;
     std::vector<SearchQueryClause> clauses;
     std::string                    free_text;
+    bool                           has_error     = false;
+    size_t                         error_pos     = 0; // 0-based byte offset in raw_query
+    size_t                         error_len     = 0; // Error highlight span length
+    std::string                    error_message;     // Human-readable syntax/value diagnostic
 };
 
 enum class MetadataSaveMode : int {
@@ -530,7 +534,9 @@ struct UiState {
     int                          last_clicked_artist_idx = 0;
     int                          last_clicked_album_idx = 0;
     int                          last_clicked_library_row = 0;
-    char                         search_query[512] = {0};
+    char                         search_query[512] = {0}; // Committed active query used by filter/table views
+    char                         search_input[512] = {0}; // Editable draft input in Local Media search bar
+    ParsedSearchQuery            active_parsed_query{};   // Cached parse & syntax diagnostics for search_query
     int                          selected_artist_idx = 0; // 0 = All Artists (primary selection)
     int                          selected_album_idx = 0;  // 0 = All Albums (primary selection)
     int                          selected_library_row = 0;
@@ -749,6 +755,10 @@ struct UiState {
     static ParsedSearchQuery parse_search_query(const std::string& raw_query);
     static bool matches_search_query(const UiTrack& track, const ParsedSearchQuery& parsed);
     static bool matches_search_query(const UiTrack& track, const std::string& raw_query);
+    bool is_search_input_dirty() const noexcept;
+    void commit_search_query();
+    void clear_search_query();
+    void revert_search_input();
 
     void rebuild_library_filters();
     void sort_artist_filters();
