@@ -87,6 +87,10 @@ void AppWindow::render_autodj_tab(float width, float height, const ThemePalette&
         } else if (pool.analyzed_compat_count > 0) {
             ImGui::SetTooltip("Upgrade %zu MIR v4 track(s) in this Mix Pool to v5 for M/S Carve (T5), Micro-Loop Riser (T9), and Rhythmic Chop (T10).\n(Shift+Click to re-analyze all.)",
                               pool.analyzed_compat_count);
+        } else if (pool.peer_mir_fallback_count > 0) {
+            ImGui::SetTooltip("All %zu tracked track(s) in this Mix Pool have up-to-date MIR v5 analysis\n"
+                              "(%zu local track(s) using Peer MIR Fallback; Shift+Click to re-analyze locally).",
+                              pool.tracked_count, pool.peer_mir_fallback_count);
         } else {
             ImGui::SetTooltip("All %zu tracked track(s) in this Mix Pool have up-to-date MIR v5 analysis (Shift+Click to re-analyze).",
                               pool.tracked_count);

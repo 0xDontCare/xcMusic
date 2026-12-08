@@ -1566,6 +1566,293 @@ int run_suite_lan_mesh() {
     }
 
     // -------------------------------------------------------------------------
+    // 7F. Phase 19: AutoDJ Strict audio_hash Dynamic Peer MIR Fallback
+    //     (Online + Offline Cached Fallback, Zero Local Blob Duplication,
+    //      Strict audio_hash vs recording_key Rejection, Muted Exclusion,
+    //      Local Authoritative Tag Precedence, v4->v5 Upgrade & ?mir=peer/local)
+    // -------------------------------------------------------------------------
+    {
+        // Create two tracks on Node B (both MIR v5 analyzed):
+        //  - fb_exact_b.wav: exact audio payload copied to Node A (identical audio_hash)
+        //  - fb_diff_b.wav : different audio payload (different BPM/waveform) with IDENTICAL tags
+        //                    (same recording_key) to fb_diff_a.wav on Node A — MUST NOT borrow MIR!
+        const std::string fb_exact_b = fs_to_utf8(dir_b_shared / "p19_fb_exact.wav");
+        const std::string fb_exact_a = fs_to_utf8(base_dir / "alice_local" / "p19_fb_exact.wav");
+        const std::string fb_diff_b  = fs_to_utf8(dir_b_shared / "p19_fb_diff.wav");
+        const std::string fb_diff_a  = fs_to_utf8(base_dir / "alice_local" / "p19_fb_diff.wav");
+
+        if (!write_test_wav_file(fb_exact_b, 44100, 8500, 126.0f, true) ||
+            !write_test_wav_file(fb_diff_b,  44100, 8500, 124.0f, true) ||
+            !write_test_wav_file(fb_diff_a,  44100, 8500, 134.0f, false)) {
+            std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 failed to create peer MIR fallback fixtures\n");
+            return 1;
+        }
+        std::filesystem::copy_file(fs_from_utf8(fb_exact_b), fs_from_utf8(fb_exact_a),
+                                   std::filesystem::copy_options::overwrite_existing);
+
+        auto tag_fb = [](const std::string& path, const char* title, const char* artist, const char* album, int track_no) {
+            TrackTagUpdate upd{};
+            upd.field_mask = OVR_TITLE | OVR_ARTIST | OVR_ALBUM | OVR_TRACK_NUM;
+            upd.title      = title;
+            upd.artist     = artist;
+            upd.album      = album;
+            upd.track_num  = track_no;
+            std::string err;
+            return LibraryScanner::write_tags_to_file(path, upd, &err);
+        };
+        if (!tag_fb(fb_exact_b, "Exact Payload Track", "Fallback Artist", "Fallback Album", 1) ||
+            !tag_fb(fb_exact_a, "Exact Payload Track", "Fallback Artist", "Fallback Album", 1) ||
+            !tag_fb(fb_diff_b,  "Different Payload Track", "Fallback Artist", "Fallback Album", 2) ||
+            !tag_fb(fb_diff_a,  "Different Payload Track", "Fallback Artist", "Fallback Album", 2)) {
+            std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 failed to write fallback fixture tags\n");
+            return 1;
+        }
+
+        // Scan on both nodes; analyze MIR v5 ONLY on Node B (Node A deliberately stays unanalyzed!)
+        scanner.scan_directories_sync(db_b, {str_dir_shared, str_dir_private});
+        scanner.scan_directories_sync(db_a, {fs_to_utf8(base_dir / "alice_local")});
+
+        uint64_t tid_b_exact = 0, tid_b_diff = 0, tid_a_exact = 0, tid_a_diff = 0, tid_a_local_mir = 0;
+        for (const auto& t : db_b.load_all_tracks()) {
+            if (t.filepath == fb_exact_b) tid_b_exact = t.track_id;
+            if (t.filepath == fb_diff_b)  tid_b_diff  = t.track_id;
+        }
+        for (const auto& t : db_a.load_all_tracks()) {
+            if (t.filepath == fb_exact_a) tid_a_exact = t.track_id;
+            if (t.filepath == fb_diff_a)  tid_a_diff  = t.track_id;
+            if (t.title == "Local Dawn")  tid_a_local_mir = t.track_id;
+        }
+        if (tid_b_exact == 0 || tid_b_diff == 0 || tid_a_exact == 0 || tid_a_diff == 0 || tid_a_local_mir == 0) {
+            std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 missing scanned fixture IDs\n");
+            return 1;
+        }
+
+        MirIndexer mir_b_fb;
+        mir_b_fb.start_async_indexing_subset(db_b, {tid_b_exact, tid_b_diff}, true);
+        while (mir_b_fb.is_indexing()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+
+        std::string sync_err;
+        if (!node_a.sync_peer_catalog_now(hello_b.peer_uuid, &sync_err)) {
+            std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 peer catalog sync failed: %s\n", sync_err.c_str());
+            return 1;
+        }
+        node_a.shutdown();
+
+        {
+            UiState ui_fb;
+            ui_fb.init_defaults(nullptr, &db_a);
+            if (!ui_fb.lan_service.set_enabled(true, &start_err)) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 ui_fb LAN enable failed\n");
+                return 1;
+            }
+            ui_fb.lan_service.trigger_immediate_heartbeat();
+            for (int i = 0; i < 30; ++i) {
+                auto st = ui_fb.lan_service.list_paired_peers_status();
+                if (!st.empty() && st[0].online) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            ui_fb.reload_from_database();
+
+            auto find_idx = [&](uint64_t tid) -> int {
+                for (int i = 0; i < static_cast<int>(ui_fb.all_tracks.size()); ++i) {
+                    if (ui_fb.all_tracks[i].in_library && ui_fb.all_tracks[i].track_id == tid) return i;
+                }
+                return -1;
+            };
+            const int i_exact = find_idx(tid_a_exact);
+            const int i_diff  = find_idx(tid_a_diff);
+            const int i_loc   = find_idx(tid_a_local_mir);
+            if (i_exact < 0 || i_diff < 0 || i_loc < 0) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 could not locate local tracks in UiState\n");
+                return 1;
+            }
+
+            // (a) Strict audio_hash match borrows v5 peer MIR; recording_key-only match does NOT!
+            const UiTrack& te = ui_fb.all_tracks[i_exact];
+            const UiTrack& td = ui_fb.all_tracks[i_diff];
+            const UiTrack& tl = ui_fb.all_tracks[i_loc];
+            if (te.mir_status != 1 || te.mir_version < kCurrentMirVersion ||
+                te.mir_origin != TrackMirOrigin::Peer || te.mir_fallback_synthetic_id == 0 ||
+                te.num_beats == 0 ||
+                td.mir_status != 0 || td.mir_origin != TrackMirOrigin::None || td.mir_fallback_synthetic_id != 0 ||
+                tl.mir_origin != TrackMirOrigin::Local || tl.mir_fallback_synthetic_id != 0) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 strict audio_hash fallback mismatch (exact st=%d orig=%d syn=%llu | diff st=%d orig=%d)\n",
+                             te.mir_status, static_cast<int>(te.mir_origin),
+                             static_cast<unsigned long long>(te.mir_fallback_synthetic_id),
+                             td.mir_status, static_cast<int>(td.mir_origin));
+                return 1;
+            }
+
+            // (b) Zero DB blob duplication: local autodj_analysis must remain unanalyzed for tid_a_exact
+            MirTrackAnalysis raw_local_mir{};
+            if (db_a.load_mir_analysis(tid_a_exact, raw_local_mir) && raw_local_mir.status == 1) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 unexpectedly duplicated peer MIR into local autodj_analysis\n");
+                return 1;
+            }
+
+            // (c) ?mir=peer / ?mir=local / ?mir=true / ?mir=false query semantics
+            if (!UiState::matches_search_query(te, "?mir=true") ||
+                !UiState::matches_search_query(te, "?mir=peer") ||
+                UiState::matches_search_query(te, "?mir=local") ||
+                !UiState::matches_search_query(tl, "?mir=local") ||
+                UiState::matches_search_query(tl, "?mir=peer") ||
+                !UiState::matches_search_query(td, "?mir=false")) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 ?mir=peer/local/true/false checks failed on live tracks\n");
+                return 1;
+            }
+
+            // (d) AutoDJ Mix Pool readiness (Current Queue = {exact_a, local_dawn}):
+            //     immediately ready, peer_mir_fallback_count == 1, stale_or_pending_ids empty,
+            //     planner node uses local filepath & plans transition cleanly!
+            ui_fb.set_autodj_source(0); // Current Queue
+            ui_fb.queue_clear();
+            ui_fb.queue_enqueue_tracks({i_exact, i_loc});
+            ui_fb.rebuild_autodj_planner_pool();
+            const PlannerTrackNode* pnode_exact = ui_fb.autodj_planner.find_node(tid_a_exact);
+            if (!ui_fb.autodj_pool_status.ready ||
+                ui_fb.autodj_pool_status.ready_graph_nodes != 2 ||
+                ui_fb.autodj_pool_status.peer_mir_fallback_count != 1 ||
+                !ui_fb.autodj_pool_status.stale_or_pending_ids.empty() ||
+                !pnode_exact || pnode_exact->filepath != fb_exact_a || pnode_exact->cues.empty()) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 AutoDJ pool/planner did not accept peer MIR fallback cleanly\n");
+                return 1;
+            }
+            const TransitionPlanResult fb_plan = ui_fb.autodj_planner.plan_next_transition(tid_a_exact, false, true);
+            if (!fb_plan.valid || fb_plan.command.incoming_track_id != tid_a_local_mir) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 AutoDJ planner failed to plan transition from peer-MIR-fallback track\n");
+                return 1;
+            }
+
+            // (e) Offline cached peer fallback: stop Node B -> reload -> exact_a becomes LocalOnly
+            //     yet STILL keeps Peer MIR Fallback from synced SQLite remote_autodj_*!
+            node_b.set_enabled(false);
+            ui_fb.lan_service.trigger_immediate_heartbeat();
+            for (int i = 0; i < 30; ++i) {
+                auto st = ui_fb.lan_service.list_paired_peers_status();
+                if (!st.empty() && !st[0].online) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            ui_fb.reload_from_database();
+            const int i_exact_off = find_idx(tid_a_exact);
+            if (i_exact_off < 0 ||
+                ui_fb.all_tracks[i_exact_off].source_kind != TrackSourceKind::LocalOnly ||
+                ui_fb.all_tracks[i_exact_off].mir_origin != TrackMirOrigin::Peer ||
+                !ui_fb.autodj_pool_status.ready ||
+                ui_fb.autodj_pool_status.ready_graph_nodes != 2) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 offline cached peer MIR fallback failed\n");
+                return 1;
+            }
+
+            // (f) Local authoritative tag/DB override precedence over borrowed peer MIR
+            DbTrackMetadataOverride ovr{};
+            ovr.track_id      = tid_a_exact;
+            ovr.override_mask = OVR_TAG_BPM | OVR_CAMELOT_KEY;
+            ovr.tag_bpm       = 131.5f;
+            ovr.camelot_key   = 4;
+            db_a.save_track_metadata_override(ovr);
+            ui_fb.reload_from_database();
+            const int i_exact_ovr = find_idx(tid_a_exact);
+            const PlannerTrackNode* pnode_ovr = ui_fb.autodj_planner.find_node(tid_a_exact);
+            if (i_exact_ovr < 0 ||
+                std::fabs(ui_fb.all_tracks[i_exact_ovr].bpm - 131.5f) > 0.05f ||
+                ui_fb.all_tracks[i_exact_ovr].camelot_key != 4 ||
+                !pnode_ovr || std::fabs(pnode_ovr->nominal_bpm - 131.5f) > 0.05f ||
+                pnode_ovr->global_camelot_key != 4) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 local tag/DB overrides did not take precedence over borrowed peer MIR\n");
+                return 1;
+            }
+            db_a.clear_track_metadata_override(tid_a_exact);
+
+            // (g) Muted peer strictly suppresses Peer MIR Fallback; unmuting restores it
+            db_a.set_network_peer_muted(hello_b.peer_uuid, true);
+            ui_fb.reload_from_database();
+            const int i_exact_muted = find_idx(tid_a_exact);
+            if (i_exact_muted < 0 ||
+                ui_fb.all_tracks[i_exact_muted].mir_status != 0 ||
+                ui_fb.all_tracks[i_exact_muted].mir_origin != TrackMirOrigin::None ||
+                ui_fb.autodj_pool_status.ready) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 muted peer leaked MIR fallback\n");
+                return 1;
+            }
+            db_a.set_network_peer_muted(hello_b.peer_uuid, false);
+            ui_fb.reload_from_database();
+            const int i_exact_unmuted = find_idx(tid_a_exact);
+            if (i_exact_unmuted < 0 ||
+                ui_fb.all_tracks[i_exact_unmuted].mir_origin != TrackMirOrigin::Peer ||
+                !ui_fb.autodj_pool_status.ready) {
+                std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 unmuting peer did not restore MIR fallback\n");
+                return 1;
+            }
+
+            // (h) Direct AutoDjPlanner::rebuild_graph_from_db() automatic audio_hash fallback (no UiState map)
+            {
+                AutoDjPlanner direct_planner;
+                const std::vector<uint64_t> ids = {tid_a_exact, tid_a_local_mir};
+                direct_planner.rebuild_graph_from_db(db_a, &ids);
+                if (direct_planner.nodes().size() != 2 || !direct_planner.find_node(tid_a_exact)) {
+                    std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 direct AutoDjPlanner audio_hash fallback failed\n");
+                    return 1;
+                }
+            }
+
+            // (i) Legacy local v4 upgrades to peer v5; native local v5 supersedes peer fallback
+            {
+                MirTrackAnalysis v4_loc{};
+                v4_loc.track_id        = tid_a_exact;
+                v4_loc.status          = 1;
+                v4_loc.mir_version     = 4;
+                v4_loc.nominal_bpm     = 126.0f;
+                v4_loc.camelot_key     = 7;
+                v4_loc.beat_timestamps = {0.0, 0.476, 0.952, 1.428};
+                v4_loc.is_downbeat     = {1, 0, 0, 0};
+                CuePoint c{};
+                c.type = SEC_INTRO;
+                c.timestamp_sec = 0.0;
+                c.phrase_length_bars = 4;
+                v4_loc.cues.push_back(c);
+                db_a.save_mir_analysis(v4_loc);
+
+                ui_fb.reload_from_database();
+                const int i_v4_up = find_idx(tid_a_exact);
+                if (i_v4_up < 0 ||
+                    ui_fb.all_tracks[i_v4_up].mir_version != kCurrentMirVersion ||
+                    ui_fb.all_tracks[i_v4_up].mir_origin != TrackMirOrigin::Peer) {
+                    std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 local v4 track did not upgrade via peer v5 fallback\n");
+                    return 1;
+                }
+
+                v4_loc.mir_version = kCurrentMirVersion;
+                db_a.save_mir_analysis(v4_loc);
+                ui_fb.reload_from_database();
+                const int i_v5_loc = find_idx(tid_a_exact);
+                if (i_v5_loc < 0 ||
+                    ui_fb.all_tracks[i_v5_loc].mir_origin != TrackMirOrigin::Local ||
+                    ui_fb.all_tracks[i_v5_loc].mir_fallback_synthetic_id != 0) {
+                    std::fprintf(stderr, "[test_lan_mesh] FAIL: Phase 19 native local v5 MIR did not supersede peer fallback\n");
+                    return 1;
+                }
+            }
+
+            ui_fb.stop_background_workers();
+        }
+
+        // Bring node_b & node_a back up cleanly for Section 7/8 reconnect & unpair checks
+        if (!node_b.set_enabled(true, &start_err)) {
+            std::fprintf(stderr, "[test_lan_mesh] FAIL: Node B restart after Phase 19 check failed\n");
+            return 1;
+        }
+        db_a.update_network_peer_seen(hello_b.peer_uuid, "Bob-Win7Box", "127.0.0.1",
+                                      node_b.bound_https_port(), 1, static_cast<int>(db_b.count_shared_local_tracks()));
+        if (!node_a.init(&db_a, 0, kTestDiscPort, false)) {
+            std::fprintf(stderr, "[test_lan_mesh] FAIL: Node A re-init after Phase 19 check failed\n");
+            return 1;
+        }
+        std::printf("  [OK] Phase 19 AutoDJ Strict audio_hash Dynamic Peer MIR Fallback (Online/Offline/Muted/Overrides/v4->v5)\n");
+    }
+
+    // -------------------------------------------------------------------------
     // 7. Offline Transition, Silent Restart Reconnection & Mutual Unpair Cleanup
     // -------------------------------------------------------------------------
     node_b.set_enabled(false);

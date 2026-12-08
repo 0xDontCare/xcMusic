@@ -65,7 +65,8 @@ void AutoDjPlanner::apply_async_plan_result(const TransitionPlanResult& plan,
 }
 
 void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
-                                          const std::vector<uint64_t>* filter_track_ids) {
+                                          const std::vector<uint64_t>* filter_track_ids,
+                                          const std::unordered_map<uint64_t, uint64_t>* peer_mir_fallback_map) {
     // Strictly respect subset filter: an empty filter vector yields an empty pool and NEVER
     // falls back silently to the entire library.
     std::unordered_set<uint64_t> allowed_ids;
@@ -109,6 +110,59 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
         }
     }
 
+    // Lazy strict audio_hash fallback index across unmuted paired peers (used if caller did not pass
+    // an explicit peer_mir_fallback_map or if a local track needs peer MIR fallback).
+    bool auto_fallback_index_loaded = false;
+    std::unordered_map<uint64_t, uint64_t> auto_fallback_syn_by_audio_hash;
+    std::unordered_map<uint64_t, MirTrackAnalysis> borrowed_mir_cache;
+
+    auto ensure_auto_fallback_index = [&]() {
+        if (auto_fallback_index_loaded) return;
+        auto_fallback_index_loaded = true;
+        std::unordered_set<std::string> muted_peers;
+        for (const auto& p : db.list_network_peers()) {
+            if (p.muted) muted_peers.insert(p.peer_uuid);
+        }
+        struct BestMeta {
+            uint64_t    syn_id      = 0;
+            int         mir_version = 0;
+            std::string peer_uuid;
+            uint64_t    rem_tid     = 0;
+        };
+        std::unordered_map<uint64_t, BestMeta> best_by_hash;
+        for (const auto& rt : db.load_remote_tracks()) {
+            if (rt.audio_hash == 0 || rt.synthetic_track_id == 0) continue;
+            if (muted_peers.count(rt.peer_uuid) > 0) continue;
+            if (rt.mir_status != 1 || rt.mir_version < kMinPlayableMirVersion || rt.num_beats == 0) continue;
+            auto bit = best_by_hash.find(rt.audio_hash);
+            if (bit == best_by_hash.end() ||
+                rt.mir_version > bit->second.mir_version ||
+                (rt.mir_version == bit->second.mir_version &&
+                 (rt.peer_uuid < bit->second.peer_uuid ||
+                  (rt.peer_uuid == bit->second.peer_uuid && rt.remote_track_id < bit->second.rem_tid)))) {
+                best_by_hash[rt.audio_hash] = BestMeta{rt.synthetic_track_id, rt.mir_version, rt.peer_uuid, rt.remote_track_id};
+            }
+        }
+        auto_fallback_syn_by_audio_hash.reserve(best_by_hash.size());
+        for (const auto& kv : best_by_hash) {
+            auto_fallback_syn_by_audio_hash.emplace(kv.first, kv.second.syn_id);
+        }
+    };
+
+    auto load_borrowed_peer_mir = [&](uint64_t syn_id) -> const MirTrackAnalysis* {
+        if (syn_id == 0) return nullptr;
+        auto cit = borrowed_mir_cache.find(syn_id);
+        if (cit != borrowed_mir_cache.end()) {
+            return &cit->second;
+        }
+        MirTrackAnalysis loaded{};
+        if (!db.load_mir_analysis(syn_id, loaded)) {
+            return nullptr;
+        }
+        auto [ins_it, ok] = borrowed_mir_cache.emplace(syn_id, std::move(loaded));
+        return &ins_it->second;
+    };
+
     std::vector<PlannerTrackNode> built;
     built.reserve(has_filter ? allowed_ids.size() : mir_map.size());
 
@@ -119,13 +173,48 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
         }
 
         // Strictly require completed playable MIR analysis with real extracted cues
-        // (v4 remains playable with T1-T4 + T6-T8; v5 unlocks T5, T9, T10)
+        // (v4 remains playable with T1-T4 + T6-T8; v5 unlocks T5, T9, T10).
+        // Phase 19: If local MIR is missing/unplayable (or legacy v4), dynamically fall back
+        // to synced peer MIR matched strictly by audio_hash without duplicating DB blobs.
         auto it = mir_map.find(r.track_id);
-        if (it == mir_map.end()) continue;
-        MirTrackAnalysis& mir = it->second;
-        if (mir.status != 1 || mir.mir_version < kMinPlayableMirVersion || mir.cues.empty()) {
+        const bool local_playable = (it != mir_map.end() &&
+                                     it->second.status == 1 &&
+                                     it->second.mir_version >= kMinPlayableMirVersion &&
+                                     !it->second.cues.empty());
+        const bool local_fresh    = local_playable && (it->second.mir_version >= kCurrentMirVersion);
+
+        const MirTrackAnalysis* borrowed_mir = nullptr;
+        if (!local_fresh) {
+            uint64_t fallback_syn_id = 0;
+            if (peer_mir_fallback_map != nullptr) {
+                auto fit = peer_mir_fallback_map->find(r.track_id);
+                if (fit != peer_mir_fallback_map->end()) {
+                    fallback_syn_id = fit->second;
+                }
+            } else if (r.audio_hash != 0) {
+                ensure_auto_fallback_index();
+                auto ait = auto_fallback_syn_by_audio_hash.find(r.audio_hash);
+                if (ait != auto_fallback_syn_by_audio_hash.end()) {
+                    fallback_syn_id = ait->second;
+                }
+            }
+            if (fallback_syn_id != 0) {
+                const MirTrackAnalysis* cand = load_borrowed_peer_mir(fallback_syn_id);
+                if (cand && cand->status == 1 &&
+                    cand->mir_version >= kMinPlayableMirVersion &&
+                    !cand->cues.empty() &&
+                    (!local_playable || cand->mir_version > it->second.mir_version)) {
+                    borrowed_mir = cand;
+                }
+            }
+        }
+
+        if (!local_playable && borrowed_mir == nullptr) {
+            if (it != mir_map.end()) mir_map.erase(it);
             continue;
         }
+
+        const MirTrackAnalysis& mir_ref = (borrowed_mir != nullptr) ? *borrowed_mir : it->second;
 
         PlannerTrackNode node;
         node.track_id           = r.track_id;
@@ -137,23 +226,33 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
         node.album_hash         = r.album_hash;
         node.duration_sec       = r.duration_sec;
 
-        // Authoritative BPM precedence: populated tag_bpm (file tag or DB override) overrides MIR nominal_bpm
-        const float mir_bpm     = mir.nominal_bpm;
+        // Authoritative BPM & Key precedence: local tag/override always takes priority over local or borrowed MIR
+        const float mir_bpm     = mir_ref.nominal_bpm;
         const float eff_bpm     = (r.tag_bpm > 0.0f) ? r.tag_bpm : mir_bpm;
         node.nominal_bpm        = eff_bpm;
         node.global_camelot_key = ((r.override_mask & OVR_CAMELOT_KEY) != 0u)
                                       ? (r.camelot_key % 24)
-                                      : (mir.camelot_key % 24);
-        node.global_energy      = mir.global_energy;
-        node.vocal_activity     = mir.vocal_activity;
-        node.arousal            = std::clamp(mir.arousal, 0.0f, 1.0f);
-        node.valence            = std::clamp(mir.valence, 0.0f, 1.0f);
-        node.mir_status         = mir.status;
-        node.mir_version        = mir.mir_version;
-        node.beat_timestamps    = std::move(mir.beat_timestamps);
-        node.is_downbeat        = std::move(mir.is_downbeat);
-        node.waveform_rgb       = std::move(mir.waveform_rgb);
-        node.cues               = std::move(mir.cues);
+                                      : ((r.tag_camelot_key >= 0 && r.tag_camelot_key < 24)
+                                             ? static_cast<uint8_t>(r.tag_camelot_key)
+                                             : (mir_ref.camelot_key % 24));
+        node.global_energy      = mir_ref.global_energy;
+        node.vocal_activity     = mir_ref.vocal_activity;
+        node.arousal            = std::clamp(mir_ref.arousal, 0.0f, 1.0f);
+        node.valence            = std::clamp(mir_ref.valence, 0.0f, 1.0f);
+        node.mir_status         = mir_ref.status;
+        node.mir_version        = mir_ref.mir_version;
+        if (borrowed_mir != nullptr) {
+            // Copy from shared borrowed cache so multiple local files with the same audio_hash can reuse it
+            node.beat_timestamps = mir_ref.beat_timestamps;
+            node.is_downbeat     = mir_ref.is_downbeat;
+            node.waveform_rgb    = mir_ref.waveform_rgb;
+            node.cues            = mir_ref.cues;
+        } else {
+            node.beat_timestamps = std::move(it->second.beat_timestamps);
+            node.is_downbeat     = std::move(it->second.is_downbeat);
+            node.waveform_rgb    = std::move(it->second.waveform_rgb);
+            node.cues            = std::move(it->second.cues);
+        }
 
         // If authoritative tag_bpm diverges significantly (>3%) from the cached MIR beat grid,
         // anchor a clean studio beat grid at eff_bpm from the first downbeat so PLL/RubberBand stays locked.
@@ -179,7 +278,9 @@ void AutoDjPlanner::rebuild_graph_from_db(DatabaseManager& db,
         }
 
         built.push_back(std::move(node));
-        mir_map.erase(it);
+        if (it != mir_map.end()) {
+            mir_map.erase(it);
+        }
     }
 
     if (!mir_map.empty()) {

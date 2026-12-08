@@ -305,6 +305,51 @@ void AppWindow::restore_from_tray() {
     backend_set_window_visible(true);
 }
 
+void AppWindow::enqueue_launch_paths(const std::vector<std::string>& paths) {
+    if (paths.empty()) return;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    bool played_first = false;
+    for (const std::string& p : paths) {
+        if (p.empty()) continue;
+        const fs::path fp = fs_from_utf8(p);
+        if (fs::is_directory(fp, ec)) {
+            const size_t before_sz = state_.queue_track_indices.size();
+            if (state_.add_directory_to_queue(p) > 0 && !played_first) {
+                state_.queue_jump_to(static_cast<int>(before_sz));
+                played_first = true;
+            }
+        } else if (fs::is_regular_file(fp, ec)) {
+            if (state_.enqueue_external_file(p, !played_first) >= 0) {
+                played_first = true;
+            }
+        }
+    }
+}
+
+void AppWindow::process_single_instance_ipc() {
+    if (!single_instance_) return;
+    auto messages = single_instance_->poll_messages();
+    if (messages.empty()) return;
+
+    bool should_activate = false;
+    std::vector<std::string> combined_paths;
+    for (auto& m : messages) {
+        if (m.activate_window) {
+            should_activate = true;
+        }
+        for (auto& p : m.launch_paths) {
+            combined_paths.push_back(std::move(p));
+        }
+    }
+    if (!combined_paths.empty()) {
+        enqueue_launch_paths(combined_paths);
+    }
+    if (should_activate) {
+        restore_from_tray();
+    }
+}
+
 void AppWindow::process_mpris_and_tray() {
     if (!mpris_) return;
 

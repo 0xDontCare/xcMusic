@@ -434,18 +434,20 @@ void AppWindow::render_search_help_modal(const ThemePalette& pal) {
     ImGui::TextUnformatted(
         "Free-Text Mode (no leading '?'): matches substrings (case-insensitive) across Title, Artist, "
         "Album, Genre, Album Artist, Composer, Publisher, Comment, and Filename.\n"
-        "Structured Query Mode (starts with '?'): evaluates one or more clauses left-to-right (logical AND) "
-        "separated by '&'. Wrap text values with spaces or '&' in quotes (\"...\" or '...') and escape literal "
-        "quotes with \\\". Field names ignore case, spaces, hyphens, and underscores.\n"
-        "Relational Numeric Operators (=, <, <=, >, >=): all numerical fields accept both direct operator syntax "
-        "(?year<2017, ?bpm>=124) and operator-after-equals syntax (?year=<2017, ?bpm=>=124) with optional quotes. "
-        "Unset/missing metadata values (0 for year/track/disc/bpm/bitrate/samplerate/size/length or absent ReplayGain) "
-        "are automatically excluded from < / <= comparisons.");
+        "Structured Query Mode (starts with '?'): evaluates one or more attribute clauses left-to-right "
+        "(logical AND) separated by '&'. Field names ignore case, spaces, hyphens, and underscores.\n"
+        "Attribute-Scoped OR ('|'): chain multiple values or numeric comparisons under ONE attribute using '|' "
+        "(e.g. ?artist=\"Daft Punk\"|\"Kavinsky\", ?year=2001|2005, ?year<1990|>=2020). Cross-attribute OR "
+        "expressions such as ?artist=\"Daft Punk\"|year>=2001 are disallowed and match 0 tracks. Wrap values "
+        "containing spaces, '&', '|', '=', '<', or '>' in quotes (\"...\" or '...') and escape literal quotes with \\\".\n"
+        "Relational Numeric Operators (=, <, <=, >, >=): all numeric fields accept direct (?year<2017, ?bpm>=124) "
+        "and operator-after-equals (?year=<2017, ?bpm=>=124) forms. Unset/missing metadata values (0 or absent "
+        "ReplayGain) are automatically excluded from < / <= comparisons.");
     ImGui::PopTextWrapPos();
 
     ImGui::Spacing();
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
-                       "Examples:  ?year=>=2010&year=<2020&bpm>=120&bpm<=132   |   ?rating>=4&length>3:30   |   ?size>=20MB&samplerate>=48kHz");
+                       "Examples:  ?artist=\"Daft Punk\"|\"Kavinsky\"&mir=true   |   ?year<1990|>=2020&bpm>=120   |   ?mir=false|stale");
     ImGui::Spacing();
 
     static const struct {
@@ -453,21 +455,22 @@ void AppWindow::render_search_help_modal(const ThemePalette& pal) {
         const char* description;
         const char* example;
     } kQueryKeywords[] = {
-        {"artist",                        "Exact track artist name (case-insensitive)",                                      "?artist=\"Daft Punk\""},
+        {"artist",                        "Exact track artist name (case-insensitive; supports '|' OR)",                     "?artist=\"Daft Punk\"|\"Kavinsky\""},
         {"album",                         "Exact album title (case-insensitive)",                                            "?album=\"Discovery\""},
         {"title",                         "Exact track title (case-insensitive)",                                            "?title=\"Aerodynamic\""},
-        {"genre",                         "Exact genre tag (case-insensitive)",                                              "?genre=\"Electronic\""},
+        {"genre",                         "Exact genre tag (case-insensitive)",                                              "?genre=\"Electronic\"|\"Synthwave\""},
         {"albumartist",                   "Exact album artist tag (also accepts album_artist / album-artist)",               "?albumartist=\"Various Artists\""},
         {"composer",                      "Exact composer credit (case-insensitive)",                                        "?composer=\"Thomas Bangalter\""},
         {"publisher / label",             "Exact record label or publisher tag",                                             "?publisher=\"Virgin Records\""},
         {"comment",                       "Exact comment field text (case-insensitive)",                                     "?comment=\"Club Edit\""},
-        {"key / camelot / initialkey",    "Camelot code (1A-12B) or musical key (Am, C, F#m, Bb maj)",                       "?key=\"8A\" or ?key=\"Am\""},
-        {"type / codec",                  "Exact audio codec / format name (FLAC, MP3, Ogg Vorbis, Opus, WAV)",              "?type=\"FLAC\""},
-        {"ext / extension",               "Exact file extension (leading dot optional)",                                     "?ext=\"flac\" or ?ext=\".mp3\""},
+        {"key / camelot / initialkey",    "Camelot code (1A-12B) or musical key (Am, C, F#m, Bb maj)",                       "?key=\"8A\"|\"9A\" or ?key=\"Am\""},
+        {"type / codec",                  "Exact audio codec / format name (FLAC, MP3, Ogg Vorbis, Opus, WAV)",              "?type=\"FLAC\"|\"Opus\""},
+        {"ext / extension",               "Exact file extension (leading dot optional)",                                     "?ext=\"flac\"|\"opus\""},
         {"filename",                      "Exact filename including extension",                                              "?filename=\"01_Track.flac\""},
         {"filepath / path",               "Exact full canonical file path on disk",                                          "?path=\"/music/track.flac\""},
-        {"source / location",             "Availability source: Local, Both, or Peer(s) / LAN",                              "?source=\"Both\" or ?source=\"LAN\""},
-        {"year / date  [=, <, <=, >, >=]","Release year (unset year=0 excluded from < / <=)",                                "?year=<2017 or ?year>=2010"},
+        {"source / location",             "Availability source: Local, Both, or Peer(s) / LAN",                              "?source=\"Local\"|\"Both\""},
+        {"mir / hasmir / mirstatus",      "AutoDJ MIR state: true/false (yes/no/1/0), v5, v4/stale, failed, local, peer",    "?mir=true or ?mir=false|stale"},
+        {"year / date  [=, <, <=, >, >=]","Release year (unset year=0 excluded; supports '|' values/ranges)",                "?year<1990|>=2020 or ?year=2001|2005"},
         {"track / tracknum / tracknumber","Track number on disc (supports =, <, <=, >, >=)",                                 "?track<=3 or ?track=2"},
         {"disc / discnum / discnumber",   "Disc number (supports =, <, <=, >, >=)",                                          "?disc>=2 or ?disc=1"},
         {"rating  [=, <, <=, >, >=]",     "Star rating 0..5 (0 = unrated)",                                                  "?rating>=4 or ?rating=>3"},
@@ -1003,8 +1006,23 @@ void AppWindow::render_metadata_editor_modal(const ThemePalette& pal) {
                     ImGui::Text("Played:       %d time(s) (Last: %s)",
                                 single_trk->play_count,
                                 UiState::format_timestamp(single_trk->last_played_at).c_str());
+                    std::string mir_state_str =
+                        (single_trk->mir_status == 1) ? "DONE"
+                                                      : (single_trk->mir_status == 2 ? "FAILED" : "PENDING");
+                    if (single_trk->mir_status == 1 && single_trk->mir_version > 0) {
+                        mir_state_str += " (v" + std::to_string(single_trk->mir_version);
+                        if (single_trk->mir_fallback_synthetic_id != 0) {
+                            mir_state_str += ", Peer Fallback";
+                            if (!single_trk->mir_fallback_peer_name.empty()) {
+                                mir_state_str += ": " + single_trk->mir_fallback_peer_name;
+                            }
+                        } else if (single_trk->mir_origin == TrackMirOrigin::Peer) {
+                            mir_state_str += ", Peer";
+                        }
+                        mir_state_str += ")";
+                    }
                     ImGui::Text("AutoDJ MIR:   %s | MIR BPM: %.1f | Key: %s | Beats: %u",
-                                single_trk->mir_status == 1 ? "DONE" : (single_trk->mir_status == 2 ? "FAILED" : "PENDING"),
+                                mir_state_str.c_str(),
                                 single_trk->mir_bpm,
                                 UiState::camelot_key_name(single_trk->camelot_key),
                                 single_trk->num_beats);

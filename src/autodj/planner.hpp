@@ -159,9 +159,13 @@ public:
      * - Strictly excludes tracks lacking completed playable MIR analysis
      *   (status == 1 && mir_version >= kMinPlayableMirVersion && !cues.empty()).
      *   Legacy v4 tracks remain playable with T1-T4 + T6-T8; v5 tracks unlock T5/T9/T10.
+     * - Supports dynamic strict audio_hash Peer MIR Fallback for local tracks via optional
+     *   peer_mir_fallback_map (local_track_id -> remote synthetic_track_id) or automatic
+     *   unmuted-peer audio_hash lookup in remote_autodj_*.
      */
     void rebuild_graph_from_db(DatabaseManager& db,
-                               const std::vector<uint64_t>* filter_track_ids = nullptr);
+                               const std::vector<uint64_t>* filter_track_ids = nullptr,
+                               const std::unordered_map<uint64_t, uint64_t>* peer_mir_fallback_map = nullptr);
 
     /**
      * Loads the in-memory track graph directly from a vector of PlannerTrackNode descriptors

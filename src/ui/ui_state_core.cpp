@@ -222,6 +222,7 @@ UiTrack db_record_to_ui_track(const DbTrackRecord& r, bool in_lib) {
     t.has_track_gain  = r.has_track_gain;
     t.track_gain_db   = r.track_gain_db;
     t.tag_bpm         = r.tag_bpm;
+    t.tag_camelot_key = r.tag_camelot_key;
     t.mir_bpm         = r.mir_bpm;
     t.bpm             = (r.tag_bpm > 0.0f) ? r.tag_bpm : r.nominal_bpm;
     t.camelot_key     = r.camelot_key;
@@ -233,6 +234,11 @@ UiTrack db_record_to_ui_track(const DbTrackRecord& r, bool in_lib) {
     t.mir_version     = r.mir_version;
     t.num_beats       = r.num_beats;
     t.override_mask   = r.override_mask;
+    t.mir_origin      = (r.mir_status == 1 && r.mir_version >= kMinPlayableMirVersion)
+                            ? TrackMirOrigin::Local
+                            : TrackMirOrigin::None;
+    t.mir_fallback_synthetic_id = 0;
+    t.mir_fallback_peer_name.clear();
     t.source_kind     = TrackSourceKind::LocalOnly;
     t.audio_hash      = r.audio_hash;
     t.recording_key   = r.recording_key;
@@ -306,6 +312,11 @@ UiTrack remote_record_to_ui_track(const DbRemoteTrackRecord& r,
     t.mir_version     = r.mir_version;
     t.num_beats       = r.num_beats;
     t.override_mask   = 0;
+    t.mir_origin      = (r.mir_status == 1 && r.mir_version >= kMinPlayableMirVersion)
+                            ? TrackMirOrigin::Peer
+                            : TrackMirOrigin::None;
+    t.mir_fallback_synthetic_id = 0;
+    t.mir_fallback_peer_name.clear();
     t.audio_hash      = r.audio_hash;
     t.recording_key   = r.recording_key;
 
@@ -899,13 +910,16 @@ void UiState::reload_from_database() {
         peer_map.emplace(ps.peer_uuid, std::move(ps));
     }
     for (const auto& dbp : db_manager->list_network_peers()) {
-        if (peer_map.find(dbp.peer_uuid) == peer_map.end()) {
+        auto pit = peer_map.find(dbp.peer_uuid);
+        if (pit == peer_map.end()) {
             net::PairedPeerStatus ps;
             ps.peer_uuid    = dbp.peer_uuid;
             ps.display_name = dbp.display_name;
             ps.muted        = dbp.muted;
             ps.online       = false;
             peer_map.emplace(dbp.peer_uuid, std::move(ps));
+        } else {
+            pit->second.muted = dbp.muted;
         }
     }
 
@@ -932,6 +946,34 @@ void UiState::reload_from_database() {
     }
 
     // Partition remote tracks into online-unmuted vs offline/muted (strictly excluded from Local Media!)
+    // Also index strict audio_hash peer MIR fallbacks across unmuted peers (preferring higher MIR version,
+    // then online peers, while remaining usable from cached synced peer MIR offline for local tracks).
+    struct PeerMirFallbackCand {
+        uint64_t    synthetic_track_id = 0;
+        std::string peer_uuid;
+        std::string peer_name;
+        uint64_t    remote_track_id    = 0;
+        bool        online             = false;
+        float       reliability        = 0.0f;
+        int         mir_status         = 0;
+        int         mir_version        = 0;
+        float       mir_bpm            = 0.0f;
+        uint8_t     camelot_key        = 7;
+        float       global_energy      = 0.70f;
+        float       vocal_activity     = 0.25f;
+        float       arousal            = 0.50f;
+        float       valence            = 0.50f;
+        uint32_t    num_beats          = 0;
+    };
+    auto peer_mir_better = [](const PeerMirFallbackCand& a, const PeerMirFallbackCand& b) {
+        if (a.mir_version != b.mir_version) return a.mir_version > b.mir_version;
+        if (a.online != b.online) return a.online > b.online;
+        if (std::fabs(a.reliability - b.reliability) > 0.02f) return a.reliability > b.reliability;
+        if (a.peer_uuid != b.peer_uuid) return a.peer_uuid < b.peer_uuid;
+        return a.remote_track_id < b.remote_track_id;
+    };
+    std::unordered_map<uint64_t, PeerMirFallbackCand> best_peer_mir_by_audio_hash;
+
     struct OnlineRemoteCandidate {
         DbRemoteTrackRecord rec;
         std::string         peer_name;
@@ -944,10 +986,37 @@ void UiState::reload_from_database() {
     for (auto& rt : rem_tracks) {
         if (rt.synthetic_track_id == 0 || rt.peer_uuid.empty()) continue;
         auto pit = peer_map.find(rt.peer_uuid);
-        const bool is_online = (pit != peer_map.end()) && pit->second.online && !pit->second.muted;
+        const bool is_muted  = (pit != peer_map.end()) && pit->second.muted;
+        const bool is_online = (pit != peer_map.end()) && pit->second.online && !is_muted;
         const std::string pname = (pit != peer_map.end() && !pit->second.display_name.empty())
                                       ? pit->second.display_name
                                       : rt.peer_uuid;
+        const float rel_score = (pit != peer_map.end()) ? pit->second.reliability_score : 0.0f;
+
+        if (!is_muted && rt.audio_hash != 0 &&
+            rt.mir_status == 1 && rt.mir_version >= kMinPlayableMirVersion && rt.num_beats > 0) {
+            PeerMirFallbackCand mc;
+            mc.synthetic_track_id = rt.synthetic_track_id;
+            mc.peer_uuid          = rt.peer_uuid;
+            mc.peer_name          = pname;
+            mc.remote_track_id    = rt.remote_track_id;
+            mc.online             = is_online;
+            mc.reliability        = rel_score;
+            mc.mir_status         = rt.mir_status;
+            mc.mir_version        = rt.mir_version;
+            mc.mir_bpm            = (rt.mir_bpm > 1.0f) ? rt.mir_bpm : rt.nominal_bpm;
+            mc.camelot_key        = rt.camelot_key;
+            mc.global_energy      = rt.global_energy;
+            mc.vocal_activity     = rt.vocal_activity;
+            mc.arousal            = rt.arousal;
+            mc.valence            = rt.valence;
+            mc.num_beats          = rt.num_beats;
+            auto mit = best_peer_mir_by_audio_hash.find(rt.audio_hash);
+            if (mit == best_peer_mir_by_audio_hash.end() || peer_mir_better(mc, mit->second)) {
+                best_peer_mir_by_audio_hash[rt.audio_hash] = std::move(mc);
+            }
+        }
+
         if (is_online) {
             OnlineRemoteCandidate cand;
             cand.rec         = std::move(rt);
@@ -957,6 +1026,44 @@ void UiState::reload_from_database() {
             online_remote.push_back(std::move(cand));
         } else {
             offline_remote_by_syn.emplace(rt.synthetic_track_id, std::make_pair(std::move(rt), pname));
+        }
+    }
+
+    // Apply strict audio_hash dynamic Peer MIR Fallback to local library tracks lacking playable local MIR
+    // (or carrying legacy v4 local MIR when a matched peer offers newer v5 MIR), honoring local tags/overrides.
+    if (!best_peer_mir_by_audio_hash.empty()) {
+        for (auto& lt : all_tracks) {
+            if (!lt.in_library || lt.track_id == 0 || lt.is_remote_only() || lt.audio_hash == 0) {
+                continue;
+            }
+            auto mit = best_peer_mir_by_audio_hash.find(lt.audio_hash);
+            if (mit == best_peer_mir_by_audio_hash.end()) {
+                continue;
+            }
+            const PeerMirFallbackCand& mc = mit->second;
+            const bool local_playable = (lt.mir_status == 1 && lt.mir_version >= kMinPlayableMirVersion);
+            if (local_playable && lt.mir_version >= mc.mir_version) {
+                continue;
+            }
+            lt.mir_status                = mc.mir_status;
+            lt.mir_version               = mc.mir_version;
+            lt.mir_bpm                   = mc.mir_bpm;
+            lt.bpm                       = (lt.tag_bpm > 0.0f) ? lt.tag_bpm : mc.mir_bpm;
+            if ((lt.override_mask & OVR_CAMELOT_KEY) == 0u) {
+                if (lt.tag_camelot_key >= 0 && lt.tag_camelot_key < 24) {
+                    lt.camelot_key = static_cast<uint8_t>(lt.tag_camelot_key);
+                } else {
+                    lt.camelot_key = mc.camelot_key;
+                }
+            }
+            lt.global_energy             = mc.global_energy;
+            lt.vocal_activity            = mc.vocal_activity;
+            lt.arousal                   = mc.arousal;
+            lt.valence                   = mc.valence;
+            lt.num_beats                 = mc.num_beats;
+            lt.mir_origin                = TrackMirOrigin::Peer;
+            lt.mir_fallback_synthetic_id = mc.synthetic_track_id;
+            lt.mir_fallback_peer_name    = mc.peer_name;
         }
     }
 

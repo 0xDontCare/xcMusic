@@ -168,6 +168,9 @@ void AppWindow::backend_set_window_visible(bool visible) {
     if (!backend_ || !backend_->window) return;
     if (visible) {
         SDL_ShowWindow(backend_->window);
+        if (SDL_GetWindowFlags(backend_->window) & SDL_WINDOW_MINIMIZED) {
+            SDL_RestoreWindow(backend_->window);
+        }
         SDL_RaiseWindow(backend_->window);
     } else {
         SDL_HideWindow(backend_->window);
@@ -433,6 +436,7 @@ int AppWindow::backend_run_loop() {
         drain_pending_dialogs();
         state_.tick(dt_sec);
         process_mpris_and_tray();
+        process_single_instance_ipc();
 
         if (ui_visible && backend_ && backend_->window) {
             sync_gpu_textures_and_hibernation();

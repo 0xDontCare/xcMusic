@@ -978,6 +978,163 @@ int run_suite_db_library() {
     }
     std::printf("  [OK] Phase 15 Relational Numeric Search Engine (=, <, <=, >, >=, 12 numeric fields, units, unset exclusion)\n");
 
+    // 8b. Phase 19 (v1.2.0): Attribute-Scoped OR ('|'), Cross-Attribute Rejection & ?mir Filter
+    {
+        xcm::UiTrack t_daft{};
+        t_daft.track_id    = 101;
+        t_daft.in_library  = true;
+        t_daft.title       = "Rock | Roll";
+        t_daft.artist      = "Daft Punk";
+        t_daft.album       = "Discovery";
+        t_daft.genre       = "Electronic";
+        t_daft.codec_type  = "FLAC";
+        t_daft.year        = 2001;
+        t_daft.bpm         = 123.0f;
+        t_daft.camelot_key = 7; // 8A (Am)
+        t_daft.mir_status  = 1;
+        t_daft.mir_version = xcm::kCurrentMirVersion; // v5
+        t_daft.mir_origin  = xcm::TrackMirOrigin::Local;
+        t_daft.source_kind = xcm::TrackSourceKind::LocalOnly;
+
+        xcm::UiTrack t_kav{};
+        t_kav.track_id    = 102;
+        t_kav.in_library  = true;
+        t_kav.title       = "A=B";
+        t_kav.artist      = "Kavinsky";
+        t_kav.album       = "OutRun";
+        t_kav.genre       = "Synthwave";
+        t_kav.codec_type  = "Opus";
+        t_kav.year        = 2022;
+        t_kav.bpm         = 118.0f;
+        t_kav.camelot_key = 8; // 9A
+        t_kav.mir_status  = 1;
+        t_kav.mir_version = xcm::kMinPlayableMirVersion; // legacy v4
+        t_kav.mir_origin  = xcm::TrackMirOrigin::Local;
+        t_kav.source_kind = xcm::TrackSourceKind::Both;
+
+        xcm::UiTrack t_peer_fb{};
+        t_peer_fb.track_id                  = 103;
+        t_peer_fb.in_library                = true;
+        t_peer_fb.title                     = "Borrowed Grid";
+        t_peer_fb.artist                    = "Justice";
+        t_peer_fb.album                     = "Cross";
+        t_peer_fb.genre                     = "";
+        t_peer_fb.codec_type                = "MP3";
+        t_peer_fb.year                      = 1988;
+        t_peer_fb.bpm                       = 130.0f;
+        t_peer_fb.mir_status                = 1;
+        t_peer_fb.mir_version               = xcm::kCurrentMirVersion;
+        t_peer_fb.mir_origin                = xcm::TrackMirOrigin::Peer;
+        t_peer_fb.mir_fallback_synthetic_id = 9001;
+        t_peer_fb.source_kind               = xcm::TrackSourceKind::LocalOnly;
+
+        xcm::UiTrack t_no_mir{};
+        t_no_mir.track_id    = 104;
+        t_no_mir.in_library  = true;
+        t_no_mir.title       = "Unanalyzed Sketch";
+        t_no_mir.artist      = "Other Artist";
+        t_no_mir.year        = 0;
+        t_no_mir.bpm         = 0.0f;
+        t_no_mir.mir_status  = 0;
+        t_no_mir.mir_version = 0;
+        t_no_mir.mir_origin  = xcm::TrackMirOrigin::None;
+
+        xcm::UiTrack t_failed_mir{};
+        t_failed_mir.track_id    = 105;
+        t_failed_mir.in_library  = true;
+        t_failed_mir.title       = "Corrupt Beat";
+        t_failed_mir.artist      = "Other Artist";
+        t_failed_mir.mir_status  = 2;
+        t_failed_mir.mir_version = xcm::kCurrentMirVersion;
+        t_failed_mir.mir_origin  = xcm::TrackMirOrigin::None;
+
+        auto m = [](const xcm::UiTrack& trk, const char* q) {
+            return xcm::UiState::matches_search_query(trk, q);
+        };
+
+        // 1. Attribute-scoped OR on text fields (quoted, unquoted, spaces around '|', literal '|' & '=' inside quotes)
+        if (!m(t_daft, "?artist=\"Daft Punk\"|\"Kavinsky\"") ||
+            !m(t_kav,  "?artist=\"Daft Punk\"|\"Kavinsky\"") ||
+            m(t_peer_fb, "?artist=\"Daft Punk\"|\"Kavinsky\"") ||
+            !m(t_daft, "?artist=\"Daft Punk\" | \"Kavinsky\"") ||
+            !m(t_kav,  "?codec=FLAC|Opus") ||
+            !m(t_daft, "?codec=FLAC|Opus") ||
+            m(t_peer_fb, "?codec=FLAC|Opus") ||
+            !m(t_daft, "?title=\"Rock | Roll\"|\"A=B\"") ||
+            !m(t_kav,  "?title=\"Rock | Roll\"|\"A=B\"") ||
+            !m(t_peer_fb, "?genre=\"\"|\"Electronic\"") ||
+            !m(t_daft,    "?genre=\"\"|\"Electronic\"") ||
+            m(t_kav,      "?genre=\"\"|\"Electronic\"") ||
+            !m(t_daft, "?key=\"8A\"|\"9A\"") ||
+            !m(t_kav,  "?key=\"8A\"|\"9A\"")) {
+            std::fprintf(stderr, "[FAIL] Phase 19 attribute-scoped text OR ('|') matching failed.\n");
+            return 1;
+        }
+
+        // 2. Attribute-scoped OR on numeric fields (exact alternatives + per-branch relational ranges + unset exclusion)
+        if (!m(t_daft, "?year=2001|2022") ||
+            !m(t_kav,  "?year=2001|2022") ||
+            m(t_peer_fb, "?year=2001|2022") ||
+            !m(t_peer_fb, "?year<1990|>=2020") ||
+            !m(t_kav,     "?year<1990|>=2020") ||
+            m(t_daft,     "?year<1990|>=2020") ||
+            m(t_no_mir,   "?year<1990|>=2020") ||
+            !m(t_peer_fb, "?year=<1990|=>=2020") ||
+            !m(t_kav,     "?year=\"<1990\"|\">=2020\"") ||
+            !m(t_kav,     "?bpm<120|>=128") ||
+            !m(t_peer_fb, "?bpm<120|>=128") ||
+            m(t_daft,     "?bpm<120|>=128") ||
+            m(t_no_mir,   "?bpm<120|>=128")) {
+            std::fprintf(stderr, "[FAIL] Phase 19 attribute-scoped numeric OR ('|') matching failed.\n");
+            return 1;
+        }
+
+        // 3. Combined '&' + '|' across multiple attributes
+        if (!m(t_daft, "?artist=\"Daft Punk\"|\"Kavinsky\"&year>=2001&codec=FLAC|Opus") ||
+            !m(t_kav,  "?artist=\"Daft Punk\"|\"Kavinsky\"&year>=2001&codec=FLAC|Opus") ||
+            m(t_peer_fb, "?artist=\"Daft Punk\"|\"Kavinsky\"&year>=2001&codec=FLAC|Opus")) {
+            std::fprintf(stderr, "[FAIL] Phase 19 combined '&' and '|' query failed.\n");
+            return 1;
+        }
+
+        // 4. Strict invalidation of cross-attribute OR and malformed pipe clauses (must match 0 tracks!)
+        const char* kInvalidQueries[] = {
+            "?artist=\"Daft Punk\"|year>=2001",
+            "?artist=Daft Punk|year>=2001",
+            "?artist=\"Daft Punk\"|album=\"Discovery\"",
+            "?artist=\"Daft Punk\"|?year>=2001",
+            "?year>=2001|artist=\"Daft Punk\"",
+            "?artist=\"Daft Punk\"|>=2001",
+            "?artist=\"Daft Punk\"|",
+            "?artist=|\"Kavinsky\"",
+            "?artist=\"Daft Punk\"||\"Kavinsky\"",
+            "?artist|album=\"Daft Punk\""
+        };
+        for (const char* iq : kInvalidQueries) {
+            if (m(t_daft, iq) || m(t_kav, iq) || m(t_peer_fb, iq) || m(t_no_mir, iq)) {
+                std::fprintf(stderr, "[FAIL] Phase 19 invalid cross-attribute/malformed OR query matched unexpectedly: %s\n", iq);
+                return 1;
+            }
+        }
+
+        // 5. ?mir filter (true/false aliases + granular v5/v4/stale/failed/local/peer + '|' chaining)
+        if (!m(t_daft, "?mir=true") || !m(t_kav, "?MIR=yes") || !m(t_peer_fb, "?mir=1") ||
+            m(t_no_mir, "?mir=true") || m(t_failed_mir, "?mir=true") ||
+            !m(t_no_mir, "?mir=false") || !m(t_failed_mir, "?mir=no") || !m(t_no_mir, "?mir=0") ||
+            m(t_daft, "?mir=false") || m(t_peer_fb, "?mir=false") ||
+            !m(t_daft, "?mir=v5") || m(t_kav, "?mir=v5") || !m(t_peer_fb, "?mir=v5") ||
+            !m(t_kav, "?mir=v4") || !m(t_kav, "?mir=stale") || m(t_daft, "?mir=stale") ||
+            !m(t_failed_mir, "?mir=failed") || m(t_no_mir, "?mir=failed") || m(t_daft, "?mir=failed") ||
+            !m(t_daft, "?mir=local") || !m(t_kav, "?mir=local") || m(t_peer_fb, "?mir=local") ||
+            !m(t_peer_fb, "?mir=peer") || m(t_daft, "?mir=peer") || m(t_no_mir, "?mir=peer") ||
+            !m(t_no_mir, "?mir=false|stale") || !m(t_kav, "?mir=false|stale") || m(t_daft, "?mir=false|stale") ||
+            !m(t_peer_fb, "?source=\"Local\"&mir=peer") || m(t_daft, "?source=\"Local\"&mir=peer")) {
+            std::fprintf(stderr, "[FAIL] Phase 19 ?mir query filter checks failed.\n");
+            return 1;
+        }
+    }
+    std::printf("  [OK] Phase 19 Query Engine (Attribute-Scoped '|' OR, Cross-Attribute Rejection & ?mir Filter)\n");
+
     // 9. Track W: Cross-Platform UTF-8 <-> UTF-16 Multi-Script File I/O, TagLib, Decoder, Cover Art & M3U8
     {
         const fs::path uni_dir = tmp_dir / xcm::fs_from_utf8("Unicode_Čudna_Кино_夜の曲_밤편지");

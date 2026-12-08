@@ -1,5 +1,6 @@
 #pragma once
 
+#include "platform/single_instance.hpp"
 #include "ui/aero_glass.hpp"
 #include "ui/theme.hpp"
 #include "ui/theme_loader.hpp"
@@ -39,6 +40,9 @@ public:
     int  run_loop();
     void shutdown();
     void process_mpris_and_tray();
+    void set_single_instance(SingleInstanceGuard* guard) noexcept { single_instance_ = guard; }
+    void process_single_instance_ipc();
+    void enqueue_launch_paths(const std::vector<std::string>& paths);
     void request_window_close_or_tray();
     void restore_from_tray();
     bool is_hidden_to_tray() const noexcept { return window_hidden_to_tray_; }
@@ -105,6 +109,7 @@ private:
 
     PlatformBackend*         backend_                    = nullptr;
     xcm_mpris_service_t*     mpris_                      = nullptr;
+    SingleInstanceGuard*     single_instance_            = nullptr;
     WaylandBackdropBlur      wayland_blur_{};
     ImTextureID              cover_art_tex_              = ImTextureID_Invalid;
     ImTextureID              editor_art_tex_             = ImTextureID_Invalid;

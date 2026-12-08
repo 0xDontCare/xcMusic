@@ -4,6 +4,7 @@
 #include "db/database.hpp"
 #include "mpris/mpris_service.h"
 #include "platform/platform_fs.hpp"
+#include "platform/single_instance.hpp"
 #include "ui/app_window.hpp"
 #include "ui/theme_loader.hpp"
 
@@ -198,6 +199,35 @@ int main(int argc, char* argv[]) {
         std::fflush(stdout);
         return 0;
     }
+    // Resolve relative CLI paths against this process's working directory before single-instance IPC handoff
+    std::vector<std::string> resolved_launch_paths;
+    resolved_launch_paths.reserve(launch_paths.size());
+    {
+        namespace fs = std::filesystem;
+        for (const std::string& p : launch_paths) {
+            std::error_code ec;
+            fs::path fp = xcm::fs_from_utf8(p);
+            if (!fp.empty()) {
+                fs::path abs_fp = fs::absolute(fp, ec);
+                resolved_launch_paths.push_back(xcm::fs_to_utf8(ec ? fp : abs_fp));
+            }
+        }
+    }
+
+    // Enforce single running xcMusic instance per machine/user (Phase 19):
+    // info-only CLI flags (--help, --version, --print-paths) already exited above.
+    xcm::SingleInstanceGuard single_instance;
+    if (!single_instance.try_acquire_primary("xcMusic")) {
+        if (!xcm::SingleInstanceGuard::forward_to_primary(resolved_launch_paths, "xcMusic", 2500)) {
+#ifdef _WIN32
+            attach_parent_console_if_needed();
+#endif
+            std::fprintf(stderr, "[xcMusic] Another instance is already running (could not reach IPC endpoint).\n");
+            return 0;
+        }
+        return 0;
+    }
+
     if (db_res.migrated_legacy && !db_res.migration_note.empty()) {
         std::printf("[xcMusic] %s\n", db_res.migration_note.c_str());
     }
@@ -205,6 +235,7 @@ int main(int argc, char* argv[]) {
     xcm::DatabaseManager db;
     if (!db.open(db_res.db_path)) {
         std::fprintf(stderr, "[xcMusic] Failed to open SQLite database at '%s'.\n", db_res.db_path.c_str());
+        single_instance.release();
         return 1;
     }
 
@@ -222,6 +253,8 @@ int main(int argc, char* argv[]) {
     xcm::AudioEngine audio;
     if (!audio.init_dsp_buffers(44100.0f) ||
         !audio.start_device(initial_backend_idx, initial_latency_ms)) {
+        db.close();
+        single_instance.release();
         return 1;
     }
 
@@ -232,33 +265,21 @@ int main(int argc, char* argv[]) {
         window.shutdown();
         xcm_mpris_destroy(mpris);
         audio.shutdown();
+        db.close();
+        single_instance.release();
         return 1;
     }
+    window.set_single_instance(&single_instance);
 
     // Enqueue optional command-line files or directories and start playing the first added track
-    if (!launch_paths.empty()) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        bool played_first = false;
-        for (const std::string& p : launch_paths) {
-            const fs::path fp = xcm::fs_from_utf8(p);
-            if (fs::is_directory(fp, ec)) {
-                const size_t before_sz = window.state().queue_track_indices.size();
-                if (window.state().add_directory_to_queue(p) > 0 && !played_first) {
-                    window.state().queue_jump_to(static_cast<int>(before_sz));
-                    played_first = true;
-                }
-            } else if (fs::is_regular_file(fp, ec)) {
-                if (window.state().enqueue_external_file(p, !played_first) >= 0) {
-                    played_first = true;
-                }
-            }
-        }
-    }
+    window.enqueue_launch_paths(resolved_launch_paths);
 
     const int rc = window.run_loop();
+    window.set_single_instance(nullptr);
     window.shutdown();
     xcm_mpris_destroy(mpris);
     audio.shutdown();
+    db.close();
+    single_instance.release();
     return rc;
 }

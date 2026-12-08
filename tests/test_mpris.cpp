@@ -1,9 +1,17 @@
 #include "test_helpers.hpp"
 
 #include "mpris/mpris_service.h"
+#include "platform/single_instance.hpp"
 #include "ui/app_window.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <thread>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace xcm::test {
 
@@ -58,6 +66,86 @@ int run_suite_mpris() {
     }
 
     std::printf("  [OK] Phase 4 Desktop Integration (MPRIS2 D-Bus, StatusNotifierItem + DBusMenu System Tray, Close-to-Tray)\n");
+
+    // Phase 19: Cross-platform Single-Instance Lock + Local IPC Forwarding & Tray Restoration
+    {
+#ifdef _WIN32
+        const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+        const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+        const std::string test_id = "xcMusic_selftest_" + std::to_string(pid);
+
+        xcm::SingleInstanceGuard primary;
+        if (!primary.try_acquire_primary(test_id) || !primary.is_primary()) {
+            std::fprintf(stderr, "[FAIL] Phase 19 primary SingleInstanceGuard acquisition failed.\n");
+            return 1;
+        }
+
+        // Second guard for the same instance ID MUST fail to acquire primary
+        xcm::SingleInstanceGuard secondary;
+        if (secondary.try_acquire_primary(test_id) || secondary.is_primary()) {
+            std::fprintf(stderr, "[FAIL] Phase 19 secondary SingleInstanceGuard unexpectedly acquired lock.\n");
+            return 1;
+        }
+
+        // Forward multi-script UTF-8 paths (with spaces & Unicode) to primary via local IPC
+        const std::vector<std::string> fwd_paths = {
+            "/music/Daft Punk/01 One More Time.flac",
+            "C:\\Music\\Đorđe_Кино_夜の曲.wav"
+        };
+        if (!xcm::SingleInstanceGuard::forward_to_primary(fwd_paths, test_id, 2500)) {
+            std::fprintf(stderr, "[FAIL] Phase 19 forward_to_primary IPC delivery failed.\n");
+            return 1;
+        }
+
+        std::vector<xcm::SingleInstanceMessage> msgs;
+        for (int i = 0; i < 40 && msgs.empty(); ++i) {
+            msgs = primary.poll_messages();
+            if (msgs.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+        }
+        if (msgs.size() != 1 || !msgs[0].activate_window || msgs[0].launch_paths != fwd_paths) {
+            std::fprintf(stderr, "[FAIL] Phase 19 primary did not receive exact forwarded IPC payload (count=%zu).\n",
+                         msgs.size());
+            return 1;
+        }
+
+        // Verify AppWindow::process_single_instance_ipc() restores a window hidden to tray
+        xcm::AppWindow ipc_win;
+        ipc_win.set_single_instance(&primary);
+        ipc_win.state().close_to_tray = true;
+        ipc_win.request_window_close_or_tray();
+        if (!ipc_win.is_hidden_to_tray()) {
+            std::fprintf(stderr, "[FAIL] Phase 19 AppWindow did not hide to tray before IPC test.\n");
+            return 1;
+        }
+        if (!xcm::SingleInstanceGuard::forward_to_primary({}, test_id, 2500)) {
+            std::fprintf(stderr, "[FAIL] Phase 19 activation-only IPC delivery failed.\n");
+            return 1;
+        }
+        for (int i = 0; i < 40 && ipc_win.is_hidden_to_tray(); ++i) {
+            ipc_win.process_single_instance_ipc();
+            if (ipc_win.is_hidden_to_tray()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+        }
+        ipc_win.set_single_instance(nullptr);
+        if (ipc_win.is_hidden_to_tray()) {
+            std::fprintf(stderr, "[FAIL] Phase 19 AppWindow::process_single_instance_ipc did not restore hidden window.\n");
+            return 1;
+        }
+
+        // Release primary -> secondary can now cleanly acquire primary ownership
+        primary.release();
+        if (primary.is_primary() || !secondary.try_acquire_primary(test_id) || !secondary.is_primary()) {
+            std::fprintf(stderr, "[FAIL] Phase 19 lock handover after primary.release() failed.\n");
+            return 1;
+        }
+        secondary.release();
+    }
+    std::printf("  [OK] Phase 19 Single-Instance Startup Enforcement (OS Lock, Local IPC Forwarding & Tray Restore)\n");
     return 0;
 }
 
