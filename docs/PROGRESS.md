@@ -15,6 +15,27 @@
 
 ## Session Log
 
+### Session 36 — 2026-12-08: Roadmap & Architecture Planning — Phase 19 (`v1.2.0`) Specification & Track N2 (`feat/live-radio`) Redraft
+- **Completed**:
+  1. **Phase 19 (`v1.2.0`) Planned on `develop` (`docs/ROADMAP.md`, `docs/ARCHITECTURE.md`)**:
+     - **Query Engine Expansion**: Specified attribute-scoped OR (`|`) across text and numeric fields (including per-branch numeric relational ranges such as `?year<1990|>=2020`, strictly invalidating unquoted cross-attribute tokens like `?artist="Daft Punk"|year>=2001` while allowing quoted literals), the `?mir` attribute (`true`/`false` + aliases for playable $\ge$ `v4` MIR including peer fallback, plus optional granular `v5`, `v4`/`stale`, `failed`, `local`, `peer` combinable with `|`), and expanded query documentation across `docs/manual.html`, `Help -> Search Query Reference...`, and `docs/ARCHITECTURE.md`.
+     - **AutoDJ Dynamic Peer MIR Fallback**: Specified strict `audio_hash`-matched dynamic runtime fallback from synced `remote_autodj_analysis` / `remote_autodj_cues` for local tracks lacking playable local MIR (preferring online peers while usable from cached peer MIR offline, zero DB blob duplication, skipping redundant `[Analyze MIR]` on `v5` peer-covered tracks while `Force Re-analyze` computes locally, and preserving local authoritative tag overrides).
+     - **Single-Instance Startup Enforcement**: Specified per-machine/user OS locking + local IPC (Linux Unix domain socket in `$XDG_RUNTIME_DIR/xcMusic/`; Windows 7+ named `CreateMutexW` + Named Pipe) restoring/focusing the existing window (including from Close-to-Tray) and forwarding CLI audio files/folders while letting info-only flags (`--help`, `--version`, `--print-paths`) bypass the lock.
+  2. **Track N2 Redrafted to `feat/live-radio` (`docs/ROADMAP.md`, `docs/ARCHITECTURE.md`)**:
+     - Replaced the earlier OpenSubsonic / per-client WAN transcoding plan with a streamlined **Live Internet Radio Broadcast + Headless Terminal/CMD Server Mode + Native Android Remote/Listener Companion (`clients/android/`)** architecture:
+       - **Milestone `N2.1`**: Master-bus lock-free Ogg/Opus broadcaster (`96`–`192 kbps` via already-linked `libopus`/`libogg`), `Mute Local Speakers` + software-clocked Null Audio Sink, dedicated port (`42880`, isolated from LAN Mesh `42871`) supporting Reverse-Proxy HTTP & direct `mbedTLS` HTTPS, Public vs. Private stream toggle + minimal Web Listener page at `/`, host-created named users with one-time pairing token / QR binding and revocable SHA-256 hashed sessions, per-user `Control` & opt-in `Download` flags, and strict read-only library enforcement.
+       - **Milestone `N2.2`**: Cross-platform `--headless` zero-dependency ANSI/Win32 live console dashboard + single-key controls (auto non-interactive daemon fallback for non-TTY/`systemd`, plus thin Windows `xcMusic-cli.exe` console launcher).
+       - **Milestone `N2.3`**: Lightweight native Android companion app (`Kotlin` + `Jetpack Compose` + `Media3/ExoPlayer` + QR scanner) under `clients/android/` for live radio playback, read-only federated browsing, playback/queue/AutoDJ/Music Squares remote control, and opt-in track downloads to local device storage.
+- **Immediate Next Steps for Next Session**:
+  1. Implement **Phase 19 (`v1.2.0`)** on `develop`:
+     - Structured Query Engine attribute-scoped `|` OR operator, `?mir` filter, and expanded syntax docs (`docs/manual.html`, `Help -> Search Query Reference...`).
+     - AutoDJ strict `audio_hash` dynamic Peer MIR Fallback.
+     - Cross-platform single-instance lock + local IPC forwarding (`src/platform/single_instance.*`, `src/main.cpp`, `src/ui/app_window*`).
+     - Dual-OS verification (`Linux Debug/Release + ctest`, `Win7 SP1 Debug/Release + VM tests`), bump to `v1.2.0`, merge `develop` $\rightarrow$ `main`, and tag `v1.2.0`.
+  2. After `v1.2.0`, branch dedicated parallel feature tracks off `develop`:
+     - **Track L1 (`feat/advanced-library`)**: Many-to-many relational artists/albums/releases schema, multi-release recording deduplication, opt-in `"Advanced Library Management"` with mandatory destructive-change preview, and cross-system DB + library migration.
+     - **Track N2 (`feat/live-radio`)**: Live Ogg/Opus internet radio broadcast, host user/QR auth, headless terminal/CMD mode (`--headless`), and native Android remote/listener companion app (`clients/android/`).
+
 ### Session 35 — 2026-12-02: Release `v1.1.1` (Phase 18) — LAN Idle CPU Fix, Tag-Calibrated MIR, Light/Aero Visualizer Cohesion, Plain-Language LAN UI, Unified `build/` + Clean Tooling & Local HTML User Manual
 - **Completed**:
   1. **LAN Idle CPU Optimization & Thread-Reaping Fix (`src/db/database.*`, `src/net/net_socket.*`, `src/net/http_tls.cpp`, `src/net/lan_service.*`)**:
