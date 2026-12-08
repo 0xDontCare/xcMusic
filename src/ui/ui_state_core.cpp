@@ -705,6 +705,9 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
     std::snprintf(new_folder_input, sizeof(new_folder_input), "%s", default_music_dir.c_str());
 
     all_tracks.clear();
+    search_query[0]     = '\0';
+    search_input[0]     = '\0';
+    active_parsed_query = ParsedSearchQuery{};
     queue_track_indices.clear();
     selected_queue_mask.clear();
     reset_shuffle_history();

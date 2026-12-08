@@ -359,6 +359,17 @@ This file tracks all implementation phases and milestones for **xcMusic**. Agent
 
 ---
 
+## Phase 19.5 (`v1.2.1`): Explicit Search Commit / Debounce & Structured Query Error Diagnostics
+- [x] **1. Deferred Search Execution (`src/ui/ui_state.hpp`, `src/ui/ui_state_search.cpp`, `src/ui/panels/media_library_panel.cpp`)**:
+  - [x] Decouple the editable search input buffer (`search_input`) from the committed active query (`search_query`) so typing does not trigger full-library filter/sort rebuilds on every keystroke (reducing CPU/UI load on large libraries and legacy hardware).
+  - [x] Execute search on explicit **`Enter`** or **`[Search]`** button click (highlighted when unsent draft edits exist; `Esc` reverts unsent edits; `[Clear]` and context-menu `Search Artist`/`Search Album` commit immediately).
+- [x] **2. Structured Query Syntax Error Reporting (`src/ui/ui_state.hpp`, `src/ui/ui_state_search.cpp`, `src/ui/panels/media_library_panel.cpp`, `tests/test_db_library.cpp`)**:
+  - [x] Extend `ParsedSearchQuery` with rich diagnostics (`has_error`, `error_message`, `error_pos`, `error_len`) reporting exact failure locations and reasons (unknown attribute name, missing operator, unterminated quote, trailing text after quote, disallowed cross-attribute `|`, relational operator on text field, empty/dangling `|`, invalid numeric value/unit, or unrecognized `?mir`/`?source`/`?key` value).
+  - [x] Display concise inline syntax error feedback in the Local Media search strip (error border highlight + exact column/reason bar with `[? Syntax]` quick-help button) while preserving the user's draft text for immediate correction.
+- [x] **Release `v1.2.1` Checkpoint**: Add unit tests for deferred commit state and exact error positions/messages; bump version to `v1.2.1`, rebuild portable bundles, merge `develop` $\rightarrow$ `main`, and tag `v1.2.1`.
+
+---
+
 ## Long-Term Parallel Development Tracks (Dedicated Feature Branches)
 
 The following tracks run on **independent parallel branches** branched off `develop` (post-Phase 14) so mainline Linux stability is never disrupted.
@@ -428,6 +439,7 @@ The following tracks run on **independent parallel branches** branched off `deve
 | **`v1.0.1`** *(Released)* | Track W + Patch | Windows 7 SP1+ x64 Native Port (`Win32` + `D3D9 HAL`/`D3D11 WARP`, DWM Aero, UTF-16, `5.9 MB` Zip), `mmap` Fonts, Streaming MIR, Hibernation & XGA Scaling | `main` |
 | **`v1.1.0`** *(Released)* | Track N1 | LAN Library Federation (TLS 1.3 `mbedTLS`, PIN TOFU Pairing, Delta Catalog/MIR v5 Sync, `COL_SOURCE`, RT-Safe `RemoteTrackCache` & Hybrid AutoDJ `T1`–`T10`) | `main` |
 | **`v1.1.1`** *(Released)* | Phase 18 | LAN Idle CPU Fix & Resource Audit, Tag-Calibrated MIR (Key/RG/Mood), Light/Aero Vis Polish, Unified `build/` + Clean Scripts & Local HTML Manual | `main` |
-| **`v1.2.0`** *(Released)* | Phase 19 | Query Engine Attribute-Scoped OR (`|`) & `?mir` Filter + Docs, AutoDJ Strict `audio_hash` Peer MIR Fallback, and Single-Instance Startup + IPC Forwarding | `main` |
+| **`v1.2.0`** *(Released)* | Phase 19 | Query Engine Attribute-Scoped OR (`\|`) & `?mir` Filter + Docs, AutoDJ Strict `audio_hash` Peer MIR Fallback, and Single-Instance Startup + IPC Forwarding | `main` |
+| **`v1.2.1`** *(Released)* | Phase 19.5 | Explicit Search Commit (`[Search]` / `Enter` / `Esc` Revert) & Exact-Offset Structured `?` Query Syntax Diagnostics | `main` |
 | **Track L1** | Parallel | Media Library Overhaul (Many-to-Many Artists/Albums, Multi-Release Deduplication, Opt-In Advanced Library Management & Cross-System Migration) | `feat/advanced-library` |
 | **Track N2** | Parallel | Live Ogg/Opus Internet Radio Broadcast, Null Audio Sink, Host User/QR Auth, Headless Terminal/CMD Mode & Native Android Remote/Listener Companion (`clients/android/`) | `feat/live-radio` |

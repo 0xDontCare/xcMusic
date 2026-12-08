@@ -237,7 +237,7 @@ CREATE TABLE IF NOT EXISTS session_queue (
 
 ---
 
-## 5. Production Architecture (`v0.8.0` – `v1.2.0`) & Parallel Long-Term Tracks
+## 5. Production Architecture (`v0.8.0` – `v1.2.1`) & Parallel Long-Term Tracks
 
 ### 5.1 Build Targets, Real-Time Hardening & Portable Linux Packaging (`v0.8.0` & `v1.0.0`)
 - **Single-Compilation Target Split**: All non-entrypoint application sources compile once into the internal `xcmusic_core` static library target. `xcMusic` links `xcmusic_core` + slim `src/main.cpp` (supporting `--version`, `--print-paths`, `--portable`, `--db-path`, and launch paths) with zero embedded test code; when `-DXCMUSIC_BUILD_TESTS=ON`, CMake additionally builds a standalone `xcMusic_tests` executable (`tests/*.cpp`) registered with `CTest`.
@@ -255,6 +255,7 @@ CREATE TABLE IF NOT EXISTS session_queue (
 ### 5.2 Relational Numeric Search, Attribute-Scoped OR & High-Res Album Art Viewer (Phase 15 / `v0.8.1` & Phase 19 / `v1.2.0`)
 - **Query Grammar**: Structured `?` clauses combine across different attributes with `&` (logical AND) and support relational comparison operators `=`, `<`, `<=`, `>`, `>=` (accepting both `?field=<val` and `?field<val` forms) across all numeric fields (`year`, `track`, `disc`, `rating`, `bpm`, `length`/`duration`, `bitrate`, `playcount`, `filesize`, `samplerate`, `trackgain`, `albumgain`), strictly excluding unset `0` / `NULL` values on `<` / `<=`.
   - **Phase 19 Extensions**: Attribute-scoped OR (`|`) chains multiple values or numeric relational branches within a **single** attribute (e.g., `?artist="Daft Punk"|"Kavinsky"`, `?year=2001|2005`, `?year<1990|>=2020`), rejecting unquoted cross-attribute OR tokens (`?artist="Daft Punk"|year>=2001` evaluates invalid / `0` matches while preserving quoted literals containing operators). Supports the `?mir` attribute (`true`/`false` + `yes`/`no`/`1`/`0` for playable $\ge$ `v4` MIR including peer fallback, plus optional granular states `v5`, `v4`/`stale`, `failed`, `local`, `peer` combinable with `|`).
+  - **Phase 19.5 (`v1.2.1`)**: Decouples editable draft `search_input` from committed `search_query` (executing on `Enter` or `[Search]`, reverting unsent edits on `Esc`, with `[Clear]` and `Search Artist`/`Search Album` committing immediately) and attaches exact character-offset syntax/value diagnostics (`has_error`, `error_message`, `error_pos`, `error_len`) to `ParsedSearchQuery` surfaced inline below the search bar.
 - **Artwork Pipeline**: Replace nearest-neighbor `256×256` downsampling with quality area/bilinear resampling and expose a high-resolution texture path (up to native / `1600×1600` cap) for the interactive click-to-enlarge **Album Art Viewer** modal triggered from the Top Deck cover box and Metadata Editor artwork preview.
 
 ### 5.3 Expanded Classical DSP AutoDJ Transition Engine (`T1`–`T10`, Phase 16 / `v0.9.0`)

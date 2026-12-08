@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
 
@@ -16,6 +17,7 @@ using namespace ui_detail;
 void UiState::search_library_artist(const std::string& artist) {
     if (artist.empty()) return;
     std::string q = "?artist=\"" + escape_query_quoted(artist) + "\"";
+    std::snprintf(search_input, sizeof(search_input), "%s", q.c_str());
     std::snprintf(search_query, sizeof(search_query), "%s", q.c_str());
     reset_library_filter_selections();
     rebuild_library_filters();
@@ -26,11 +28,33 @@ void UiState::search_library_artist(const std::string& artist) {
 void UiState::search_library_album(const std::string& album) {
     if (album.empty()) return;
     std::string q = "?album=\"" + escape_query_quoted(album) + "\"";
+    std::snprintf(search_input, sizeof(search_input), "%s", q.c_str());
     std::snprintf(search_query, sizeof(search_query), "%s", q.c_str());
     reset_library_filter_selections();
     rebuild_library_filters();
     workspace_tab = WorkspaceTab::MediaLibrary;
     library_nav   = LibraryNavNode::LocalMedia;
+}
+
+bool UiState::is_search_input_dirty() const noexcept {
+    return std::strcmp(search_input, search_query) != 0;
+}
+
+void UiState::commit_search_query() {
+    std::snprintf(search_query, sizeof(search_query), "%s", search_input);
+    rebuild_library_filters();
+}
+
+void UiState::clear_search_query() {
+    search_input[0] = '\0';
+    search_query[0] = '\0';
+    active_parsed_query = ParsedSearchQuery{};
+    reset_library_filter_selections();
+    rebuild_library_filters();
+}
+
+void UiState::revert_search_input() {
+    std::snprintf(search_input, sizeof(search_input), "%s", search_query);
 }
 
 // =============================================================================
@@ -93,6 +117,42 @@ bool is_numeric_or_relational_field(const std::string& f) {
            f == "samplerate" ||
            f == "trackgain" ||
            f == "albumgain";
+}
+
+bool is_known_text_field(const std::string& f) {
+    return f == "artist" ||
+           f == "album" ||
+           f == "title" ||
+           f == "genre" ||
+           f == "albumartist" ||
+           f == "composer" ||
+           f == "publisher" || f == "label" ||
+           f == "comment" ||
+           f == "key" || f == "camelot" || f == "initialkey" ||
+           f == "type" || f == "codec" ||
+           f == "ext" || f == "extension" ||
+           f == "filename" ||
+           f == "filepath" || f == "path" ||
+           f == "source" || f == "location" ||
+           f == "mir" || f == "hasmir" || f == "mirstatus";
+}
+
+bool is_valid_mir_token(const std::string& nv) {
+    return nv == "true" || nv == "yes" || nv == "1" || nv == "ready" || nv == "analyzed" || nv == "done" ||
+           nv == "false" || nv == "no" || nv == "0" || nv == "none" || nv == "missing" ||
+           nv == "pending" || nv == "unanalyzed" ||
+           nv == "v5" || nv == "fresh" || nv == "current" ||
+           nv == "v4" || nv == "stale" || nv == "compat" || nv == "legacy" || nv == "outdated" ||
+           nv == "failed" || nv == "error" ||
+           nv == "local" ||
+           nv == "peer" || nv == "lan" || nv == "remote" || nv == "fallback";
+}
+
+bool is_valid_source_token(const std::string& nv) {
+    return nv == "local" || nv == "localonly" ||
+           nv == "both" || nv == "shared" ||
+           nv == "peer" || nv == "peers" || nv == "peer(s)" || nv == "lan" || nv == "remote" ||
+           nv == "offline";
 }
 
 bool compare_double_op(double actual, SearchCompareOp op, double target, double eq_tol) {
@@ -282,6 +342,10 @@ bool parse_gain_db(const std::string& s, double& out_db) {
 
 ParsedSearchQuery UiState::parse_search_query(const std::string& raw_query) {
     ParsedSearchQuery res;
+    size_t base_off = 0;
+    while (base_off < raw_query.size() && std::isspace(static_cast<unsigned char>(raw_query[base_off]))) {
+        ++base_off;
+    }
     std::string trimmed = trim_str(raw_query);
     if (trimmed.empty()) {
         return res;
@@ -293,6 +357,130 @@ ParsedSearchQuery UiState::parse_search_query(const std::string& raw_query) {
         return res;
     }
 
+    auto set_error = [&](size_t trimmed_pos, size_t len, std::string msg) {
+        if (!res.has_error) {
+            res.has_error     = true;
+            res.error_pos     = base_off + trimmed_pos;
+            res.error_len     = std::max<size_t>(1, len);
+            res.error_message = std::move(msg);
+        }
+    };
+
+    auto validate_branch_value = [&](const std::string& f,
+                                     SearchCompareOp op,
+                                     const std::string& v,
+                                     size_t val_pos,
+                                     size_t val_len) -> bool {
+        if (f == "mir" || f == "hasmir" || f == "mirstatus") {
+            const std::string nv = lower_strip_key(v);
+            if (!is_valid_mir_token(nv)) {
+                set_error(val_pos, val_len,
+                          "Unknown MIR value '" + v + "' (use true, false, v5, v4/stale, failed, local, or peer)");
+                return false;
+            }
+            return true;
+        }
+        if (f == "source" || f == "location") {
+            const std::string nv = lower_strip_key(v);
+            if (!is_valid_source_token(nv)) {
+                set_error(val_pos, val_len,
+                          "Unknown source '" + v + "' (use Local, Both, or Peer(s)/LAN)");
+                return false;
+            }
+            return true;
+        }
+        if (f == "key" || f == "camelot" || f == "initialkey") {
+            if (LibraryScanner::parse_camelot_key_tag(v) < 0) {
+                set_error(val_pos, val_len,
+                          "Unrecognized key '" + v + "' (use Camelot 1A-12B, OpenKey, or musical key like Am, F#m)");
+                return false;
+            }
+            return true;
+        }
+        if (!is_numeric_or_relational_field(f)) {
+            return true;
+        }
+
+        SearchCompareOp nop;
+        std::string nval;
+        split_quoted_numeric_op(op, v, nop, nval);
+
+        if (f == "year" || f == "date") {
+            if (nop == SearchCompareOp::Eq && nval.empty()) return true;
+            int64_t tmp = 0;
+            if (!parse_strict_int(nval, tmp)) {
+                set_error(val_pos, val_len, "Invalid year '" + nval + "' (expected integer, e.g. 2016)");
+                return false;
+            }
+            return true;
+        }
+        if (f == "track" || f == "tracknum" || f == "tracknumber" ||
+            f == "disc" || f == "discnum" || f == "discnumber" ||
+            f == "rating" ||
+            f == "playcount" || f == "plays") {
+            int64_t tmp = 0;
+            if (!parse_strict_int(nval, tmp)) {
+                set_error(val_pos, val_len, "Invalid integer '" + nval + "' for '" + f + "'");
+                return false;
+            }
+            return true;
+        }
+        if (f == "bpm") {
+            double q_bpm = 0.0;
+            std::string suf;
+            bool has_dec = false;
+            if (!parse_number_and_suffix(nval, q_bpm, suf, has_dec) || (!suf.empty() && suf != "bpm")) {
+                set_error(val_pos, val_len, "Invalid BPM '" + nval + "' (expected number, e.g. 124 or 124.5)");
+                return false;
+            }
+            return true;
+        }
+        if (f == "length" || f == "duration") {
+            double q_sec = 0.0;
+            bool has_dec = false;
+            if (!parse_duration_seconds(nval, q_sec, has_dec)) {
+                set_error(val_pos, val_len,
+                          "Invalid duration '" + nval + "' (expected seconds, MM:SS, HH:MM:SS, or s/m/h)");
+                return false;
+            }
+            return true;
+        }
+        if (f == "bitrate") {
+            double q_kbps = 0.0;
+            if (!parse_bitrate_kbps(nval, q_kbps)) {
+                set_error(val_pos, val_len, "Invalid bitrate '" + nval + "' (expected kbps, e.g. 320 or 320kbps)");
+                return false;
+            }
+            return true;
+        }
+        if (f == "filesize" || f == "size") {
+            double q_bytes = 0.0, um = 1.0;
+            if (!parse_file_size_bytes(nval, q_bytes, um)) {
+                set_error(val_pos, val_len, "Invalid file size '" + nval + "' (expected bytes or KB/MB/GB, e.g. 25MB)");
+                return false;
+            }
+            return true;
+        }
+        if (f == "samplerate") {
+            double q_hz = 0.0;
+            if (!parse_sample_rate_hz(nval, q_hz)) {
+                set_error(val_pos, val_len, "Invalid sample rate '" + nval + "' (expected Hz or kHz, e.g. 48kHz)");
+                return false;
+            }
+            return true;
+        }
+        if (f == "trackgain" || f == "albumgain") {
+            if (nop == SearchCompareOp::Eq && nval.empty()) return true;
+            double q_db = 0.0;
+            if (!parse_gain_db(nval, q_db)) {
+                set_error(val_pos, val_len, "Invalid ReplayGain '" + nval + "' (expected dB, e.g. -6.5dB)");
+                return false;
+            }
+            return true;
+        }
+        return true;
+    };
+
     res.is_structured = true;
     size_t i = 1; // Skip leading '?'
     const size_t n = trimmed.size();
@@ -303,22 +491,32 @@ ParsedSearchQuery UiState::parse_search_query(const std::string& raw_query) {
         }
         if (i >= n) break;
 
-        size_t key_start = i;
+        const size_t key_start = i;
         while (i < n && trimmed[i] != '=' && trimmed[i] != '<' && trimmed[i] != '>' && trimmed[i] != '&') {
             ++i;
         }
         std::string field_raw = trimmed.substr(key_start, i - key_start);
+        std::string field_disp = trim_str(field_raw);
         std::string field_key = lower_strip_key(field_raw);
 
         if (i >= n || trimmed[i] == '&') {
             if (!field_key.empty()) {
                 SearchQueryClause cl;
-                cl.field = std::move(field_key);
-                cl.op    = SearchCompareOp::Eq;
-                cl.value = "";
+                cl.field   = std::move(field_key);
+                cl.op      = SearchCompareOp::Eq;
+                cl.value   = "";
+                cl.invalid = true;
                 cl.alternatives.push_back({SearchCompareOp::Eq, "", false});
-                if (cl.field.find('|') != std::string::npos) {
-                    cl.invalid = true;
+                const size_t pipe_pos = field_raw.find('|');
+                if (pipe_pos != std::string::npos) {
+                    set_error(key_start + pipe_pos, 1,
+                              "Invalid '|' in attribute name — '|' only chains values under one attribute");
+                } else if (!is_known_text_field(cl.field) && !is_numeric_or_relational_field(cl.field)) {
+                    set_error(key_start, std::max<size_t>(1, field_disp.size()),
+                              "Unknown attribute '" + field_disp + "' (see Help -> Search Query Reference)");
+                } else {
+                    set_error(i, 1,
+                              "Missing operator ('=', '<', '<=', '>', '>=') after attribute '" + field_disp + "'");
                 }
                 res.clauses.push_back(std::move(cl));
             }
@@ -327,35 +525,58 @@ ParsedSearchQuery UiState::parse_search_query(const std::string& raw_query) {
         }
 
         // Parse initial operator (<, <=, >, >=) or '=' optionally followed by (<, <=, >, >=)
+        const size_t first_op_start = i;
         SearchCompareOp first_op = SearchCompareOp::Eq;
         parse_leading_compare_op(trimmed, i, true, first_op);
+        const size_t first_op_len = std::max<size_t>(1, i - first_op_start);
 
         SearchQueryClause cl;
         cl.field = std::move(field_key);
-        if (cl.field.find('|') != std::string::npos) {
+        const size_t key_pipe = field_raw.find('|');
+        const bool known_field = is_known_text_field(cl.field) || is_numeric_or_relational_field(cl.field);
+        if (key_pipe != std::string::npos) {
             cl.invalid = true;
+            set_error(key_start + key_pipe, 1,
+                      "Invalid '|' in attribute name — '|' only chains values under one attribute");
+        } else if (cl.field.empty()) {
+            cl.invalid = true;
+            set_error(first_op_start, first_op_len, "Missing attribute name before operator");
+        } else if (!known_field) {
+            cl.invalid = true;
+            set_error(key_start, std::max<size_t>(1, field_disp.size()),
+                      "Unknown attribute '" + field_disp + "' (see Help -> Search Query Reference)");
         }
 
         bool saw_pipe = false;
+        size_t last_pipe_pos = first_op_start;
         size_t branch_idx = 0;
 
         while (true) {
             while (i < n && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
 
+            size_t branch_op_pos = first_op_start;
+            size_t branch_op_len = first_op_len;
             SearchCompareOp branch_op = (branch_idx == 0) ? first_op : SearchCompareOp::Eq;
             if (branch_idx > 0) {
                 // Allow per-branch operators under the same attribute (e.g. ?year<1990|>=2020 or ?year<1990|=2005)
                 if (i < n && (trimmed[i] == '<' || trimmed[i] == '>' || trimmed[i] == '=')) {
+                    branch_op_pos = i;
                     parse_leading_compare_op(trimmed, i, true, branch_op);
+                    branch_op_len = std::max<size_t>(1, i - branch_op_pos);
                     while (i < n && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
                 }
             }
 
             std::string val;
             bool quoted = false;
+            const size_t val_start = i;
+            size_t val_span_len = 1;
+
             if (i < n && (trimmed[i] == '"' || trimmed[i] == '\'')) {
                 quoted = true;
+                const size_t quote_start = i;
                 char quote = trimmed[i++];
+                bool closed_quote = false;
                 while (i < n) {
                     if (trimmed[i] == '\\' && i + 1 < n) {
                         val.push_back(trimmed[i + 1]);
@@ -363,15 +584,23 @@ ParsedSearchQuery UiState::parse_search_query(const std::string& raw_query) {
                         continue;
                     }
                     if (trimmed[i] == quote) {
+                        closed_quote = true;
                         ++i;
                         break;
                     }
                     val.push_back(trimmed[i++]);
                 }
+                val_span_len = std::max<size_t>(1, i - quote_start);
+                if (!closed_quote) {
+                    cl.invalid = true;
+                    set_error(quote_start, val_span_len,
+                              std::string("Unterminated quote — missing closing ") + quote);
+                }
                 while (i < n && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
                 // Any unexpected non-delimiter characters immediately after closing quote invalidate the clause
                 if (i < n && trimmed[i] != '&' && trimmed[i] != '|') {
                     cl.invalid = true;
+                    set_error(i, 1, "Expected '&' or '|' after closing quote");
                     while (i < n && trimmed[i] != '&') {
                         if (trimmed[i] == '"' || trimmed[i] == '\'') {
                             char q2 = trimmed[i++];
@@ -386,7 +615,6 @@ ParsedSearchQuery UiState::parse_search_query(const std::string& raw_query) {
                     }
                 }
             } else {
-                size_t val_start = i;
                 bool cross_attr_detected = false;
                 while (i < n && trimmed[i] != '&' && trimmed[i] != '|') {
                     // Detect unquoted cross-attribute expressions after '|' (e.g. ?artist="Daft Punk"|year>=2001
@@ -409,14 +637,34 @@ ParsedSearchQuery UiState::parse_search_query(const std::string& raw_query) {
                     ++i;
                 }
                 val = trim_str(trimmed.substr(val_start, i - val_start));
+                val_span_len = std::max<size_t>(1, val.size());
                 if (cross_attr_detected) {
                     cl.invalid = true;
+                    set_error(val_start, val_span_len,
+                              "Cross-attribute '|' is not allowed ('" + val + "'); use '&' between different attributes");
                 }
             }
 
             if (saw_pipe && !quoted && val.empty()) {
                 // Reject dangling/empty unquoted OR branches such as ?artist="Daft Punk"| or ?artist=|"Kavinsky"
                 cl.invalid = true;
+                set_error(last_pipe_pos, 1,
+                          "Empty value next to '|' — provide a value on both sides (or \"\" for empty)");
+            }
+
+            // Non-numeric fields never permit relational operators (<, <=, >, >=) on any branch
+            if (!cl.invalid && known_field && !is_numeric_or_relational_field(cl.field) &&
+                branch_op != SearchCompareOp::Eq) {
+                cl.invalid = true;
+                set_error(branch_op_pos, branch_op_len,
+                          "Relational operator is only supported on numeric fields, not '" + cl.field + "'");
+            }
+
+            // Validate branch value semantics (numeric syntax/units, ?mir enum, ?source enum, ?key)
+            if (!cl.invalid && known_field) {
+                if (!validate_branch_value(cl.field, branch_op, val, val_start, val_span_len)) {
+                    cl.invalid = true;
+                }
             }
 
             if (branch_idx == 0) {
@@ -427,8 +675,11 @@ ParsedSearchQuery UiState::parse_search_query(const std::string& raw_query) {
             ++branch_idx;
 
             if (i < n && trimmed[i] == '|') {
+                last_pipe_pos = i;
                 if (branch_idx == 1 && !cl.alternatives[0].quoted && cl.alternatives[0].value.empty()) {
                     cl.invalid = true;
+                    set_error(last_pipe_pos, 1,
+                              "Empty value before '|' — provide a value on both sides (or \"\" for empty)");
                 }
                 saw_pipe = true;
                 ++i; // Consume '|' and parse next alternative for the SAME attribute
@@ -440,17 +691,7 @@ ParsedSearchQuery UiState::parse_search_query(const std::string& raw_query) {
             break;
         }
 
-        // Non-numeric fields never permit relational operators (<, <=, >, >=) on any branch
-        if (!cl.invalid && !cl.field.empty() && !is_numeric_or_relational_field(cl.field)) {
-            for (const auto& br : cl.alternatives) {
-                if (br.op != SearchCompareOp::Eq) {
-                    cl.invalid = true;
-                    break;
-                }
-            }
-        }
-
-        if (!cl.field.empty()) {
+        if (!cl.field.empty() || cl.invalid) {
             res.clauses.push_back(std::move(cl));
         }
     }
@@ -471,6 +712,10 @@ bool UiState::matches_search_query(const UiTrack& t, const ParsedSearchQuery& pa
                contains_case_insensitive(t.publisher, q) ||
                contains_case_insensitive(t.comment, q) ||
                contains_case_insensitive(t.filename, q);
+    }
+
+    if (parsed.has_error) {
+        return false;
     }
 
     if (parsed.clauses.empty()) {
@@ -1111,7 +1356,8 @@ void UiState::apply_album_column_sort(int col_id, bool ascending) {
 }
 
 void UiState::rebuild_library_filters() {
-    const ParsedSearchQuery parsed_q = parse_search_query(search_query);
+    active_parsed_query = parse_search_query(search_query);
+    const ParsedSearchQuery& parsed_q = active_parsed_query;
 
     std::set<std::string> prev_selected_artists;
     if (selected_artist_mask.size() == artist_filters.size() &&

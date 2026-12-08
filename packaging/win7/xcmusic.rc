@@ -7,8 +7,8 @@
 1 RT_MANIFEST "xcmusic.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,2,0,0
-PRODUCTVERSION  1,2,0,0
+FILEVERSION     1,2,1,0
+PRODUCTVERSION  1,2,1,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -21,12 +21,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "xcMusic Open Source Project\0"
             VALUE "FileDescription",  "xcMusic Music Player & Classical DSP AutoDJ\0"
-            VALUE "FileVersion",      "1.2.0.0\0"
+            VALUE "FileVersion",      "1.2.1.0\0"
             VALUE "InternalName",     "xcMusic\0"
             VALUE "LegalCopyright",   "GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)\0"
             VALUE "OriginalFilename", "xcMusic.exe\0"
             VALUE "ProductName",      "xcMusic\0"
-            VALUE "ProductVersion",   "1.2.0\0"
+            VALUE "ProductVersion",   "1.2.1\0"
         END
     END
     BLOCK "VarFileInfo"

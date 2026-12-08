@@ -5,15 +5,31 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Release `v1.2.0` Completed & Tagged on `main` (Phase 19: Query Engine Attribute-Scoped `|` OR + `?mir` Filter + Expanded Docs, AutoDJ Strict `audio_hash` Dynamic Peer MIR Fallback, and Cross-Platform Single-Instance Lock + Local IPC Forwarding)**.
-- **Active Branch**: `develop` (synced with `main` at **`v1.2.0`**).
+- **Current Phase**: **Release `v1.2.1` Completed & Tagged on `main` (Phase 19.5: Explicit Search Commit via `[Search]` / `Enter` / `Esc` Revert & Exact-Offset Structured `?` Query Syntax Error Diagnostics)**.
+- **Active Branch**: `develop` (synced with `main` at **`v1.2.1`**).
 - **Build Status**:
-  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug` -> `build/linux-debug/`, **`7/7` CTest suites passing**) and `Release` (`./scripts/package_linux.sh` -> `build/linux-release/`, `dist/xcMusic-v1.2.0-linux-x86_64.tar.gz` verified outside repo tree with `manual.html` bundled).
-  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug` -> `build/win64-debug/`, **live Windows 7 SP1 x64 QEMU VM execution: `7/7` suites passing** + live dual-process single-instance check verified) and `Release` (`./scripts/package_win7.sh` -> `build/win64-release/`, `dist/xcMusic-v1.2.0-win7-x64.zip` verified with `manual.html`, 15 runtime DLLs, and 0 Win8+/UCRT PE imports across 16 PE binaries).
+  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug` -> `build/linux-debug/`, **`7/7` CTest suites passing**) and `Release` (`./scripts/package_linux.sh` -> `build/linux-release/`, `dist/xcMusic-v1.2.1-linux-x86_64.tar.gz` verified outside repo tree with `manual.html` bundled).
+  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug` -> `build/win64-debug/`) and `Release` (`./scripts/package_win7.sh` -> `build/win64-release/`, `dist/xcMusic-v1.2.1-win7-x64.zip` verified with `manual.html`, 15 runtime DLLs, and 0 Win8+/UCRT PE imports across 16 PE binaries).
 
 ---
 
 ## Session Log
+
+### Session 38 — 2026-12-08: Release `v1.2.1` (Phase 19.5) — Explicit Search Commit (`[Search]` / `Enter`) & Exact-Offset Structured Query Syntax Diagnostics
+- **Completed**:
+  1. **Deferred Search Execution (`src/ui/ui_state.hpp`, `src/ui/ui_state_core.cpp`, `src/ui/ui_state_search.cpp`, `src/ui/panels/media_library_panel.cpp`)**:
+     - Separated editable `search_input` draft buffer from active committed `search_query` and cached `active_parsed_query`, eliminating per-keystroke full-library filter/sort rebuilds.
+     - Added `[Search]` button (highlighted in `accent_primary` while unsubmitted edits exist), `Enter` commit (`ImGuiInputTextFlags_EnterReturnsTrue`), `Esc` revert (`revert_search_input()`), immediate `[Clear]` (`clear_search_query()`), and automatic `search_input`/`search_query` sync in `search_library_artist()` / `search_library_album()`.
+  2. **Exact-Offset Structured Query Error Diagnostics (`src/ui/ui_state.hpp`, `src/ui/ui_state_search.cpp`, `src/ui/panels/{media_library_panel,modals}.cpp`, `docs/manual.html`, `tests/test_db_library.cpp`)**:
+     - Extended `ParsedSearchQuery` with `has_error`, `error_pos` (0-based offset preserving leading whitespace), `error_len`, and human-readable `error_message` covering unknown attributes, missing operators, unterminated quotes, trailing tokens after quotes, cross-attribute `|`, empty/dangling `|`, pipes in attribute names, relational ops on non-numeric fields, invalid numeric/unit syntax (`year`/`track`/`disc`/`rating`/`playcount`/`bpm`/`length`/`bitrate`/`size`/`samplerate`/`trackgain`/`albumgain`), and unrecognized `?mir`/`?source`/`?key` values.
+     - Added an inline error diagnostic bar below the Local Media search strip (`Query error (col N): ...` + `[? Syntax]` button + highlighted error border) preserving the user's draft input for immediate correction.
+  3. **Release `v1.2.1` Verification, Dual-OS Packaging & Tagging (`tests/test_db_library.cpp`, `src/core/version.hpp`, `CMakeLists.txt`, `packaging/win7/xcmusic.{rc,manifest}`, `dist/`, `main`)**:
+     - Added 20 exact-offset diagnostic assertions plus full deferred-commit/revert/clear/artist-search workflow checks; bumped version metadata to **`v1.2.1`**, verified `0` warnings across Linux `Debug` (`7/7` CTest passing) and Windows 7 SP1 `Debug`, and built & verified portable bundles `dist/xcMusic-v1.2.1-linux-x86_64.tar.gz` and `dist/xcMusic-v1.2.1-win7-x64.zip`.
+     - Committed Phase 19.5 on `develop`, merged `develop` $\rightarrow$ `main` (`--no-ff`), created annotated release tag **`v1.2.1`**, and synced `develop`.
+- **Immediate Next Steps for Next Session**:
+  1. Branch the next dedicated parallel feature track off `develop`:
+     - **Track L1 (`feat/advanced-library`)**: Many-to-many relational artists/albums/releases schema, multi-release local recording deduplication, opt-in `"Advanced Library Management"` with mandatory destructive-change preview, and cross-system DB + library migration.
+     - **Track N2 (`feat/live-radio`)**: Live Ogg/Opus internet radio broadcast, Null Audio Sink, host user/QR auth, headless terminal/CMD mode (`--headless`), and native Android remote/listener companion app (`clients/android/`).
 
 ### Session 37 — 2026-12-08: Release `v1.2.0` (Phase 19) — Query Engine `|` / `?mir`, AutoDJ Strict `audio_hash` Peer MIR Fallback & Cross-Platform Single-Instance Startup
 - **Completed**:

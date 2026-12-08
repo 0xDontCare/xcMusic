@@ -1135,6 +1135,112 @@ int run_suite_db_library() {
     }
     std::printf("  [OK] Phase 19 Query Engine (Attribute-Scoped '|' OR, Cross-Attribute Rejection & ?mir Filter)\n");
 
+    // 8c. Phase 19.5 (v1.2.1): Deferred Search Commit ([Search]/Enter/Esc) & Exact-Offset Syntax Diagnostics
+    {
+        auto check_err = [](const char* q, size_t expected_pos, const char* expected_substr) -> bool {
+            const auto pq = xcm::UiState::parse_search_query(q);
+            if (!pq.has_error || pq.error_pos != expected_pos ||
+                pq.error_message.find(expected_substr) == std::string::npos) {
+                std::fprintf(stderr,
+                             "[FAIL] Phase 19.5 diagnostic mismatch for '%s': has_err=%d pos=%zu (want %zu) msg='%s'\n",
+                             q, pq.has_error ? 1 : 0, pq.error_pos, expected_pos, pq.error_message.c_str());
+                return false;
+            }
+            return true;
+        };
+
+        if (!check_err("?artst=\"Daft Punk\"", 1, "Unknown attribute") ||
+            !check_err("  ?artst=\"Daft\"", 3, "Unknown attribute") ||
+            !check_err("?artist", 7, "Missing operator") ||
+            !check_err("?artist=\"Daft Punk", 8, "Unterminated quote") ||
+            !check_err("?artist=\"Daft\"foo", 14, "Expected '&' or '|'") ||
+            !check_err("?artist=\"Daft Punk\"|year>=2001", 20, "Cross-attribute '|'") ||
+            !check_err("?artist=\"Daft Punk\"|", 19, "Empty value") ||
+            !check_err("?artist=|\"Kavinsky\"", 8, "Empty value") ||
+            !check_err("?artist|album=\"Daft\"", 7, "Invalid '|'") ||
+            !check_err("?artist>=2001", 7, "numeric fields") ||
+            !check_err("?artist=\"Daft\"|>=2001", 15, "numeric fields") ||
+            !check_err("?year=abc", 6, "Invalid year") ||
+            !check_err("?bpm=fast", 5, "Invalid BPM") ||
+            !check_err("?length=long", 8, "Invalid duration") ||
+            !check_err("?size=huge", 6, "Invalid file size") ||
+            !check_err("?samplerate=cd", 12, "Invalid sample rate") ||
+            !check_err("?trackgain=loud", 11, "Invalid ReplayGain") ||
+            !check_err("?mir=maybe", 5, "Unknown MIR value") ||
+            !check_err("?source=cloud", 8, "Unknown source") ||
+            !check_err("?key=notakey", 5, "Unrecognized key")) {
+            return 1;
+        }
+
+        const auto valid_pq = xcm::UiState::parse_search_query(
+            "?artist=\"Daft Punk\"|\"Kavinsky\"&year<1990|>=2020&mir=true|stale&key=\"8A\"|\"Am\"");
+        if (valid_pq.has_error || !valid_pq.error_message.empty() || valid_pq.clauses.size() != 4) {
+            std::fprintf(stderr, "[FAIL] Phase 19.5 valid compound query unexpectedly reported an error: %s\n",
+                         valid_pq.error_message.c_str());
+            return 1;
+        }
+
+        // Deferred commit behavior: typing into search_input must NOT filter until commit_search_query()
+        xcm::UiState defer_ui;
+        defer_ui.init_defaults(nullptr, &db);
+        const size_t full_cnt = defer_ui.filtered_track_indices.size();
+        if (full_cnt < 2 || defer_ui.is_search_input_dirty() || defer_ui.active_parsed_query.has_error) {
+            std::fprintf(stderr, "[FAIL] Phase 19.5 initial deferred search state invalid.\n");
+            return 1;
+        }
+
+        std::snprintf(defer_ui.search_input, sizeof(defer_ui.search_input), "?artist=\"Nonexistent\"");
+        if (!defer_ui.is_search_input_dirty() ||
+            std::string(defer_ui.search_query) != "" ||
+            defer_ui.filtered_track_indices.size() != full_cnt) {
+            std::fprintf(stderr, "[FAIL] Phase 19.5 draft search_input prematurely altered active filter.\n");
+            return 1;
+        }
+
+        defer_ui.revert_search_input();
+        if (defer_ui.is_search_input_dirty() || std::string(defer_ui.search_input) != "") {
+            std::fprintf(stderr, "[FAIL] Phase 19.5 revert_search_input did not restore committed query.\n");
+            return 1;
+        }
+
+        // Commit an invalid structured query -> preserves search_input, surfaces active_parsed_query error, 0 matches
+        std::snprintf(defer_ui.search_input, sizeof(defer_ui.search_input), "?artist=\"Daft Punk\"|year>=2001");
+        defer_ui.commit_search_query();
+        if (defer_ui.is_search_input_dirty() ||
+            !defer_ui.active_parsed_query.has_error ||
+            defer_ui.active_parsed_query.error_pos != 20 ||
+            !defer_ui.filtered_track_indices.empty() ||
+            std::string(defer_ui.search_input) != "?artist=\"Daft Punk\"|year>=2001") {
+            std::fprintf(stderr, "[FAIL] Phase 19.5 committed syntax-error query did not preserve draft / report error.\n");
+            return 1;
+        }
+
+        // Clear restores full library and clears syntax error
+        defer_ui.clear_search_query();
+        if (defer_ui.is_search_input_dirty() ||
+            defer_ui.active_parsed_query.has_error ||
+            std::string(defer_ui.search_input) != "" ||
+            std::string(defer_ui.search_query) != "" ||
+            defer_ui.filtered_track_indices.size() != full_cnt) {
+            std::fprintf(stderr, "[FAIL] Phase 19.5 clear_search_query did not reset draft, error, and filter.\n");
+            return 1;
+        }
+
+        // Context-menu search_library_artist synchronizes both search_input and search_query cleanly
+        const std::string first_artist = defer_ui.all_tracks[0].artist;
+        if (!first_artist.empty()) {
+            defer_ui.search_library_artist(first_artist);
+            if (defer_ui.is_search_input_dirty() ||
+                std::string(defer_ui.search_input) != std::string(defer_ui.search_query) ||
+                defer_ui.active_parsed_query.has_error ||
+                defer_ui.filtered_track_indices.empty()) {
+                std::fprintf(stderr, "[FAIL] Phase 19.5 search_library_artist did not sync search_input & search_query.\n");
+                return 1;
+            }
+        }
+    }
+    std::printf("  [OK] Phase 19.5 Deferred Search Commit & Exact-Offset Structured Query Diagnostics\n");
+
     // 9. Track W: Cross-Platform UTF-8 <-> UTF-16 Multi-Script File I/O, TagLib, Decoder, Cover Art & M3U8
     {
         const fs::path uni_dir = tmp_dir / xcm::fs_from_utf8("Unicode_Čudna_Кино_夜の曲_밤편지");

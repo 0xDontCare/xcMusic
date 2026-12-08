@@ -432,6 +432,8 @@ void AppWindow::render_search_help_modal(const ThemePalette& pal) {
 
     ImGui::PushTextWrapPos(780.0f * s);
     ImGui::TextUnformatted(
+        "Execution: Press Enter or click [Search] to apply a query (Esc reverts unsent edits; [Clear] resets "
+        "immediately). Structured '?' syntax errors are reported inline with the exact column and reason.\n"
         "Free-Text Mode (no leading '?'): matches substrings (case-insensitive) across Title, Artist, "
         "Album, Genre, Album Artist, Composer, Publisher, Comment, and Filename.\n"
         "Structured Query Mode (starts with '?'): evaluates one or more attribute clauses left-to-right "
