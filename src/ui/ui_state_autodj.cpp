@@ -59,6 +59,7 @@ void UiState::trigger_mir_indexing_for_pool(bool force_reanalyze) {
 void UiState::rebuild_autodj_planner_pool() {
     autodj_pool_status = AutoDjPoolStatus{};
     std::unordered_set<uint64_t> seen_ids;
+    std::unordered_map<uint64_t, uint64_t> peer_mir_fallback_map;
     size_t remote_unanalyzed_cnt = 0;
 
     auto collect_track_index = [&](int idx) {
@@ -73,6 +74,10 @@ void UiState::rebuild_autodj_planner_pool() {
             return;
         }
         autodj_pool_status.pool_tracked_ids.push_back(t.track_id);
+        if (!t.is_remote_only() && t.mir_fallback_synthetic_id != 0) {
+            peer_mir_fallback_map[t.track_id] = t.mir_fallback_synthetic_id;
+            autodj_pool_status.peer_mir_fallback_count++;
+        }
         if (t.mir_status == 1 && t.mir_version >= kCurrentMirVersion) {
             autodj_pool_status.analyzed_fresh_count++;
         } else if (t.mir_status == 1 && t.mir_version >= kMinPlayableMirVersion) {
@@ -116,8 +121,11 @@ void UiState::rebuild_autodj_planner_pool() {
     autodj_pool_status.tracked_count = autodj_pool_status.pool_tracked_ids.size();
 
     if (db_manager) {
-        // Always pass pool_tracked_ids so offline peers & collapsed duplicates stay strictly excluded!
-        autodj_planner.rebuild_graph_from_db(*db_manager, &autodj_pool_status.pool_tracked_ids);
+        // Always pass pool_tracked_ids so offline peers & collapsed duplicates stay strictly excluded,
+        // along with any strict audio_hash peer MIR fallback mappings for local tracks.
+        autodj_planner.rebuild_graph_from_db(*db_manager,
+                                             &autodj_pool_status.pool_tracked_ids,
+                                             &peer_mir_fallback_map);
     } else {
         autodj_planner.set_track_pool({});
     }

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(xcMusic
-    VERSION 1.1.1
+    VERSION 1.2.0
     DESCRIPTION "High-density cross-platform (Linux/Wayland & Windows 7+) music player with Classical DSP AutoDJ Engine"
     LANGUAGES C CXX
 )
@@ -174,6 +174,7 @@ endif()
 # -----------------------------------------------------------------------------
 set(_XCMUSIC_PLATFORM_SRCS
     src/platform/platform_fs.cpp
+    src/platform/single_instance.cpp
 )
 if(WIN32)
     list(APPEND _XCMUSIC_PLATFORM_SRCS

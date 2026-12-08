@@ -130,9 +130,15 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
             const float input_w = std::max(100.0f * s,
                                            kContentWidth - (8.0f * s + srch_lbl_w + 8.0f * s + clr_w + rst_w + rsc_w + sb_sp * 3.0f + 8.0f * s));
             ImGui::SetNextItemWidth(input_w);
-            if (ImGui::InputTextWithHint("##LibSearch", "Search or ?artist=\"Name\"&album=\"Title\"...",
+            if (ImGui::InputTextWithHint("##LibSearch", "Search or ?artist=\"A\"|\"B\"&year>=2010&mir=true...",
                                          state_.search_query, sizeof(state_.search_query))) {
                 state_.rebuild_library_filters();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Free text searches Title/Artist/Album/Genre/Filename.\n"
+                                  "Prefix with '?' for structured queries: '&' = AND across fields,\n"
+                                  "'|' = OR within one field (e.g. ?artist=\"Daft Punk\"|\"Kavinsky\"&mir=true).\n"
+                                  "See Help -> Search Query Reference... for full syntax.");
             }
 
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f * s, 0.0f));

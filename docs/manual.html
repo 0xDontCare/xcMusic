@@ -206,18 +206,34 @@
       <p><strong>Track Table Columns:</strong> Right-click any table header to show/hide any of the 29 columns (including <code>Source</code>, <code>BPM</code>, <code>Key</code>, <code>Track Gain</code>, <code>Album Gain</code>, <code>Rating</code>, <code>Play Count</code>, <code>Codec</code>, <code>Bitrate</code>, <code>File Size</code>) or trigger <strong>Auto-Fit</strong>. Drag column headers to reorder.</p>
 
       <h3>Search &amp; Relational Query Syntax (<code>?</code>)</h3>
-      <p>Type normal text to search across Title, Artist, Album, Genre, and Filename, or prefix with <code>?</code> for structured field queries chained with <code>&amp;</code>. Numeric fields support <code>=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, and <code>&gt;=</code> (tracks missing a numeric tag are automatically excluded from <code>&lt;</code>/<code>&lt;=</code> comparisons).</p>
+      <p>The Local Media search bar operates in two modes:</p>
+      <ul>
+        <li><strong>Free-Text Mode (no leading <code>?</code>):</strong> Performs case-insensitive substring matching across Title, Artist, Album, Genre, Album Artist, Composer, Publisher, Comment, and Filename.</li>
+        <li><strong>Structured Query Mode (starts with <code>?</code>):</strong> Evaluates exact attribute filters and numerical comparisons chained left-to-right with <code>&amp;</code> (logical <strong>AND</strong>). Attribute names ignore case, spaces, hyphens, and underscores (for example, <code>album_artist</code>, <code>album-artist</code>, and <code>albumartist</code> are equivalent).</li>
+      </ul>
+      <h4>Operators, Quoting &amp; Attribute-Scoped OR (<code>|</code>)</h4>
+      <ul>
+        <li><strong>Logical AND across attributes (<code>&amp;</code>):</strong> Combine independent attribute filters &mdash; every clause must match (e.g., <code>?artist="Daft Punk"&amp;year&gt;=2001&amp;mir=true</code>).</li>
+        <li><strong>Attribute-Scoped OR within one attribute (<code>|</code>):</strong> Chain multiple candidate values or numerical comparisons under a <em>single</em> attribute (e.g., <code>?artist="Daft Punk"|"Kavinsky"</code>, <code>?codec=FLAC|Opus</code>, <code>?year=2001|2005</code>, or disjoint ranges like <code>?year&lt;1990|&gt;=2020</code>).</li>
+        <li><strong>No Cross-Attribute OR:</strong> The <code>|</code> operator applies strictly to values of one attribute. Expressions that put a second attribute after <code>|</code> (such as <code>?artist="Daft Punk"|year&gt;=2001</code> or <code>?artist="Daft Punk"|album="Discovery"</code>) are rejected and match zero tracks.</li>
+        <li><strong>Quoting &amp; Escaping:</strong> Wrap values containing spaces, <code>&amp;</code>, <code>|</code>, <code>=</code>, <code>&lt;</code>, or <code>&gt;</code> in double (<code>"..."</code>) or single (<code>'...'</code>) quotes (e.g., <code>?title="Rock | Roll"|"A &amp; B"</code>). Escape literal quotes or backslashes with <code>\"</code> / <code>\\</code>.</li>
+        <li><strong>Relational Numeric Comparisons:</strong> Numeric fields accept <code>=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, and <code>&gt;=</code> in both direct form (<code>?year&lt;2017</code>, <code>?bpm&gt;=124</code>) and equals-prefixed form (<code>?year=&lt;2017</code>, <code>?bpm=&gt;=124</code>). Tracks missing a numeric tag (<code>0</code> or absent ReplayGain) are automatically excluded from <code>&lt;</code>/<code>&lt;=</code> comparisons.</li>
+      </ul>
       <table>
         <thead><tr><th>Query Example</th><th>Matches</th></tr></thead>
         <tbody>
-          <tr><td><code>?artist="Daft Punk"&amp;year&gt;=2001</code></td><td>Tracks by Daft Punk released in or after 2001</td></tr>
-          <tr><td><code>?bpm&gt;=122&amp;bpm&lt;=128&amp;key="8A"</code></td><td>Tracks between 122 and 128 BPM in A minor (8A)</td></tr>
+          <tr><td><code>?artist="Daft Punk"|"Kavinsky"&amp;year&gt;=2001</code></td><td>Tracks by either Daft Punk or Kavinsky released in or after 2001</td></tr>
+          <tr><td><code>?year&lt;1990|&gt;=2020&amp;codec=FLAC|Opus</code></td><td>FLAC or Opus tracks released before 1990 or from 2020 onward</td></tr>
+          <tr><td><code>?bpm&gt;=122&amp;bpm&lt;=128&amp;key="8A"|"9A"</code></td><td>Tracks between 122 and 128 BPM in Camelot 8A or 9A</td></tr>
           <tr><td><code>?rating&gt;=4&amp;length&gt;=3:30&amp;length&lt;=6:00</code></td><td>4+ star tracks between 3m30s and 6m00s long</td></tr>
-          <tr><td><code>?filesize&gt;=25MB&amp;codec="FLAC"</code></td><td>Lossless FLAC tracks 25 MB or larger</td></tr>
-          <tr><td><code>?source="Both"</code> or <code>?source="LAN"</code></td><td>Tracks available both locally and on LAN, or only from a peer</td></tr>
+          <tr><td><code>?filesize&gt;=25MB&amp;samplerate&gt;=48kHz</code></td><td>High-resolution tracks 25 MB or larger at 48 kHz+</td></tr>
+          <tr><td><code>?source="Local"|"Both"</code> or <code>?source="LAN"</code></td><td>Tracks available on local disk (with or without LAN copies), or only from a peer</td></tr>
+          <tr><td><code>?mir=true</code> / <code>?mir=false</code></td><td>Tracks ready for AutoDJ (playable MIR &ge; v4, including peer MIR fallback) vs. unanalyzed tracks</td></tr>
+          <tr><td><code>?mir=false|stale</code> or <code>?mir=peer</code></td><td>Tracks needing <code>[Analyze MIR]</code> (missing or legacy v4), or tracks using peer MIR data</td></tr>
         </tbody>
       </table>
-      <p>Supported numeric fields: <code>year</code>, <code>track</code>, <code>disc</code>, <code>rating</code>, <code>bpm</code>, <code>length</code>/<code>duration</code> (seconds or <code>MM:SS</code>), <code>bitrate</code> (kbps), <code>playcount</code>, <code>filesize</code> (bytes/<code>KB</code>/<code>MB</code>), <code>samplerate</code> (Hz), <code>trackgain</code> (dB), and <code>albumgain</code> (dB).</p>
+      <p><strong>Text &amp; Status Fields:</strong> <code>artist</code>, <code>album</code>, <code>title</code>, <code>genre</code>, <code>albumartist</code>, <code>composer</code>, <code>publisher</code>/<code>label</code>, <code>comment</code>, <code>key</code>/<code>camelot</code>/<code>initialkey</code>, <code>type</code>/<code>codec</code>, <code>ext</code>/<code>extension</code>, <code>filename</code>, <code>filepath</code>/<code>path</code>, <code>source</code>/<code>location</code> (<code>Local</code>, <code>Both</code>, <code>Peer(s)</code>/<code>LAN</code>), and <code>mir</code>/<code>hasmir</code>/<code>mirstatus</code> (<code>true</code>/<code>false</code>, <code>yes</code>/<code>no</code>, <code>1</code>/<code>0</code>, <code>v5</code>, <code>v4</code>/<code>stale</code>, <code>failed</code>, <code>local</code>, <code>peer</code>).</p>
+      <p><strong>Numeric Fields:</strong> <code>year</code>/<code>date</code>, <code>track</code>, <code>disc</code>, <code>rating</code> (0&ndash;5), <code>bpm</code>, <code>length</code>/<code>duration</code> (seconds, <code>MM:SS</code>, <code>HH:MM:SS</code>, or <code>s</code>/<code>m</code>/<code>h</code>), <code>bitrate</code> (<code>kbps</code>), <code>playcount</code>/<code>plays</code>, <code>filesize</code>/<code>size</code> (bytes, <code>KB</code>, <code>MB</code>, <code>GB</code>), <code>samplerate</code> (<code>Hz</code>/<code>kHz</code>), <code>trackgain</code> (<code>dB</code>), and <code>albumgain</code> (<code>dB</code>).</p>
     </section>
 
     <section id="metadata-replaygain">
@@ -247,6 +263,7 @@
       <ul>
         <li>Select a <strong>Mix Pool</strong> (<code>Current Queue</code>, <code>Entire Library</code>, or <code>Active Filter View</code>) and click <strong>[Analyze MIR]</strong>. AutoDJ requires at least 2 analyzed tracks in the selected pool.</li>
         <li>If your files already contain standard tags such as <code>BPM</code>/<code>TBPM</code>, <code>INITIALKEY</code>/<code>TKEY</code> (Musical, Camelot, or OpenKey), <code>REPLAYGAIN_TRACK_GAIN</code>, or <code>MOOD</code>, xcMusic honors those tags directly and uses tagged tracks as calibration references to improve accuracy on untagged tracks.</li>
+        <li><strong>Peer MIR Fallback:</strong> If a local track has not been analyzed on this machine yet, xcMusic automatically borrows synced MIR data from a paired LAN computer carrying the exact same audio payload (identical <code>audio_hash</code>) &mdash; even while that peer is offline &mdash; without duplicating database blobs. Shift-clicking <strong>[Analyze MIR]</strong> forces native local re-analysis anytime.</li>
         <li>During AutoDJ playback, pressing <strong>Next</strong> (<kbd>N</kbd>) smoothly skips Deck A to just before its scheduled Out-Cue to trigger the planned transition rather than making a hard cut.</li>
       </ul>
       <h3>10 Built-In Transition Strategies (<code>T1</code>&ndash;<code>T10</code>)</h3>
@@ -339,8 +356,9 @@
           <tr><td><kbd>Ctrl</kbd>+<kbd>Q</kbd></td><td>Quit xcMusic</td></tr>
         </tbody>
       </table>
-      <h3>Command-Line Flags</h3>
+      <h3>Command-Line Flags &amp; Single-Instance Behavior</h3>
       <pre>xcMusic [--portable] [--db-path &lt;file&gt;] [--print-paths] [--version] [audio files or folders...]</pre>
+      <p>xcMusic enforces a single running instance per user/machine. Launching xcMusic a second time restores and focuses the existing window (even when hidden to tray) and forwards any audio files or folders passed on the command line to enqueue and play immediately. Info-only flags (<code>--help</code>, <code>--version</code>, <code>--print-paths</code>) run independently without affecting an active window.</p>
       <p>Desktop integration includes <strong>MPRIS2 + StatusNotifierItem</strong> system tray controls on Linux, and <strong>Win32 System Tray + Windows 7 Taskbar Progress / Aero Peek Thumbnail Buttons + Global Media Keys</strong> on Windows.</p>
     </section>
 

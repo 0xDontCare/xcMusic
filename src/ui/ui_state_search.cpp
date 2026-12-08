@@ -34,12 +34,66 @@ void UiState::search_library_album(const std::string& album) {
 }
 
 // =============================================================================
-// Focused Structured & Relational Query Search Engine (Phase 7 & Phase 15)
-// Supports exact field matching (?artist="Name"&album="Title") and relational
-// numeric comparisons (=, <, <=, >, >=) in both operator-after-equals
-// (?year=<2017, ?bpm=>=124) and direct operator (?year<2017, ?bpm>=124) forms.
+// Focused Structured & Relational Query Search Engine (Phase 7, Phase 15 & Phase 19)
+// Supports exact field matching (?artist="Name"&album="Title"), attribute-scoped OR
+// chaining (?artist="Daft Punk"|"Kavinsky", ?year<1990|>=2020), MIR readiness queries
+// (?mir=true|false|v5|v4|stale|failed|local|peer), and relational numeric comparisons
+// (=, <, <=, >, >=) in both operator-after-equals and direct operator forms.
+// Cross-attribute OR expressions (?artist="Daft Punk"|year>=2001) are invalidated.
 // =============================================================================
 namespace {
+
+bool parse_leading_compare_op(const std::string& s, size_t& i, bool allow_eq, SearchCompareOp& out_op) {
+    const size_t n = s.size();
+    if (i >= n) return false;
+    if (s[i] == '<') {
+        if (i + 1 < n && s[i + 1] == '=') {
+            out_op = SearchCompareOp::Le;
+            i += 2;
+        } else {
+            out_op = SearchCompareOp::Lt;
+            i += 1;
+        }
+        return true;
+    }
+    if (s[i] == '>') {
+        if (i + 1 < n && s[i + 1] == '=') {
+            out_op = SearchCompareOp::Ge;
+            i += 2;
+        } else {
+            out_op = SearchCompareOp::Gt;
+            i += 1;
+        }
+        return true;
+    }
+    if (allow_eq && s[i] == '=') {
+        ++i;
+        out_op = SearchCompareOp::Eq;
+        while (i < n && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        // Support operator-after-equals (=<=, =<, =>=, =>)
+        SearchCompareOp sub_op = SearchCompareOp::Eq;
+        if (parse_leading_compare_op(s, i, false, sub_op)) {
+            out_op = sub_op;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool is_numeric_or_relational_field(const std::string& f) {
+    return f == "year" || f == "date" ||
+           f == "track" || f == "tracknum" || f == "tracknumber" ||
+           f == "disc" || f == "discnum" || f == "discnumber" ||
+           f == "rating" ||
+           f == "playcount" || f == "plays" ||
+           f == "bpm" ||
+           f == "length" || f == "duration" ||
+           f == "bitrate" ||
+           f == "filesize" || f == "size" ||
+           f == "samplerate" ||
+           f == "trackgain" ||
+           f == "albumgain";
+}
 
 bool compare_double_op(double actual, SearchCompareOp op, double target, double eq_tol) {
     switch (op) {
@@ -258,82 +312,146 @@ ParsedSearchQuery UiState::parse_search_query(const std::string& raw_query) {
 
         if (i >= n || trimmed[i] == '&') {
             if (!field_key.empty()) {
-                res.clauses.push_back({field_key, SearchCompareOp::Eq, ""});
+                SearchQueryClause cl;
+                cl.field = std::move(field_key);
+                cl.op    = SearchCompareOp::Eq;
+                cl.value = "";
+                cl.alternatives.push_back({SearchCompareOp::Eq, "", false});
+                if (cl.field.find('|') != std::string::npos) {
+                    cl.invalid = true;
+                }
+                res.clauses.push_back(std::move(cl));
             }
             if (i < n && trimmed[i] == '&') ++i;
             continue;
         }
 
-        // Parse direct operator (<, <=, >, >=) or '=' optionally followed by (<, <=, >, >=)
-        SearchCompareOp op = SearchCompareOp::Eq;
-        if (trimmed[i] == '<') {
-            if (i + 1 < n && trimmed[i + 1] == '=') {
-                op = SearchCompareOp::Le;
-                i += 2;
-            } else {
-                op = SearchCompareOp::Lt;
-                i += 1;
-            }
-        } else if (trimmed[i] == '>') {
-            if (i + 1 < n && trimmed[i + 1] == '=') {
-                op = SearchCompareOp::Ge;
-                i += 2;
-            } else {
-                op = SearchCompareOp::Gt;
-                i += 1;
-            }
-        } else {
-            ++i; // Consume '='
-            while (i < n && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
-            if (i < n && trimmed[i] == '<') {
-                if (i + 1 < n && trimmed[i + 1] == '=') {
-                    op = SearchCompareOp::Le;
-                    i += 2;
-                } else {
-                    op = SearchCompareOp::Lt;
-                    i += 1;
-                }
-            } else if (i < n && trimmed[i] == '>') {
-                if (i + 1 < n && trimmed[i + 1] == '=') {
-                    op = SearchCompareOp::Ge;
-                    i += 2;
-                } else {
-                    op = SearchCompareOp::Gt;
-                    i += 1;
-                }
-            }
+        // Parse initial operator (<, <=, >, >=) or '=' optionally followed by (<, <=, >, >=)
+        SearchCompareOp first_op = SearchCompareOp::Eq;
+        parse_leading_compare_op(trimmed, i, true, first_op);
+
+        SearchQueryClause cl;
+        cl.field = std::move(field_key);
+        if (cl.field.find('|') != std::string::npos) {
+            cl.invalid = true;
         }
 
-        while (i < n && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+        bool saw_pipe = false;
+        size_t branch_idx = 0;
 
-        std::string val;
-        if (i < n && (trimmed[i] == '"' || trimmed[i] == '\'')) {
-            char quote = trimmed[i++];
-            while (i < n) {
-                if (trimmed[i] == '\\' && i + 1 < n) {
-                    val.push_back(trimmed[i + 1]);
-                    i += 2;
-                    continue;
+        while (true) {
+            while (i < n && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+
+            SearchCompareOp branch_op = (branch_idx == 0) ? first_op : SearchCompareOp::Eq;
+            if (branch_idx > 0) {
+                // Allow per-branch operators under the same attribute (e.g. ?year<1990|>=2020 or ?year<1990|=2005)
+                if (i < n && (trimmed[i] == '<' || trimmed[i] == '>' || trimmed[i] == '=')) {
+                    parse_leading_compare_op(trimmed, i, true, branch_op);
+                    while (i < n && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
                 }
-                if (trimmed[i] == quote) {
+            }
+
+            std::string val;
+            bool quoted = false;
+            if (i < n && (trimmed[i] == '"' || trimmed[i] == '\'')) {
+                quoted = true;
+                char quote = trimmed[i++];
+                while (i < n) {
+                    if (trimmed[i] == '\\' && i + 1 < n) {
+                        val.push_back(trimmed[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if (trimmed[i] == quote) {
+                        ++i;
+                        break;
+                    }
+                    val.push_back(trimmed[i++]);
+                }
+                while (i < n && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+                // Any unexpected non-delimiter characters immediately after closing quote invalidate the clause
+                if (i < n && trimmed[i] != '&' && trimmed[i] != '|') {
+                    cl.invalid = true;
+                    while (i < n && trimmed[i] != '&') {
+                        if (trimmed[i] == '"' || trimmed[i] == '\'') {
+                            char q2 = trimmed[i++];
+                            while (i < n && trimmed[i] != q2) {
+                                if (trimmed[i] == '\\' && i + 1 < n) ++i;
+                                ++i;
+                            }
+                            if (i < n) ++i;
+                        } else {
+                            ++i;
+                        }
+                    }
+                }
+            } else {
+                size_t val_start = i;
+                bool cross_attr_detected = false;
+                while (i < n && trimmed[i] != '&' && trimmed[i] != '|') {
+                    // Detect unquoted cross-attribute expressions after '|' (e.g. ?artist="Daft Punk"|year>=2001
+                    // or ?artist="Daft Punk"|album="Discovery" or ?artist="Daft Punk"|?year>=2001)
+                    if (branch_idx > 0 &&
+                        (trimmed[i] == '=' || trimmed[i] == '<' || trimmed[i] == '>' ||
+                         (i == val_start && trimmed[i] == '?'))) {
+                        cross_attr_detected = true;
+                    }
+                    if (cross_attr_detected && (trimmed[i] == '"' || trimmed[i] == '\'')) {
+                        // Consume quoted tail cleanly so '&' inside the invalid branch doesn't split wrongly
+                        char q2 = trimmed[i++];
+                        while (i < n && trimmed[i] != q2) {
+                            if (trimmed[i] == '\\' && i + 1 < n) ++i;
+                            ++i;
+                        }
+                        if (i < n) ++i;
+                        continue;
+                    }
                     ++i;
+                }
+                val = trim_str(trimmed.substr(val_start, i - val_start));
+                if (cross_attr_detected) {
+                    cl.invalid = true;
+                }
+            }
+
+            if (saw_pipe && !quoted && val.empty()) {
+                // Reject dangling/empty unquoted OR branches such as ?artist="Daft Punk"| or ?artist=|"Kavinsky"
+                cl.invalid = true;
+            }
+
+            if (branch_idx == 0) {
+                cl.op    = branch_op;
+                cl.value = val;
+            }
+            cl.alternatives.push_back({branch_op, std::move(val), quoted});
+            ++branch_idx;
+
+            if (i < n && trimmed[i] == '|') {
+                if (branch_idx == 1 && !cl.alternatives[0].quoted && cl.alternatives[0].value.empty()) {
+                    cl.invalid = true;
+                }
+                saw_pipe = true;
+                ++i; // Consume '|' and parse next alternative for the SAME attribute
+                continue;
+            }
+            if (i < n && trimmed[i] == '&') {
+                ++i; // Consume '&' and finish this clause
+            }
+            break;
+        }
+
+        // Non-numeric fields never permit relational operators (<, <=, >, >=) on any branch
+        if (!cl.invalid && !cl.field.empty() && !is_numeric_or_relational_field(cl.field)) {
+            for (const auto& br : cl.alternatives) {
+                if (br.op != SearchCompareOp::Eq) {
+                    cl.invalid = true;
                     break;
                 }
-                val.push_back(trimmed[i++]);
             }
-            while (i < n && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
-            if (i < n && trimmed[i] == '&') ++i;
-        } else {
-            size_t val_start = i;
-            while (i < n && trimmed[i] != '&') {
-                ++i;
-            }
-            val = trim_str(trimmed.substr(val_start, i - val_start));
-            if (i < n && trimmed[i] == '&') ++i;
         }
 
-        if (!field_key.empty()) {
-            res.clauses.push_back({std::move(field_key), op, std::move(val)});
+        if (!cl.field.empty()) {
+            res.clauses.push_back(std::move(cl));
         }
     }
 
@@ -359,124 +477,167 @@ bool UiState::matches_search_query(const UiTrack& t, const ParsedSearchQuery& pa
         return true;
     }
 
-    for (const auto& cl : parsed.clauses) {
-        const std::string& f = cl.field;
-        const std::string& v = cl.value;
-        const SearchCompareOp op = cl.op;
-        bool ok = false;
-
+    auto match_single_branch = [&](const std::string& f, SearchCompareOp op, const std::string& v) -> bool {
         // Text / exact-match fields (only accept '=' comparison)
         if (f == "artist") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.artist, v);
-        } else if (f == "album") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.album, v);
-        } else if (f == "title") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.title, v);
-        } else if (f == "genre") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.genre, v);
-        } else if (f == "albumartist") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.album_artist, v);
-        } else if (f == "composer") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.composer, v);
-        } else if (f == "publisher" || f == "label") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.publisher, v);
-        } else if (f == "comment") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.comment, v);
-        } else if (f == "key" || f == "camelot" || f == "initialkey") {
-            if (op == SearchCompareOp::Eq) {
-                int parsed_k = LibraryScanner::parse_camelot_key_tag(v);
-                if (parsed_k >= 0) {
-                    ok = (t.camelot_key == static_cast<uint8_t>(parsed_k));
-                } else {
-                    ok = equals_case_insensitive(UiState::camelot_key_name(t.camelot_key), v);
-                }
-            }
-        } else if (f == "type" || f == "codec") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.codec_type, v);
-        } else if (f == "ext" || f == "extension") {
-            if (op == SearchCompareOp::Eq) {
-                std::string norm_v = v;
-                if (!norm_v.empty() && norm_v[0] != '.') norm_v.insert(norm_v.begin(), '.');
-                ok = equals_case_insensitive(t.extension, norm_v);
-            }
-        } else if (f == "filename") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.filename, v);
-        } else if (f == "filepath" || f == "path") {
-            ok = (op == SearchCompareOp::Eq) && equals_case_insensitive(t.filepath, v);
-        } else if (f == "source" || f == "location") {
-            if (op == SearchCompareOp::Eq) {
-                std::string nv = lower_strip_key(v);
-                if (nv == "local" || nv == "localonly") {
-                    ok = (t.source_kind == TrackSourceKind::LocalOnly);
-                } else if (nv == "both" || nv == "shared") {
-                    ok = (t.source_kind == TrackSourceKind::Both);
-                } else if (nv == "peer" || nv == "peers" || nv == "peer(s)" || nv == "lan" || nv == "remote") {
-                    ok = (t.source_kind == TrackSourceKind::PeersOnly);
-                } else {
-                    ok = equals_case_insensitive(t.source_label(), v);
-                }
-            }
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.artist, v);
         }
-        // Relational numeric fields (Phase 15)
-        else if (f == "year" || f == "date") {
+        if (f == "album") {
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.album, v);
+        }
+        if (f == "title") {
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.title, v);
+        }
+        if (f == "genre") {
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.genre, v);
+        }
+        if (f == "albumartist") {
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.album_artist, v);
+        }
+        if (f == "composer") {
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.composer, v);
+        }
+        if (f == "publisher" || f == "label") {
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.publisher, v);
+        }
+        if (f == "comment") {
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.comment, v);
+        }
+        if (f == "key" || f == "camelot" || f == "initialkey") {
+            if (op != SearchCompareOp::Eq) return false;
+            int parsed_k = LibraryScanner::parse_camelot_key_tag(v);
+            if (parsed_k >= 0) {
+                return (t.camelot_key == static_cast<uint8_t>(parsed_k));
+            }
+            return equals_case_insensitive(UiState::camelot_key_name(t.camelot_key), v);
+        }
+        if (f == "type" || f == "codec") {
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.codec_type, v);
+        }
+        if (f == "ext" || f == "extension") {
+            if (op != SearchCompareOp::Eq) return false;
+            std::string norm_v = v;
+            if (!norm_v.empty() && norm_v[0] != '.') norm_v.insert(norm_v.begin(), '.');
+            return equals_case_insensitive(t.extension, norm_v);
+        }
+        if (f == "filename") {
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.filename, v);
+        }
+        if (f == "filepath" || f == "path") {
+            return (op == SearchCompareOp::Eq) && equals_case_insensitive(t.filepath, v);
+        }
+        if (f == "source" || f == "location") {
+            if (op != SearchCompareOp::Eq) return false;
+            std::string nv = lower_strip_key(v);
+            if (nv == "local" || nv == "localonly") {
+                return (t.source_kind == TrackSourceKind::LocalOnly);
+            }
+            if (nv == "both" || nv == "shared") {
+                return (t.source_kind == TrackSourceKind::Both);
+            }
+            if (nv == "peer" || nv == "peers" || nv == "peer(s)" || nv == "lan" || nv == "remote") {
+                return (t.source_kind == TrackSourceKind::PeersOnly);
+            }
+            return equals_case_insensitive(t.source_label(), v);
+        }
+        if (f == "mir" || f == "hasmir" || f == "mirstatus") {
+            if (op != SearchCompareOp::Eq) return false;
+            const std::string nv = lower_strip_key(v);
+            const bool has_playable = t.in_library && t.mir_status == 1 && t.mir_version >= kMinPlayableMirVersion;
+            if (nv == "true" || nv == "yes" || nv == "1" || nv == "ready" || nv == "analyzed" || nv == "done") {
+                return has_playable;
+            }
+            if (nv == "false" || nv == "no" || nv == "0" || nv == "none" || nv == "missing" ||
+                nv == "pending" || nv == "unanalyzed") {
+                return !has_playable;
+            }
+            if (nv == "v5" || nv == "fresh" || nv == "current") {
+                return has_playable && t.mir_version >= kCurrentMirVersion;
+            }
+            if (nv == "v4" || nv == "stale" || nv == "compat" || nv == "legacy" || nv == "outdated") {
+                return has_playable && t.mir_version < kCurrentMirVersion;
+            }
+            if (nv == "failed" || nv == "error") {
+                return t.in_library && t.mir_status == 2;
+            }
+            if (nv == "local") {
+                if (!has_playable) return false;
+                return (t.mir_origin == TrackMirOrigin::Local) ||
+                       (t.mir_origin == TrackMirOrigin::None && !t.is_remote_only());
+            }
+            if (nv == "peer" || nv == "lan" || nv == "remote" || nv == "fallback") {
+                if (!has_playable) return false;
+                return (t.mir_origin == TrackMirOrigin::Peer) ||
+                       (t.mir_origin == TrackMirOrigin::None && t.is_remote_only());
+            }
+            return false;
+        }
+
+        // Relational numeric fields (Phase 15 & Phase 19)
+        if (f == "year" || f == "date") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             if (nop == SearchCompareOp::Eq && nval.empty()) {
-                ok = (t.year <= 0);
-            } else {
-                int64_t q_yr = 0;
-                if (parse_strict_int(nval, q_yr)) {
-                    if (t.year <= 0) {
-                        ok = false; // Exclude unset year (0) from all numeric comparisons
-                    } else {
-                        ok = compare_int_op(t.year, nop, q_yr);
-                    }
-                }
+                return (t.year <= 0);
             }
-        } else if (f == "track" || f == "tracknum" || f == "tracknumber") {
+            int64_t q_yr = 0;
+            if (parse_strict_int(nval, q_yr)) {
+                if (t.year <= 0) return false; // Exclude unset year (0) from all numeric comparisons
+                return compare_int_op(t.year, nop, q_yr);
+            }
+            return false;
+        }
+        if (f == "track" || f == "tracknum" || f == "tracknumber") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             int64_t q_trk = 0;
             if (parse_strict_int(nval, q_trk)) {
                 if (t.track_num <= 0 && (nop == SearchCompareOp::Lt || nop == SearchCompareOp::Le)) {
-                    ok = false; // Exclude unset track # from < / <=
-                } else if (t.track_num <= 0 && nop != SearchCompareOp::Eq) {
-                    ok = false;
-                } else {
-                    ok = compare_int_op(t.track_num, nop, q_trk);
+                    return false; // Exclude unset track # from < / <=
                 }
+                if (t.track_num <= 0 && nop != SearchCompareOp::Eq) {
+                    return false;
+                }
+                return compare_int_op(t.track_num, nop, q_trk);
             }
-        } else if (f == "disc" || f == "discnum" || f == "discnumber") {
+            return false;
+        }
+        if (f == "disc" || f == "discnum" || f == "discnumber") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             int64_t q_disc = 0;
             if (parse_strict_int(nval, q_disc)) {
                 if (t.disc_num <= 0 && nop != SearchCompareOp::Eq) {
-                    ok = false; // Exclude unset disc # from relational comparisons
-                } else {
-                    ok = compare_int_op(t.disc_num, nop, q_disc);
+                    return false; // Exclude unset disc # from relational comparisons
                 }
+                return compare_int_op(t.disc_num, nop, q_disc);
             }
-        } else if (f == "rating") {
+            return false;
+        }
+        if (f == "rating") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             int64_t q_rat = 0;
             if (parse_strict_int(nval, q_rat)) {
-                ok = compare_int_op(t.rating, nop, q_rat);
+                return compare_int_op(t.rating, nop, q_rat);
             }
-        } else if (f == "playcount" || f == "plays") {
+            return false;
+        }
+        if (f == "playcount" || f == "plays") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             int64_t q_pc = 0;
             if (parse_strict_int(nval, q_pc)) {
-                ok = compare_int_op(t.play_count, nop, q_pc);
+                return compare_int_op(t.play_count, nop, q_pc);
             }
-        } else if (f == "bpm") {
+            return false;
+        }
+        if (f == "bpm") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
@@ -484,93 +645,104 @@ bool UiState::matches_search_query(const UiTrack& t, const ParsedSearchQuery& pa
             std::string suf;
             bool has_dec = false;
             if (parse_number_and_suffix(nval, q_bpm, suf, has_dec) && (suf.empty() || suf == "bpm")) {
-                if (t.bpm <= 0.0f) {
-                    ok = false; // Exclude unset BPM (0)
-                } else {
-                    const double eq_tol = has_dec ? 0.06 : 0.50;
-                    ok = compare_double_op(static_cast<double>(t.bpm), nop, q_bpm, eq_tol);
-                }
+                if (t.bpm <= 0.0f) return false; // Exclude unset BPM (0)
+                const double eq_tol = has_dec ? 0.06 : 0.50;
+                return compare_double_op(static_cast<double>(t.bpm), nop, q_bpm, eq_tol);
             }
-        } else if (f == "length" || f == "duration") {
+            return false;
+        }
+        if (f == "length" || f == "duration") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             double q_sec = 0.0;
             bool has_dec = false;
             if (parse_duration_seconds(nval, q_sec, has_dec)) {
-                if (t.duration_sec <= 0.0 && nop != SearchCompareOp::Eq) {
-                    ok = false; // Exclude unset duration
-                } else {
-                    const double eq_tol = has_dec ? 0.06 : 0.50;
-                    ok = compare_double_op(t.duration_sec, nop, q_sec, eq_tol);
-                }
+                if (t.duration_sec <= 0.0 && nop != SearchCompareOp::Eq) return false;
+                const double eq_tol = has_dec ? 0.06 : 0.50;
+                return compare_double_op(t.duration_sec, nop, q_sec, eq_tol);
             }
-        } else if (f == "bitrate") {
+            return false;
+        }
+        if (f == "bitrate") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             double q_kbps = 0.0;
             if (parse_bitrate_kbps(nval, q_kbps)) {
-                if (t.bitrate_kbps <= 0) {
-                    ok = false; // Exclude unset bitrate (0)
-                } else {
-                    ok = compare_double_op(static_cast<double>(t.bitrate_kbps), nop, q_kbps, 0.5);
-                }
+                if (t.bitrate_kbps <= 0) return false; // Exclude unset bitrate (0)
+                return compare_double_op(static_cast<double>(t.bitrate_kbps), nop, q_kbps, 0.5);
             }
-        } else if (f == "filesize" || f == "size") {
+            return false;
+        }
+        if (f == "filesize" || f == "size") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             double q_bytes = 0.0;
             double unit_mult = 1.0;
             if (parse_file_size_bytes(nval, q_bytes, unit_mult)) {
-                if (t.file_size_bytes == 0) {
-                    ok = false; // Exclude unset file size (0)
-                } else {
-                    const double eq_tol = (unit_mult > 1.0) ? std::max(1.0, unit_mult * 0.005) : 0.5;
-                    ok = compare_double_op(static_cast<double>(t.file_size_bytes), nop, q_bytes, eq_tol);
-                }
+                if (t.file_size_bytes == 0) return false; // Exclude unset file size (0)
+                const double eq_tol = (unit_mult > 1.0) ? std::max(1.0, unit_mult * 0.005) : 0.5;
+                return compare_double_op(static_cast<double>(t.file_size_bytes), nop, q_bytes, eq_tol);
             }
-        } else if (f == "samplerate") {
+            return false;
+        }
+        if (f == "samplerate") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             double q_hz = 0.0;
             if (parse_sample_rate_hz(nval, q_hz)) {
-                if (t.sample_rate_hz <= 0) {
-                    ok = false; // Exclude unset sample rate (0)
-                } else {
-                    ok = compare_double_op(static_cast<double>(t.sample_rate_hz), nop, q_hz, 0.5);
-                }
+                if (t.sample_rate_hz <= 0) return false; // Exclude unset sample rate (0)
+                return compare_double_op(static_cast<double>(t.sample_rate_hz), nop, q_hz, 0.5);
             }
-        } else if (f == "trackgain") {
+            return false;
+        }
+        if (f == "trackgain") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             if (nop == SearchCompareOp::Eq && nval.empty()) {
-                ok = !t.has_track_gain;
-            } else {
-                double q_db = 0.0;
-                if (t.has_track_gain && parse_gain_db(nval, q_db)) {
-                    ok = compare_double_op(static_cast<double>(t.track_gain_db), nop, q_db, 0.05);
-                }
+                return !t.has_track_gain;
             }
-        } else if (f == "albumgain") {
+            double q_db = 0.0;
+            if (t.has_track_gain && parse_gain_db(nval, q_db)) {
+                return compare_double_op(static_cast<double>(t.track_gain_db), nop, q_db, 0.05);
+            }
+            return false;
+        }
+        if (f == "albumgain") {
             SearchCompareOp nop;
             std::string nval;
             split_quoted_numeric_op(op, v, nop, nval);
             if (nop == SearchCompareOp::Eq && nval.empty()) {
-                ok = !t.has_album_gain;
-            } else {
-                double q_db = 0.0;
-                if (t.has_album_gain && parse_gain_db(nval, q_db)) {
-                    ok = compare_double_op(static_cast<double>(t.album_gain_db), nop, q_db, 0.05);
+                return !t.has_album_gain;
+            }
+            double q_db = 0.0;
+            if (t.has_album_gain && parse_gain_db(nval, q_db)) {
+                return compare_double_op(static_cast<double>(t.album_gain_db), nop, q_db, 0.05);
+            }
+            return false;
+        }
+        return false;
+    };
+
+    for (const auto& cl : parsed.clauses) {
+        if (cl.invalid) {
+            return false;
+        }
+        bool ok = false;
+        if (!cl.alternatives.empty()) {
+            for (const auto& br : cl.alternatives) {
+                if (match_single_branch(cl.field, br.op, br.value)) {
+                    ok = true;
+                    break;
                 }
             }
         } else {
-            ok = false;
+            ok = match_single_branch(cl.field, cl.op, cl.value);
         }
-
         if (!ok) {
             return false;
         }

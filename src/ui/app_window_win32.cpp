@@ -849,6 +849,7 @@ int AppWindow::backend_run_loop() {
         drain_pending_dialogs();
         state_.tick(dt_sec);
         process_mpris_and_tray();
+        process_single_instance_ipc();
 
         if (!ui_visible || !backend_ || !backend_->hwnd) {
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 40, QS_ALLINPUT);

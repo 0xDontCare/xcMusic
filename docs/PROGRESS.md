@@ -5,15 +5,57 @@
 ---
 
 ## Current Project State
-- **Current Phase**: **Release `v1.1.1` Completed & Tagged on `main` (Phase 18: LAN Idle CPU Fix & Resource Hardening, Tag-Calibrated MIR, Light/Aero Visualizer Cohesion, Plain-Language Shared Libraries UI, Interactive Pure-HTML/CSS Prototype, Unified `build/<target>/` + `scripts/clean.sh`, and Bundled Local HTML User Manual `docs/manual.html`)**.
-- **Active Branch**: `develop` (synced with `main` at **`v1.1.1`**).
+- **Current Phase**: **Release `v1.2.0` Completed & Tagged on `main` (Phase 19: Query Engine Attribute-Scoped `|` OR + `?mir` Filter + Expanded Docs, AutoDJ Strict `audio_hash` Dynamic Peer MIR Fallback, and Cross-Platform Single-Instance Lock + Local IPC Forwarding)**.
+- **Active Branch**: `develop` (synced with `main` at **`v1.2.0`**).
 - **Build Status**:
-  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug` -> `build/linux-debug/`, `7/7` CTest suites passing) and `Release` (`./scripts/package_linux.sh` -> `build/linux-release/`, `dist/xcMusic-v1.1.1-linux-x86_64.tar.gz` verified outside repo tree with `manual.html` bundled).
-  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug` -> `build/win64-debug/`, **live Windows 7 SP1 x64 QEMU VM execution: `7/7` suites passing** with exit code `0x00000000`) and `Release` (`./scripts/package_win7.sh` -> `build/win64-release/`, `dist/xcMusic-v1.1.1-win7-x64.zip` verified with `manual.html`, 15 runtime DLLs, and 0 Win8+/UCRT PE imports across 16 PE binaries).
+  - **Linux (`x86_64` Wayland)**: Zero compiler warnings in both `Debug` (`./scripts/build.sh Debug` -> `build/linux-debug/`, **`7/7` CTest suites passing**) and `Release` (`./scripts/package_linux.sh` -> `build/linux-release/`, `dist/xcMusic-v1.2.0-linux-x86_64.tar.gz` verified outside repo tree with `manual.html` bundled).
+  - **Windows 7 SP1+ (`x64` MinGW-w64 `_WIN32_WINNT=0x0601`)**: Zero compiler warnings in both `Debug` (`./scripts/build_win7.sh Debug` -> `build/win64-debug/`, **live Windows 7 SP1 x64 QEMU VM execution: `7/7` suites passing** + live dual-process single-instance check verified) and `Release` (`./scripts/package_win7.sh` -> `build/win64-release/`, `dist/xcMusic-v1.2.0-win7-x64.zip` verified with `manual.html`, 15 runtime DLLs, and 0 Win8+/UCRT PE imports across 16 PE binaries).
 
 ---
 
 ## Session Log
+
+### Session 37 — 2026-12-08: Release `v1.2.0` (Phase 19) — Query Engine `|` / `?mir`, AutoDJ Strict `audio_hash` Peer MIR Fallback & Cross-Platform Single-Instance Startup
+- **Completed**:
+  1. **Structured Query Engine Expansion & Documentation (`src/ui/ui_state.hpp`, `src/ui/ui_state_search.cpp`, `src/ui/panels/{media_library_panel,modals}.cpp`, `docs/manual.html`, `tests/test_db_library.cpp`)**:
+     - Added attribute-scoped OR (`|`) chaining inside `UiState::parse_search_query()` / `matches_search_query()` (`SearchQueryBranch` alternatives) across both text and numeric fields (`?artist="Daft Punk"|"Kavinsky"`, `?codec=FLAC|Opus`, `?year=2001|2005`, and per-branch numeric ranges like `?year<1990|>=2020`), while treating `|` inside quoted literals normally and strictly invalidating unquoted cross-attribute OR clauses (`?artist="Daft Punk"|year>=2001`, trailing/empty pipes, relational ops on text fields) so they match `0` tracks.
+     - Added the `?mir` (`hasmir`/`mirstatus`) attribute supporting boolean aliases (`true`/`false`/`yes`/`no`/`1`/`0`, matching playable MIR $\ge$ `v4` including peer fallback) plus optional granular states (`v5`, `v4`/`stale`, `failed`, `local`, `peer`) combinable with `|` (e.g., `?mir=false|stale`).
+     - Expanded query syntax reference and examples in `docs/manual.html`, `Help -> Search Query Reference...`, and Local Media search tooltip/placeholder.
+  2. **AutoDJ Strict `audio_hash` Dynamic Peer MIR Fallback (`src/ui/ui_state.hpp`, `src/ui/ui_state_core.cpp`, `src/ui/ui_state_autodj.cpp`, `src/autodj/planner.{hpp,cpp}`, `src/ui/panels/{autodj_panel,modals}.cpp`, `tests/test_lan_mesh.cpp`)**:
+     - Added `TrackMirOrigin` provenance (`None`/`Local`/`Peer`) and dynamic runtime fallback in `UiState::reload_from_database()` and `AutoDjPlanner::rebuild_graph_from_db()` borrowing synced `remote_autodj_analysis` / `remote_autodj_cues` matched strictly by identical `audio_hash` (preferring higher MIR version, then online unmuted peers, while remaining usable from cached peer data offline and syncing authoritative SQLite `network_peers.muted` flags).
+     - Preserved zero DB blob duplication into local `autodj_analysis`, honored local authoritative `tag_bpm` / `tag_camelot_key` / `OVR_CAMELOT_KEY` overrides on top of borrowed cues/beat-grids, unblocked AutoDJ Mix Pool readiness immediately, skipped redundant `[Analyze MIR]` work on `v5` peer-covered tracks (while `Shift+Click` Force Re-analyze computes native local MIR), upgraded local `v4` tracks via peer `v5` fallback, and surfaced peer-fallback provenance in File Properties & AutoDJ tooltips.
+  3. **Cross-Platform Single-Instance Lock & Local IPC Forwarding (`src/platform/single_instance.{hpp,cpp}`, `src/main.cpp`, `src/ui/app_window*.cpp`, `CMakeLists.txt`, `tests/test_mpris.cpp`)**:
+     - Implemented `SingleInstanceGuard` using POSIX `flock` + `AF_UNIX` stream socket + self-pipe wakeup under `$XDG_RUNTIME_DIR/xcMusic/` on Linux and Win32 `CreateMutexW` (`Local\...`) + pre-created overlapped Named Pipe (`\\.\pipe\xcMusic_IPC_s<session>_<id>`) + `AllowSetForegroundWindow` on Windows 7 SP1+.
+     - Wired `src/main.cpp` so info-only CLI flags (`-h`/`--help`, `-v`/`--version`, `--print-paths`) bypass the lock while secondary launches resolve relative CLI paths, forward activation + audio file/folder paths over IPC to restore/focus the primary window (even from Close-to-Tray or minimized) and enqueue/play cleanly, and exit `0`.
+  4. **Release `v1.2.0` Verification, Dual-OS Packaging & Tagging (`src/core/version.hpp`, `CMakeLists.txt`, `packaging/win7/xcmusic.{rc,manifest}`, `dist/`, `main`)**:
+     - Bumped version metadata to **`v1.2.0`** (`2026-12-08`), verified `0` compiler warnings across Linux `Debug` (`7/7` CTest passing) and Windows 7 SP1 `Debug` (**live Win7 SP1 QEMU VM: `7/7` suites passing** + live dual-process `xcMusic.exe --portable` single-instance handoff & clean `WM_CLOSE` exit), and built & verified final portable bundles `dist/xcMusic-v1.2.0-linux-x86_64.tar.gz` and `dist/xcMusic-v1.2.0-win7-x64.zip`.
+     - Committed Phase 19 on `develop`, merged `develop` $\rightarrow$ `main` (`--no-ff`), created annotated release tag **`v1.2.0`**, and returned to `develop`.
+- **Immediate Next Steps for Next Session**:
+  1. Implement **Patch `v1.2.1` (Phase 19.5)** directly on `develop`: explicit search commit (`[Search]` button / `Enter` key, or configurable debounce) with structured query syntax error diagnostics highlighting where a malformed `?` query failed.
+  2. Branch the next dedicated parallel feature track off `develop`:
+     - **Track L1 (`feat/advanced-library`)**: Many-to-many relational artists/albums/releases schema, multi-release local recording deduplication, opt-in `"Advanced Library Management"` with mandatory destructive-change preview, and cross-system DB + library migration.
+     - **Track N2 (`feat/live-radio`)**: Live Ogg/Opus internet radio broadcast, Null Audio Sink, host user/QR auth, headless terminal/CMD mode (`--headless`), and native Android remote/listener companion app (`clients/android/`).
+
+### Session 36 — 2026-12-08: Roadmap & Architecture Planning — Phase 19 (`v1.2.0`) Specification & Track N2 (`feat/live-radio`) Redraft
+- **Completed**:
+  1. **Phase 19 (`v1.2.0`) Planned on `develop` (`docs/ROADMAP.md`, `docs/ARCHITECTURE.md`)**:
+     - **Query Engine Expansion**: Specified attribute-scoped OR (`|`) across text and numeric fields (including per-branch numeric relational ranges such as `?year<1990|>=2020`, strictly invalidating unquoted cross-attribute tokens like `?artist="Daft Punk"|year>=2001` while allowing quoted literals), the `?mir` attribute (`true`/`false` + aliases for playable $\ge$ `v4` MIR including peer fallback, plus optional granular `v5`, `v4`/`stale`, `failed`, `local`, `peer` combinable with `|`), and expanded query documentation across `docs/manual.html`, `Help -> Search Query Reference...`, and `docs/ARCHITECTURE.md`.
+     - **AutoDJ Dynamic Peer MIR Fallback**: Specified strict `audio_hash`-matched dynamic runtime fallback from synced `remote_autodj_analysis` / `remote_autodj_cues` for local tracks lacking playable local MIR (preferring online peers while usable from cached peer MIR offline, zero DB blob duplication, skipping redundant `[Analyze MIR]` on `v5` peer-covered tracks while `Force Re-analyze` computes locally, and preserving local authoritative tag overrides).
+     - **Single-Instance Startup Enforcement**: Specified per-machine/user OS locking + local IPC (Linux Unix domain socket in `$XDG_RUNTIME_DIR/xcMusic/`; Windows 7+ named `CreateMutexW` + Named Pipe) restoring/focusing the existing window (including from Close-to-Tray) and forwarding CLI audio files/folders while letting info-only flags (`--help`, `--version`, `--print-paths`) bypass the lock.
+  2. **Track N2 Redrafted to `feat/live-radio` (`docs/ROADMAP.md`, `docs/ARCHITECTURE.md`)**:
+     - Replaced the earlier OpenSubsonic / per-client WAN transcoding plan with a streamlined **Live Internet Radio Broadcast + Headless Terminal/CMD Server Mode + Native Android Remote/Listener Companion (`clients/android/`)** architecture:
+       - **Milestone `N2.1`**: Master-bus lock-free Ogg/Opus broadcaster (`96`–`192 kbps` via already-linked `libopus`/`libogg`), `Mute Local Speakers` + software-clocked Null Audio Sink, dedicated port (`42880`, isolated from LAN Mesh `42871`) supporting Reverse-Proxy HTTP & direct `mbedTLS` HTTPS, Public vs. Private stream toggle + minimal Web Listener page at `/`, host-created named users with one-time pairing token / QR binding and revocable SHA-256 hashed sessions, per-user `Control` & opt-in `Download` flags, and strict read-only library enforcement.
+       - **Milestone `N2.2`**: Cross-platform `--headless` zero-dependency ANSI/Win32 live console dashboard + single-key controls (auto non-interactive daemon fallback for non-TTY/`systemd`, plus thin Windows `xcMusic-cli.exe` console launcher).
+       - **Milestone `N2.3`**: Lightweight native Android companion app (`Kotlin` + `Jetpack Compose` + `Media3/ExoPlayer` + QR scanner) under `clients/android/` for live radio playback, read-only federated browsing, playback/queue/AutoDJ/Music Squares remote control, and opt-in track downloads to local device storage.
+- **Immediate Next Steps for Next Session**:
+  1. Implement **Phase 19 (`v1.2.0`)** on `develop`:
+     - Structured Query Engine attribute-scoped `|` OR operator, `?mir` filter, and expanded syntax docs (`docs/manual.html`, `Help -> Search Query Reference...`).
+     - AutoDJ strict `audio_hash` dynamic Peer MIR Fallback.
+     - Cross-platform single-instance lock + local IPC forwarding (`src/platform/single_instance.*`, `src/main.cpp`, `src/ui/app_window*`).
+     - Dual-OS verification (`Linux Debug/Release + ctest`, `Win7 SP1 Debug/Release + VM tests`), bump to `v1.2.0`, merge `develop` $\rightarrow$ `main`, and tag `v1.2.0`.
+  2. After `v1.2.0`, branch dedicated parallel feature tracks off `develop`:
+     - **Track L1 (`feat/advanced-library`)**: Many-to-many relational artists/albums/releases schema, multi-release recording deduplication, opt-in `"Advanced Library Management"` with mandatory destructive-change preview, and cross-system DB + library migration.
+     - **Track N2 (`feat/live-radio`)**: Live Ogg/Opus internet radio broadcast, host user/QR auth, headless terminal/CMD mode (`--headless`), and native Android remote/listener companion app (`clients/android/`).
 
 ### Session 35 — 2026-12-02: Release `v1.1.1` (Phase 18) — LAN Idle CPU Fix, Tag-Calibrated MIR, Light/Aero Visualizer Cohesion, Plain-Language LAN UI, Unified `build/` + Clean Tooling & Local HTML User Manual
 - **Completed**:

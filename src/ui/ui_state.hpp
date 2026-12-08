@@ -179,10 +179,18 @@ enum class SearchCompareOp : uint8_t {
     Ge = 4  // >=
 };
 
-struct SearchQueryClause {
-    std::string     field;
-    SearchCompareOp op = SearchCompareOp::Eq;
+struct SearchQueryBranch {
+    SearchCompareOp op     = SearchCompareOp::Eq;
     std::string     value;
+    bool            quoted = false;
+};
+
+struct SearchQueryClause {
+    std::string                    field;
+    SearchCompareOp                op = SearchCompareOp::Eq; // First branch's op (compat)
+    std::string                    value;                     // First branch's value (compat)
+    std::vector<SearchQueryBranch> alternatives;              // Attribute-scoped OR ('|') branches
+    bool                           invalid = false;           // True on malformed syntax (e.g. cross-attribute '|')
 };
 
 struct ParsedSearchQuery {
@@ -295,6 +303,12 @@ enum class TrackSourceKind : uint8_t {
     PeersOnly = 2  // "Peer(s)" (>=1 online unmuted LAN peer, no local copy)
 };
 
+enum class TrackMirOrigin : uint8_t {
+    None  = 0, // No playable MIR analysis available
+    Local = 1, // Native local autodj_analysis
+    Peer  = 2  // Peer-owned MIR or strict audio_hash dynamic fallback from synced remote_autodj_*
+};
+
 struct RemoteTrackSource {
     std::string peer_uuid;
     std::string peer_name;
@@ -347,6 +361,7 @@ struct UiTrack {
     bool        has_track_gain  = false;
     float       track_gain_db   = 0.0f;
     float       tag_bpm         = 0.0f;   // Explicit tag / DB override BPM (> 0 = authoritative)
+    int         tag_camelot_key = -1;     // Explicit key tag (0..23 authoritative; -1 = untagged)
     float       mir_bpm         = 0.0f;   // MIR-estimated nominal_bpm
     float       bpm             = 120.0f; // Effective BPM (tag_bpm > 0 ? tag_bpm : mir_bpm)
     uint8_t     camelot_key     = 7;      // 0..23
@@ -358,6 +373,9 @@ struct UiTrack {
     int         mir_version     = 0;      // Per-track MIR version freshness
     uint32_t    num_beats       = 0;
     uint32_t    override_mask   = 0;
+    TrackMirOrigin mir_origin   = TrackMirOrigin::None; // Phase 19: Local vs Peer MIR provenance
+    uint64_t    mir_fallback_synthetic_id = 0;          // Non-zero when local track borrows peer MIR via audio_hash
+    std::string mir_fallback_peer_name;                 // Owning peer display name when borrowing peer MIR
 
     // Milestone N1.2: Multi-source deduplication & offline peer state
     TrackSourceKind                source_kind             = TrackSourceKind::LocalOnly;
@@ -408,6 +426,7 @@ struct AutoDjPoolStatus {
     size_t                untracked_count      = 0; // Untracked/external items excluded from AutoDJ
     size_t                analyzed_fresh_count = 0; // Tracked items with status==1 & mir_version>=kCurrentMirVersion (v5)
     size_t                analyzed_compat_count = 0;// Playable legacy v4 items upgradeable to v5 via [Analyze MIR]
+    size_t                peer_mir_fallback_count = 0; // Local tracks borrowing matched peer MIR via audio_hash
     size_t                pending_or_stale_cnt = 0; // Tracked items missing playable MIR analysis (< v4)
     size_t                failed_count         = 0; // Tracked items with status==2 at current mir_version
     size_t                ready_graph_nodes    = 0; // Valid planner graph nodes with real MIR cues
