@@ -56,10 +56,16 @@ std::string sanitize_instance_id(const std::string& raw) {
     return out;
 }
 
-std::string encode_ipc_payload(const std::vector<std::string>& launch_paths) {
+std::string encode_ipc_payload(InstanceMode requester_mode,
+                               const std::vector<std::string>& launch_paths) {
     std::string out;
     out.reserve(64 + launch_paths.size() * 64);
-    out += "XCM1\nACTIVATE\n";
+    out += "XCM1\n";
+    if (requester_mode == InstanceMode::Headless) {
+        out += "HEADLESS_PROBE\nEND\n";
+        return out;
+    }
+    out += "ACTIVATE\n";
     size_t count = 0;
     for (const std::string& p : launch_paths) {
         if (p.empty() || count >= kMaxForwardedPaths) continue;
@@ -76,9 +82,12 @@ std::string encode_ipc_payload(const std::vector<std::string>& launch_paths) {
     return out;
 }
 
-bool decode_ipc_payload(const std::string& raw, SingleInstanceMessage& out_msg) {
+bool decode_ipc_payload(const std::string& raw,
+                        SingleInstanceMessage& out_msg,
+                        bool& out_is_headless_probe) {
     out_msg = SingleInstanceMessage{};
     out_msg.activate_window = false;
+    out_is_headless_probe   = false;
 
     size_t pos = 0;
     auto read_line = [&](std::string& line) -> bool {
@@ -107,6 +116,10 @@ bool decode_ipc_payload(const std::string& raw, SingleInstanceMessage& out_msg) 
         if (line == "END") {
             return true;
         }
+        if (line == "HEADLESS_PROBE") {
+            out_is_headless_probe = true;
+            continue;
+        }
         if (line == "ACTIVATE") {
             out_msg.activate_window = true;
             continue;
@@ -133,7 +146,30 @@ bool decode_ipc_payload(const std::string& raw, SingleInstanceMessage& out_msg) 
 
 bool has_complete_ipc_frame(const std::string& raw) {
     SingleInstanceMessage dummy{};
-    return decode_ipc_payload(raw, dummy);
+    bool probe = false;
+    return decode_ipc_payload(raw, dummy, probe);
+}
+
+SecondaryHandshakeResult parse_ipc_reply(const std::string& raw_reply) {
+    SecondaryHandshakeResult res{};
+    std::string line = raw_reply;
+    const size_t nl = line.find('\n');
+    if (nl != std::string::npos) line.resize(nl);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+
+    if (line.rfind("OK", 0) == 0) {
+        res.status = SecondaryHandshakeStatus::ForwardedToGui;
+    } else if (line == "BUSY GUI") {
+        res.status = SecondaryHandshakeStatus::BusyGui;
+    } else if (line == "BUSY HEADLESS") {
+        res.status = SecondaryHandshakeStatus::BusyHeadless;
+    } else if (line.rfind("HANDOFF ", 0) == 0) {
+        res.status       = SecondaryHandshakeStatus::HandoffFromHeadless;
+        res.handoff_json = line.substr(8);
+    } else {
+        res.status = SecondaryHandshakeStatus::IpcFailed;
+    }
+    return res;
 }
 
 #ifdef _WIN32
@@ -226,13 +262,48 @@ SingleInstanceGuard::~SingleInstanceGuard() {
     release();
 }
 
-void SingleInstanceGuard::enqueue_payload(const std::string& raw_payload) {
+void SingleInstanceGuard::set_handoff_callback(HandoffCallback cb) {
+    std::lock_guard<std::mutex> lock(handoff_mutex_);
+    handoff_cb_ = std::move(cb);
+}
+
+std::string SingleInstanceGuard::handle_incoming_payload(const std::string& raw_payload) {
     SingleInstanceMessage msg{};
-    if (!decode_ipc_payload(raw_payload, msg)) {
-        return;
+    bool is_headless_probe = false;
+    if (!decode_ipc_payload(raw_payload, msg, is_headless_probe)) {
+        return "ERR\n";
     }
-    std::lock_guard<std::mutex> lock(msg_mutex_);
-    pending_messages_.push_back(std::move(msg));
+
+    const auto primary_mode = static_cast<InstanceMode>(mode_.load(std::memory_order_acquire));
+    if (is_headless_probe) {
+        return (primary_mode == InstanceMode::Headless) ? "BUSY HEADLESS\n" : "BUSY GUI\n";
+    }
+
+    if (primary_mode == InstanceMode::Headless) {
+        HandoffCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(handoff_mutex_);
+            cb = handoff_cb_;
+        }
+        std::string json = cb ? cb() : "{}";
+        for (char& c : json) {
+            if (c == '\r' || c == '\n') c = ' ';
+        }
+        return "HANDOFF " + json + "\n";
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(msg_mutex_);
+        pending_messages_.push_back(std::move(msg));
+    }
+    return "OK\n";
+}
+
+bool SingleInstanceGuard::forward_to_primary(const std::vector<std::string>& launch_paths,
+                                             const std::string& instance_id,
+                                             int timeout_ms) {
+    const auto res = connect_to_primary(InstanceMode::Gui, launch_paths, instance_id, timeout_ms);
+    return res.status == SecondaryHandshakeStatus::ForwardedToGui;
 }
 
 std::vector<SingleInstanceMessage> SingleInstanceGuard::poll_messages() {
@@ -244,10 +315,12 @@ std::vector<SingleInstanceMessage> SingleInstanceGuard::poll_messages() {
 
 #ifdef _WIN32
 
-bool SingleInstanceGuard::try_acquire_primary(const std::string& instance_id) {
+bool SingleInstanceGuard::try_acquire_primary(const std::string& instance_id,
+                                              InstanceMode mode) {
     release();
 
     instance_id_ = instance_id.empty() ? "xcMusic" : instance_id;
+    mode_.store(static_cast<uint8_t>(mode), std::memory_order_release);
     const std::wstring wmutex = build_win_mutex_name(instance_id_);
     HANDLE h_mtx = CreateMutexW(nullptr, FALSE, wmutex.c_str());
     if (!h_mtx) {
@@ -382,23 +455,30 @@ void SingleInstanceGuard::listener_loop() {
                 }
             }
 
-            if (!payload.empty()) {
-                enqueue_payload(payload);
-            }
+            std::string reply = payload.empty() ? "ERR\n" : handle_incoming_payload(payload);
 
-            static constexpr char kAck[] = "OK\n";
-            ResetEvent(h_io_ev);
-            OVERLAPPED wov{};
-            wov.hEvent = h_io_ev;
-            DWORD nwritten = 0;
-            if (!WriteFile(h_pipe, kAck, static_cast<DWORD>(sizeof(kAck) - 1), &nwritten, &wov)) {
-                if (GetLastError() == ERROR_IO_PENDING) {
-                    if (WaitForSingleObject(h_io_ev, 300) == WAIT_OBJECT_0) {
-                        GetOverlappedResult(h_pipe, &wov, &nwritten, FALSE);
+            size_t reply_off = 0;
+            while (reply_off < reply.size()) {
+                ResetEvent(h_io_ev);
+                OVERLAPPED wov{};
+                wov.hEvent = h_io_ev;
+                DWORD nwritten = 0;
+                const DWORD chunk = static_cast<DWORD>(reply.size() - reply_off);
+                if (!WriteFile(h_pipe, reply.data() + reply_off, chunk, &nwritten, &wov)) {
+                    if (GetLastError() == ERROR_IO_PENDING) {
+                        if (WaitForSingleObject(h_io_ev, 1000) == WAIT_OBJECT_0 &&
+                            GetOverlappedResult(h_pipe, &wov, &nwritten, FALSE)) {
+                            // ok
+                        } else {
+                            CancelIoEx(h_pipe, &wov);
+                            break;
+                        }
                     } else {
-                        CancelIoEx(h_pipe, &wov);
+                        break;
                     }
                 }
+                if (nwritten == 0) break;
+                reply_off += static_cast<size_t>(nwritten);
             }
             FlushFileBuffers(h_pipe);
             DisconnectNamedPipe(h_pipe);
@@ -409,14 +489,17 @@ void SingleInstanceGuard::listener_loop() {
     }
 }
 
-bool SingleInstanceGuard::forward_to_primary(const std::vector<std::string>& launch_paths,
-                                             const std::string& instance_id,
-                                             int timeout_ms) {
-    // Allow the existing primary window to take foreground focus cleanly on Windows 7+
-    AllowSetForegroundWindow(ASFW_ANY);
+SecondaryHandshakeResult SingleInstanceGuard::connect_to_primary(InstanceMode requester_mode,
+                                                                 const std::vector<std::string>& launch_paths,
+                                                                 const std::string& instance_id,
+                                                                 int timeout_ms) {
+    if (requester_mode == InstanceMode::Gui) {
+        // Allow the existing primary window to take foreground focus cleanly on Windows 7+
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
 
     const std::wstring wpipe = build_win_pipe_name(instance_id.empty() ? "xcMusic" : instance_id);
-    const std::string payload = encode_ipc_payload(launch_paths);
+    const std::string payload = encode_ipc_payload(requester_mode, launch_paths);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(100, timeout_ms));
 
     HANDLE h_pipe = INVALID_HANDLE_VALUE;
@@ -440,7 +523,7 @@ bool SingleInstanceGuard::forward_to_primary(const std::vector<std::string>& lau
         }
     }
     if (h_pipe == INVALID_HANDLE_VALUE) {
-        return false;
+        return SecondaryHandshakeResult{};
     }
 
     size_t total_written = 0;
@@ -453,17 +536,26 @@ bool SingleInstanceGuard::forward_to_primary(const std::vector<std::string>& lau
                        nullptr) ||
             chunk == 0) {
             CloseHandle(h_pipe);
-            return false;
+            return SecondaryHandshakeResult{};
         }
         total_written += static_cast<size_t>(chunk);
     }
     FlushFileBuffers(h_pipe);
 
-    char ack[16] = {0};
-    DWORD nread = 0;
-    const BOOL got_ack = ReadFile(h_pipe, ack, sizeof(ack) - 1, &nread, nullptr);
+    std::string reply;
+    char rbuf[2048];
+    while (reply.size() < kMaxIpcPayloadBytes) {
+        DWORD nread = 0;
+        if (!ReadFile(h_pipe, rbuf, sizeof(rbuf), &nread, nullptr) || nread == 0) {
+            break;
+        }
+        reply.append(rbuf, static_cast<size_t>(nread));
+        if (reply.find('\n') != std::string::npos) {
+            break;
+        }
+    }
     CloseHandle(h_pipe);
-    return got_ack && nread >= 2 && ack[0] == 'O' && ack[1] == 'K';
+    return parse_ipc_reply(reply);
 }
 
 void SingleInstanceGuard::release() {
@@ -492,10 +584,12 @@ void SingleInstanceGuard::release() {
 
 #else
 
-bool SingleInstanceGuard::try_acquire_primary(const std::string& instance_id) {
+bool SingleInstanceGuard::try_acquire_primary(const std::string& instance_id,
+                                              InstanceMode mode) {
     release();
 
     instance_id_ = instance_id.empty() ? "xcMusic" : instance_id;
+    mode_.store(static_cast<uint8_t>(mode), std::memory_order_release);
     std::string dir_path;
     compute_linux_paths(instance_id_, dir_path, lock_path_, socket_path_);
 
@@ -618,30 +712,27 @@ void SingleInstanceGuard::listener_loop() {
                 }
             }
 
-            if (!payload.empty()) {
-                enqueue_payload(payload);
-            }
-
-            static constexpr char kAck[] = "OK\n";
-            (void)send_all_unix(cfd, kAck, sizeof(kAck) - 1, 300);
+            std::string reply = payload.empty() ? "ERR\n" : handle_incoming_payload(payload);
+            (void)send_all_unix(cfd, reply.data(), reply.size(), 1500);
             ::close(cfd);
         }
     }
 }
 
-bool SingleInstanceGuard::forward_to_primary(const std::vector<std::string>& launch_paths,
-                                             const std::string& instance_id,
-                                             int timeout_ms) {
+SecondaryHandshakeResult SingleInstanceGuard::connect_to_primary(InstanceMode requester_mode,
+                                                                 const std::vector<std::string>& launch_paths,
+                                                                 const std::string& instance_id,
+                                                                 int timeout_ms) {
     std::string dir_path, lock_path, sock_path;
     compute_linux_paths(instance_id.empty() ? "xcMusic" : instance_id, dir_path, lock_path, sock_path);
 
-    const std::string payload = encode_ipc_payload(launch_paths);
+    const std::string payload = encode_ipc_payload(requester_mode, launch_paths);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(100, timeout_ms));
 
     int fd = -1;
     while (std::chrono::steady_clock::now() < deadline) {
         fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (fd < 0) return false;
+        if (fd < 0) return SecondaryHandshakeResult{};
 
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
@@ -667,29 +758,45 @@ bool SingleInstanceGuard::forward_to_primary(const std::vector<std::string>& lau
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     if (fd < 0) {
-        return false;
+        return SecondaryHandshakeResult{};
     }
 
     const auto now = std::chrono::steady_clock::now();
     int rem_ms = std::max(200, static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
     if (!send_all_unix(fd, payload.data(), payload.size(), rem_ms)) {
         ::close(fd);
-        return false;
+        return SecondaryHandshakeResult{};
     }
 
-    char ack[16] = {0};
-    pollfd rpfd{};
-    rpfd.fd     = fd;
-    rpfd.events = POLLIN;
-    bool ok = false;
-    if (::poll(&rpfd, 1, rem_ms) > 0) {
-        ssize_t n = ::recv(fd, ack, sizeof(ack) - 1, 0);
-        if (n >= 2 && ack[0] == 'O' && ack[1] == 'K') {
-            ok = true;
+    std::string reply;
+    char rbuf[2048];
+    while (reply.size() < kMaxIpcPayloadBytes) {
+        const auto tnow = std::chrono::steady_clock::now();
+        if (tnow >= deadline) break;
+        const int rrem = std::max(1, static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - tnow).count()));
+        pollfd rpfd{};
+        rpfd.fd     = fd;
+        rpfd.events = POLLIN;
+        const int pr = ::poll(&rpfd, 1, rrem);
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) continue;
+            break;
+        }
+        const ssize_t n = ::recv(fd, rbuf, sizeof(rbuf), 0);
+        if (n > 0) {
+            reply.append(rbuf, static_cast<size_t>(n));
+            if (reply.find('\n') != std::string::npos) break;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+        } else {
+            break;
         }
     }
     ::close(fd);
-    return ok;
+    return parse_ipc_reply(reply);
 }
 
 void SingleInstanceGuard::release() {

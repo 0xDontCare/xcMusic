@@ -415,8 +415,10 @@ UiState::~UiState() {
 }
 
 void UiState::stop_background_workers() {
-    // Strict ordered teardown: stop async loaders -> detach & join AudioEngine remote caches
-    // -> shut down LanMeshService -> stop offline scanners.
+    // Strict ordered teardown: stop Live Radio first (drains listeners & releases AudioEngine
+    // broadcast tap / LAN proxy) -> stop async loaders -> detach & join AudioEngine remote
+    // caches -> shut down LanMeshService -> stop offline scanners.
+    radio_service.shutdown();
     async_worker.stop();
     if (audio_engine) {
         audio_engine->detach_lan_service();
@@ -838,6 +840,7 @@ void UiState::init_defaults(AudioEngine* engine_ptr, DatabaseManager* db_ptr) {
         audio_engine->reconfigure_output(audio_backend_idx, buffer_latency_ms);
     }
     sync_active_replaygain();
+    init_radio_integration();
     snapshot_clean_session_hashes();
 }
 
@@ -1285,6 +1288,7 @@ void UiState::reload_from_database() {
         request_autodj_next_plan_async(false, !autodj_enabled);
     }
     sync_active_replaygain();
+    sync_radio_catalog_snapshot();
 
     size_t lib_cnt = 0;
     size_t mir_done = 0;
@@ -1977,6 +1981,14 @@ void UiState::tick(double dt_sec) {
 
     // Drain completed background async tasks (cover art, next-track preload, AutoDJ Beam Search)
     poll_async_tasks();
+
+    // Drain remote Companion API control commands & publish Live Radio state snapshots
+    poll_radio_control_commands();
+    radio_sync_accum_sec_ += dt_sec;
+    if (radio_sync_accum_sec_ >= 0.25) {
+        radio_sync_accum_sec_ = 0.0;
+        sync_radio_now_playing_snapshot(false);
+    }
 
     // Check if background TagLib scanner finished (MIR analysis is triggered explicitly per Mix Pool)
     if (scanner.consume_scan_completed()) {

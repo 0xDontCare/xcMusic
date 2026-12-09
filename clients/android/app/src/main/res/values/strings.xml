@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">xcMusic Radio</string>
+    <string name="notification_channel_name">Live Radio Playback</string>
+</resources>

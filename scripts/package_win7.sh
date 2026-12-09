@@ -49,6 +49,9 @@ echo "[package_win7] 2/5 Installing & stripping Release artifacts..."
 mkdir -p "${STAGE_ROOT}"
 cmake --install "${BUILD_REL_DIR}" --prefix "${STAGE_ROOT}"
 x86_64-w64-mingw32-strip --strip-unneeded "${STAGE_ROOT}/xcMusic.exe"
+if [ -f "${STAGE_ROOT}/xcMusic-cli.exe" ]; then
+    x86_64-w64-mingw32-strip --strip-unneeded "${STAGE_ROOT}/xcMusic-cli.exe"
+fi
 
 # Remove developer vector/build-only icon source if desired? Keep assets/ intact (icons/xcmusic.png + xcmusic.ico).
 cat > "${STAGE_ROOT}/run_xcmusic_portable.bat" <<'EOF'
@@ -63,7 +66,7 @@ python3 - "${STAGE_ROOT}" "${MINGW_BIN}" <<'PY'
 import os, re, shutil, subprocess, sys
 
 stage_dir, mingw_bin = sys.argv[1], sys.argv[2]
-queue = [os.path.join(stage_dir, "xcMusic.exe")]
+queue = [os.path.join(stage_dir, f) for f in ("xcMusic.exe", "xcMusic-cli.exe") if os.path.isfile(os.path.join(stage_dir, f))]
 seen = set()
 copied = []
 
@@ -110,7 +113,9 @@ allowed_system_dlls = {
 bundled = {os.path.basename(p).lower() for p in glob.glob(os.path.join(stage_dir, "*.dll"))}
 if "sdl3.dll" in bundled:
     raise SystemExit("[FAIL] SDL3.dll must NOT be bundled on native Win32/Direct3D Windows builds!")
-pe_files = [os.path.join(stage_dir, "xcMusic.exe")] + sorted(glob.glob(os.path.join(stage_dir, "*.dll")))
+pe_files = [os.path.join(stage_dir, f) for f in ("xcMusic.exe", "xcMusic-cli.exe") if os.path.isfile(os.path.join(stage_dir, f))] + sorted(glob.glob(os.path.join(stage_dir, "*.dll")))
+if not os.path.isfile(os.path.join(stage_dir, "xcMusic-cli.exe")):
+    raise SystemExit("[FAIL] Missing xcMusic-cli.exe console launcher in package")
 
 for pe in pe_files:
     out = subprocess.check_output(["objdump", "-p", pe], text=True)

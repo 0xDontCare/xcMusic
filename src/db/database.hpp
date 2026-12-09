@@ -173,6 +173,52 @@ struct DbNetworkPeer {
     bool        muted            = false;
 };
 
+// Track N2: Live Ogg/Opus Internet Radio & Companion API Configuration
+enum class RadioTlsMode : int {
+    ReverseProxyHttp = 0, // Plain HTTP intended for LAN or Reverse Proxy (Caddy/Nginx/Cloudflare/Tailscale)
+    DirectSelfSigned = 1, // Direct mbedTLS HTTPS using auto-generated ECDSA P-256 cert (QR-pinned)
+    DirectCustomPem  = 2  // Direct mbedTLS HTTPS using host-supplied PEM certificate & private key files
+};
+
+struct DbRadioConfig {
+    bool        radio_enabled       = false; // Persisted broadcast enabled preference
+    std::string station_name;                // Defaults to "<hostname> Radio"
+    std::string bind_address        = "0.0.0.0";
+    uint16_t    port                = 42880; // Isolated from LAN Mesh port (42871)
+    int         bitrate_kbps        = 128;   // 96..192 kbps Opus
+    bool        public_stream       = true;  // true = open listening, false = auth required to listen
+    int         tls_mode            = 0;     // RadioTlsMode (0=HTTP, 1=Self-Signed HTTPS, 2=Custom PEM HTTPS)
+    std::string custom_cert_path;
+    std::string custom_key_path;
+    std::string public_url;                  // Optional external URL for Web Listener & QR pairing
+    std::string cert_pem;                    // Dedicated self-signed radio TLS cert (isolated from LAN cert)
+    std::string privkey_pem;
+    std::string cert_fingerprint;
+    bool        mute_local_speakers = false;
+    std::string firewall_ack_sig;            // "radio:<port>" once user configured/dismissed Linux firewall
+};
+
+struct DbRadioUser {
+    int64_t     user_id         = 0;
+    std::string username;
+    bool        can_control     = true;  // Playback, queue, AutoDJ, Music Squares control
+    bool        can_download    = false; // Opt-in track download (off by default)
+    bool        revoked         = false;
+    int64_t     created_at      = 0;
+    int64_t     last_seen_at    = 0;
+    int         active_sessions = 0;     // Non-revoked bound devices count
+};
+
+struct DbRadioSession {
+    int64_t     session_id   = 0;
+    int64_t     user_id      = 0;
+    std::string username;
+    std::string device_name;
+    int64_t     created_at   = 0;
+    int64_t     last_used_at = 0;
+    bool        revoked      = false;
+};
+
 struct DbRemoteTrackRecord {
     std::string peer_uuid;
     uint64_t    remote_track_id    = 0;
@@ -359,6 +405,39 @@ public:
                                   int remote_track_cnt);
     bool set_network_peer_muted(const std::string& peer_uuid, bool muted);
     bool remove_network_peer(const std::string& peer_uuid);
+
+    // Live Radio Broadcast & Companion Auth (Track N2)
+    bool load_radio_config(DbRadioConfig& out_cfg);
+    bool save_radio_config(const DbRadioConfig& cfg);
+
+    bool create_radio_user(const std::string& username,
+                           bool can_control,
+                           bool can_download,
+                           int64_t& out_user_id);
+    std::vector<DbRadioUser> list_radio_users();
+    bool get_radio_user_by_id(int64_t user_id, DbRadioUser& out_user);
+    bool get_radio_user_by_name(const std::string& username, DbRadioUser& out_user);
+    bool update_radio_user_permissions(int64_t user_id, bool can_control, bool can_download);
+    bool set_radio_user_revoked(int64_t user_id, bool revoked);
+    bool delete_radio_user(int64_t user_id);
+
+    bool create_radio_pairing_token(int64_t user_id,
+                                    const std::string& code_hash,
+                                    int64_t expires_at);
+    bool consume_radio_pairing_token(const std::string& code_hash,
+                                     int64_t now_unix,
+                                     const std::string& device_name,
+                                     const std::string& session_token_hash,
+                                     DbRadioUser& out_user,
+                                     int64_t& out_session_id);
+    bool validate_radio_session(const std::string& session_token_hash,
+                                int64_t now_unix,
+                                DbRadioUser& out_user,
+                                DbRadioSession& out_session);
+    std::vector<DbRadioSession> list_radio_sessions(int64_t filter_user_id = 0);
+    bool revoke_radio_session(int64_t session_id);
+    bool revoke_radio_session_by_hash(const std::string& session_token_hash);
+    void prune_expired_radio_pairing_tokens(int64_t now_unix);
 
     // LAN Catalog Delta Export, Remote Cache & Isolated Personal Stats (Milestone N1.2)
     bool export_shared_catalog_changes(int64_t since_rev,

@@ -325,7 +325,12 @@ std::vector<LocalIpv4Interface> list_local_ipv4_interfaces(bool force_refresh) {
                             ifname.rfind("br-", 0) == 0 ||
                             ifname.rfind("veth", 0) == 0 ||
                             ifname.rfind("cni", 0) == 0 ||
-                            ifname.rfind("podman", 0) == 0);
+                            ifname.rfind("podman", 0) == 0 ||
+                            ifname.rfind("vboxnet", 0) == 0 ||
+                            ifname.rfind("vmnet", 0) == 0 ||
+                            ifname.rfind("lxdbr", 0) == 0 ||
+                            ifname.rfind("incusbr", 0) == 0 ||
+                            ifname.rfind("waydroid", 0) == 0);
 
             std::string bcast = "255.255.255.255";
             if (!is_lo && (ifa->ifa_flags & IFF_BROADCAST) && ifa->ifa_broadaddr &&

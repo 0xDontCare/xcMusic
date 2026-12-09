@@ -197,6 +197,14 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
                 state_.library_nav   = LibraryNavNode::SharedLibraries;
                 state_.mark_session_dirty();
             }
+            if (ImGui::MenuItem("Live Radio Broadcast...",
+                                state_.radio_service.is_broadcasting() ? "LIVE" : "Off",
+                                state_.workspace_tab == WorkspaceTab::MediaLibrary &&
+                                state_.library_nav == LibraryNavNode::LiveRadio)) {
+                state_.workspace_tab = WorkspaceTab::MediaLibrary;
+                state_.library_nav   = LibraryNavNode::LiveRadio;
+                state_.mark_session_dirty();
+            }
             {
                 const bool can_toggle_autodj = state_.autodj_enabled || state_.autodj_pool_status.ready;
                 if (ImGui::MenuItem("Enable AutoDJ Engine", nullptr, state_.autodj_enabled, can_toggle_autodj)) {
@@ -356,15 +364,40 @@ void AppWindow::render_title_bar(float width, const ThemePalette& pal) {
     }
     ImGui::PopStyleVar(2);
 
-    // Right Window Controls: [_] [#] [X] — dynamically sized & centered so glyphs never clip
-    const float wbtn_w  = std::max(std::round(28.0f * s), ImGui::CalcTextSize("[#]").x + std::round(8.0f * s));
-    const float wbtn_sp = std::round(4.0f * s);
+    // Right Window Controls: [LIVE] (when broadcasting) + [_] [#] [X]
+    const float wbtn_w    = std::max(std::round(28.0f * s), ImGui::CalcTextSize("[#]").x + std::round(8.0f * s));
+    const float wbtn_sp   = std::round(4.0f * s);
     const float right_pad = std::round(6.0f * s);
     const float win_ctrl_x = width - (wbtn_w * 3.0f + wbtn_sp * 2.0f + right_pad);
 
-    // Record exact draggable titlebar span strictly between "Help" right edge and "[_]" left edge
+    float drag_right_bound = win_ctrl_x - std::round(6.0f * s);
+    if (state_.radio_service.is_broadcasting()) {
+        char live_badge[32];
+        std::snprintf(live_badge, sizeof(live_badge), "LIVE (%d)", state_.radio_service.active_listener_count());
+        const float live_w = ImGui::CalcTextSize(live_badge).x + std::round(12.0f * s);
+        const float live_x = win_ctrl_x - live_w - std::round(8.0f * s);
+        if (live_x > (btn_max[4].x - p_min.x) + std::round(24.0f * s)) {
+            drag_right_bound = live_x - std::round(6.0f * s);
+            ImGui::SetCursorPos(ImVec2(live_x, btn_y));
+            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(195, 48, 52, 235));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(220, 66, 70, 255));
+            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 255));
+            if (ImGui::Button(live_badge, ImVec2(live_w, btn_h))) {
+                state_.workspace_tab = WorkspaceTab::MediaLibrary;
+                state_.library_nav   = LibraryNavNode::LiveRadio;
+                state_.mark_session_dirty();
+            }
+            ImGui::PopStyleColor(3);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Live Radio ON AIR (%s)\nClick to manage broadcast & users.",
+                                  state_.radio_service.effective_stream_url().c_str());
+            }
+        }
+    }
+
+    // Record exact draggable titlebar span strictly between "Help" right edge and left-most right control
     titlebar_drag_min_x_ = (btn_max[4].x - p_min.x) + std::round(6.0f * s);
-    titlebar_drag_max_x_ = win_ctrl_x - std::round(6.0f * s);
+    titlebar_drag_max_x_ = drag_right_bound;
 
     // Centered Title: xcMusic (clipped strictly inside the free span so it never overlaps menus)
     const char* title_str = state_.autodj_enabled ? "xcMusic [AutoDJ Active]" : "xcMusic";

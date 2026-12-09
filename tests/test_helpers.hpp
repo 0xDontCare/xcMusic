@@ -68,5 +68,6 @@ int run_suite_replaygain();
 int run_suite_ui_themes();
 int run_suite_mpris();
 int run_suite_lan_mesh();
+int run_suite_live_radio();
 
 } // namespace xcm::test

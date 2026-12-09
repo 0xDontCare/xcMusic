@@ -266,6 +266,10 @@ void AppWindow::render_modals(const ThemePalette& pal) {
 #else
         ImGui::Text("Native Linux/Wayland High-Density Music Player + Classical DSP AutoDJ Engine");
 #endif
+        ImGui::Text("Live Radio Companion API:");
+        ImGui::SameLine();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
+                           "v%s (/radio/v%d)", XCMUSIC_RADIO_API_VERSION_STRING, XCMUSIC_RADIO_API_VERSION_MAJOR);
         ImGui::Separator();
 
         ImGui::Text("Project License:");

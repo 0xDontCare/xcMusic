@@ -144,13 +144,18 @@ Launch Modes:
      or:
        ./run_xcmusic.sh --xdg
 
+  3. Headless Live Radio Server mode (interactive terminal or systemd daemon):
+       ./xcMusic --headless --broadcast --no-audio --radio-port 42880
+     See bundled xcmusic-radio.service for a sample systemd user service unit.
+
 Optional Desktop Menu & Icon Integration (user-space, no root required):
   ./install_desktop.sh             # Registers app launcher (XDG mode)
   ./install_desktop.sh --portable  # Registers app launcher (Portable mode)
   ./install_desktop.sh --uninstall # Removes launcher and icons
 
-Optional LAN Library Federation Host Firewall Rule (Linux firewalld / ufw):
-  ./configure_firewall.sh          # Opens 42870/udp (discovery) & 42871/tcp (TLS 1.3)
+Optional LAN Federation & Live Radio Host Firewall Rule (Linux firewalld / ufw):
+  ./configure_firewall.sh          # Opens 42870/udp (discovery) & 42871/tcp (LAN TLS)
+  ./configure_firewall.sh --radio  # Also opens 42880/tcp (Live Radio / Companion API)
   ./configure_firewall.sh --status # Displays active firewalld/ufw port status
   ./configure_firewall.sh --remove # Removes xcMusic firewall rules
 
@@ -190,7 +195,7 @@ tar -C "${VERIFY_ROOT}" -xzf "${TARBALL_PATH}"
 EXTRACTED="${VERIFY_ROOT}/${BUNDLE_NAME}"
 
 # 6a. Bundle layout & zero test binaries check
-for req in xcMusic run_xcmusic.sh install_desktop.sh configure_firewall.sh xcmusic.xml xcMusic.desktop LICENSE.md manual.html README-PORTABLE.txt \
+for req in xcMusic run_xcmusic.sh install_desktop.sh configure_firewall.sh xcmusic.xml xcmusic-radio.service xcMusic.desktop LICENSE.md manual.html README-PORTABLE.txt \
            assets/icons/xcmusic.svg assets/icons/xcmusic.png \
            themes/classic_dark.theme themes/winamp_retro.theme themes/amber_crt.theme \
            themes/wireframe_light.theme themes/windows7_aero.theme; do

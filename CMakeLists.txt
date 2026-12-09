@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(xcMusic
-    VERSION 1.2.1
+    VERSION 1.3.0
     DESCRIPTION "High-density cross-platform (Linux/Wayland & Windows 7+) music player with Classical DSP AutoDJ Engine"
     LANGUAGES C CXX
 )
@@ -210,6 +210,10 @@ add_library(xcmusic_core STATIC
     src/net/http_tls.cpp
     src/net/lan_firewall.cpp
     src/net/lan_service.cpp
+    src/net/qr_code.cpp
+    src/net/radio_broadcaster.cpp
+    src/net/radio_http_server.cpp
+    src/net/radio_service.cpp
     src/ui/ui_async_worker.cpp
     src/ui/ui_state_core.cpp
     src/ui/ui_state_search.cpp
@@ -217,6 +221,8 @@ add_library(xcmusic_core STATIC
     src/ui/ui_state_metadata.cpp
     src/ui/ui_state_autodj.cpp
     src/ui/ui_state_session.cpp
+    src/ui/ui_state_radio.cpp
+    src/ui/headless_tui.cpp
     src/ui/theme_loader.cpp
     src/ui/theme.cpp
     src/ui/aero_glass.cpp
@@ -225,6 +231,7 @@ add_library(xcmusic_core STATIC
     src/ui/panels/title_bar.cpp
     src/ui/panels/top_deck.cpp
     src/ui/panels/media_library_panel.cpp
+    src/ui/panels/live_radio_panel.cpp
     src/ui/panels/autodj_panel.cpp
     src/ui/panels/visualizations_panel.cpp
     src/ui/panels/browser_panel.cpp
@@ -333,6 +340,15 @@ if(WIN32)
     if(MINGW)
         target_link_options(xcMusic PRIVATE "-mwindows")
     endif()
+
+    # Thin Windows 7 SP1+ console-subsystem launcher so cmd.exe / PowerShell stay attached
+    add_executable(xcMusic-cli tools/xcmusic_cli_win.cpp)
+    target_compile_options(xcMusic-cli PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_definitions(xcMusic-cli PRIVATE _WIN32_WINNT=0x0601 WINVER=0x0601)
+    target_link_libraries(xcMusic-cli PRIVATE shell32)
+    if(MINGW)
+        target_link_options(xcMusic-cli PRIVATE "-mconsole")
+    endif()
 else()
     # Portable $ORIGIN/lib RPATH on Linux ELF (DT_RPATH via --disable-new-dtags so
     # bundled runtime libraries and their transitive dependencies resolve from ./lib)
@@ -352,6 +368,11 @@ endif()
 install(TARGETS xcMusic
     RUNTIME DESTINATION .
 )
+if(WIN32)
+    install(TARGETS xcMusic-cli
+        RUNTIME DESTINATION .
+    )
+endif()
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/themes"
     DESTINATION .
     FILES_MATCHING PATTERN "*.theme"
@@ -394,6 +415,11 @@ if(NOT WIN32)
             DESTINATION .
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcmusic-radio.service")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xcmusic-radio.service"
+            DESTINATION .
+        )
+    endif()
 endif()
 
 # -----------------------------------------------------------------------------
@@ -412,6 +438,7 @@ if(XCMUSIC_BUILD_TESTS)
         tests/test_ui_themes.cpp
         tests/test_mpris.cpp
         tests/test_lan_mesh.cpp
+        tests/test_live_radio.cpp
     )
 
     target_include_directories(xcMusic_tests PRIVATE
@@ -440,7 +467,7 @@ if(XCMUSIC_BUILD_TESTS)
         target_link_options(xcMusic_tests PRIVATE "-mconsole")
     endif()
 
-    set(_XCMUSIC_SUITES db_library audio_dsp autodj replaygain ui_themes mpris lan_mesh)
+    set(_XCMUSIC_SUITES db_library audio_dsp autodj replaygain ui_themes mpris lan_mesh live_radio)
     foreach(_suite IN LISTS _XCMUSIC_SUITES)
         add_test(
             NAME ${_suite}

@@ -1,0 +1,26 @@
+# =============================================================================
+# xcMusic — Sample systemd User Service for Headless Live Radio Server
+#
+# Install for your current user:
+#   mkdir -p ~/.config/systemd/user
+#   cp xcmusic-radio.service ~/.config/systemd/user/
+#   # Edit ExecStart path below to match where you extracted xcMusic
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now xcmusic-radio.service
+#   journalctl --user -u xcmusic-radio.service -f
+# =============================================================================
+[Unit]
+Description=xcMusic Headless Live Ogg/Opus Radio Server
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/xcMusic/xcMusic --headless --broadcast --no-audio --non-interactive --radio-port 42880
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target
