@@ -8,10 +8,12 @@
 #   - 42871/tcp : Mutual TLS 1.3 Pairing, Catalog Sync & HTTP 206 Streaming
 #
 # Usage:
-#   ./configure_firewall.sh                  Allow ports 42870/udp & 42871/tcp
-#   ./configure_firewall.sh --port 42871     Allow custom HTTPS port + 42870/udp
-#   ./configure_firewall.sh --status         Show active firewall status (non-interactive)
-#   ./configure_firewall.sh --remove         Remove xcMusic firewall rules
+#   ./configure_firewall.sh                       Allow LAN Mesh (42870/udp & 42871/tcp)
+#   ./configure_firewall.sh --port 42871          Allow custom LAN HTTPS port + 42870/udp
+#   ./configure_firewall.sh --radio               Also allow Live Radio port (42880/tcp)
+#   ./configure_firewall.sh --radio-port 42880    Also allow custom Live Radio TCP port
+#   ./configure_firewall.sh --status              Show active firewall status (non-interactive)
+#   ./configure_firewall.sh --remove [--radio]    Remove xcMusic firewall rules
 # =============================================================================
 set -euo pipefail
 
@@ -19,6 +21,8 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 ORIG_ARGS=("$@")
 DISC_PORT=42870
 HTTPS_PORT=42871
+INCLUDE_RADIO=0
+RADIO_PORT=42880
 MODE="allow"
 
 while [ $# -gt 0 ]; do
@@ -35,8 +39,17 @@ while [ $# -gt 0 ]; do
             HTTPS_PORT="${2:?Missing port number after --port}"
             shift 2
             ;;
+        --radio)
+            INCLUDE_RADIO=1
+            shift
+            ;;
+        --radio-port)
+            INCLUDE_RADIO=1
+            RADIO_PORT="${2:?Missing port number after --radio-port}"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: $0 [--status | --remove | --port <https_port>]"
+            echo "Usage: $0 [--status | --remove] [--port <lan_https_port>] [--radio | --radio-port <radio_tcp_port>]"
             exit 0
             ;;
         *)
@@ -98,6 +111,11 @@ if command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/n
             echo "[xcMusic] Removing ${DISC_PORT}/udp and ${HTTPS_PORT}/tcp from firewalld zone '${z}'..."
             firewall-cmd --zone="${z}" --remove-port="${DISC_PORT}/udp" --remove-port="${HTTPS_PORT}/tcp" || true
             firewall-cmd --zone="${z}" --permanent --remove-port="${DISC_PORT}/udp" --remove-port="${HTTPS_PORT}/tcp" || true
+            if [ "${INCLUDE_RADIO}" -eq 1 ]; then
+                echo "[xcMusic] Removing Live Radio ${RADIO_PORT}/tcp from firewalld zone '${z}'..."
+                firewall-cmd --zone="${z}" --remove-port="${RADIO_PORT}/tcp" || true
+                firewall-cmd --zone="${z}" --permanent --remove-port="${RADIO_PORT}/tcp" || true
+            fi
         done
         echo "[xcMusic] Firewall rules removed."
         exit 0
@@ -107,8 +125,13 @@ if command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/n
         echo "[xcMusic] Allowing ${DISC_PORT}/udp (discovery) & ${HTTPS_PORT}/tcp (TLS 1.3) in firewalld zone '${z}'..."
         firewall-cmd --zone="${z}" --add-port="${DISC_PORT}/udp" --add-port="${HTTPS_PORT}/tcp"
         firewall-cmd --zone="${z}" --permanent --add-port="${DISC_PORT}/udp" --add-port="${HTTPS_PORT}/tcp"
+        if [ "${INCLUDE_RADIO}" -eq 1 ]; then
+            echo "[xcMusic] Allowing Live Radio ${RADIO_PORT}/tcp in firewalld zone '${z}'..."
+            firewall-cmd --zone="${z}" --add-port="${RADIO_PORT}/tcp"
+            firewall-cmd --zone="${z}" --permanent --add-port="${RADIO_PORT}/tcp"
+        fi
     done
-    echo "[xcMusic] Success: firewalld now allows inbound xcMusic LAN discovery and pairing!"
+    echo "[xcMusic] Success: firewalld rules updated for xcMusic!"
     exit 0
 fi
 
@@ -124,11 +147,18 @@ if command -v ufw >/dev/null 2>&1; then
     elif [ "${MODE}" = "remove" ]; then
         ufw delete allow "${DISC_PORT}/udp" || true
         ufw delete allow "${HTTPS_PORT}/tcp" || true
+        if [ "${INCLUDE_RADIO}" -eq 1 ]; then
+            ufw delete allow "${RADIO_PORT}/tcp" || true
+        fi
         exit 0
     else
         echo "[xcMusic] Allowing ${DISC_PORT}/udp and ${HTTPS_PORT}/tcp via ufw..."
         ufw allow "${DISC_PORT}/udp" comment 'xcMusic LAN Discovery'
         ufw allow "${HTTPS_PORT}/tcp" comment 'xcMusic LAN TLS 1.3'
+        if [ "${INCLUDE_RADIO}" -eq 1 ]; then
+            echo "[xcMusic] Allowing Live Radio ${RADIO_PORT}/tcp via ufw..."
+            ufw allow "${RADIO_PORT}/tcp" comment 'xcMusic Live Radio'
+        fi
         exit 0
     fi
 fi

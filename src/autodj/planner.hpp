@@ -107,7 +107,7 @@ struct TransitionPlanResult {
 };
 
 /**
- * AutoDJ Graph Pathfinder & Beam Search Engine (per _temp/AutoDJ_Spec.md Section 5 & 6.1,
+ * AutoDJ Graph Pathfinder & Beam Search Engine (per docs/AUTODJ_SPEC.md Section 5 & 6.1,
  * extended in Phase 9 with strict Mix Pool integrity and Music Squares 2D fuzzy search bias).
  *
  * Implements:

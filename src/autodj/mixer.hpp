@@ -96,7 +96,7 @@ struct BeatGridClock {
 
 /**
  * Click-Free 2/4-Bar Beat-Looper with 5 ms (220-sample @ 44.1 kHz) raised-cosine splice
- * and zero-crossing boundary snapping (per _temp/AutoDJ_Spec.md Section 6.1 T2 & 6.2).
+ * and zero-crossing boundary snapping (per docs/AUTODJ_SPEC.md Section 6.1 T2 & 6.2).
  */
 class BeatLooper {
 public:

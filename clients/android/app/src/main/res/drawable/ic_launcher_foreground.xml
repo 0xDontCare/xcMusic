@@ -1,0 +1,46 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer vinyl disc with teal/cyan rim matching assets/icons/xcmusic.svg -->
+    <path
+        android:fillColor="#0F141B"
+        android:pathData="M54,20a34,34 0 1,0 0,68a34,34 0 1,0 0,-68z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#00D4C8" />
+    <!-- Subtle vinyl grooves -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,27a27,27 0 1,0 0,54a27,27 0 1,0 0,-54z"
+        android:strokeWidth="0.9"
+        android:strokeColor="#222C3A" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,32a22,22 0 1,0 0,44a22,22 0 1,0 0,-44z"
+        android:strokeWidth="0.9"
+        android:strokeColor="#1B232F" />
+    <!-- Beat-phase cyan & emerald arcs -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M29,43 A26,26 0 0,1 43,29"
+        android:strokeWidth="2.2"
+        android:strokeColor="#00E5FF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M79,65 A26,26 0 0,1 65,79"
+        android:strokeWidth="2.2"
+        android:strokeColor="#00E676"
+        android:strokeLineCap="round" />
+    <!-- Glowing teal label disc -->
+    <path
+        android:fillColor="#00C4D8"
+        android:pathData="M54,41a13,13 0 1,0 0,26a13,13 0 1,0 0,-26z" />
+    <!-- Center dark spindle hole -->
+    <path
+        android:fillColor="#0D0F14"
+        android:pathData="M54,49.5a4.5,4.5 0 1,0 0,9a4.5,4.5 0 1,0 0,-9z"
+        android:strokeWidth="1.0"
+        android:strokeColor="#E8F9FF" />
+</vector>

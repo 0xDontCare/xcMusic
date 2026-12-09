@@ -13,7 +13,7 @@
 namespace xcm {
 
 /**
- * Offline MIR Analysis Engine (Milestone 5.1, per _temp/AutoDJ_Spec.md Section 4).
+ * Offline MIR Analysis Engine (Milestone 5.1, per docs/AUTODJ_SPEC.md Section 4).
  *
  * Operates on decoded 32-bit float stereo PCM resampled to fs = 44100 Hz
  * using a Hann-windowed STFT (N = 2048, H = 512) via fftw3f:

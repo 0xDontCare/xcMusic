@@ -56,7 +56,7 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
         for (const auto& p : paired_peers) {
             if (p.online) ++online_peers;
         }
-        char local_lbl[64], lan_lbl[64], pl_lbl[64], hist_lbl[64];
+        char local_lbl[64], lan_lbl[64], radio_lbl[64], pl_lbl[64], hist_lbl[64];
         std::snprintf(local_lbl, sizeof(local_lbl), "• Local Media (%zu)", local_media_cnt);
         if (state_.lan_service.is_enabled()) {
             std::snprintf(lan_lbl, sizeof(lan_lbl), "• Shared Libraries (%zu/%zu)",
@@ -64,11 +64,18 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
         } else {
             std::snprintf(lan_lbl, sizeof(lan_lbl), "• Shared Libraries (Off)");
         }
+        if (state_.radio_service.is_broadcasting()) {
+            std::snprintf(radio_lbl, sizeof(radio_lbl), "• Live Radio (LIVE: %d)",
+                          state_.radio_service.active_listener_count());
+        } else {
+            std::snprintf(radio_lbl, sizeof(radio_lbl), "• Live Radio (Off)");
+        }
         std::snprintf(pl_lbl,    sizeof(pl_lbl),    "• Playlists (%zu)",   state_.playlists.size());
         std::snprintf(hist_lbl,  sizeof(hist_lbl),  "• History (%zu)",     state_.history_records.size());
 
         nav_item(local_lbl, LibraryNavNode::LocalMedia);
         nav_item(lan_lbl,   LibraryNavNode::SharedLibraries);
+        nav_item(radio_lbl, LibraryNavNode::LiveRadio);
         nav_item(pl_lbl,    LibraryNavNode::Playlists);
         nav_item("• Devices / Portables", LibraryNavNode::Devices);
         nav_item(hist_lbl,  LibraryNavNode::History);
@@ -1660,6 +1667,9 @@ void AppWindow::render_media_library_tab(float width, float height, const ThemeP
             ImGui::Dummy(ImVec2(1.0f, 12.0f * s));
             ImGui::EndGroup();
             ImGui::EndChild();
+
+        } else if (state_.library_nav == LibraryNavNode::LiveRadio) {
+            render_live_radio_view(kContentWidth, height, pal);
 
         } else {
             // =================================================================

@@ -25,7 +25,8 @@ static const SuiteEntry kSuites[] = {
     {"replaygain", xcm::test::run_suite_replaygain},
     {"ui_themes",  xcm::test::run_suite_ui_themes},
     {"mpris",      xcm::test::run_suite_mpris},
-    {"lan_mesh",   xcm::test::run_suite_lan_mesh}
+    {"lan_mesh",   xcm::test::run_suite_lan_mesh},
+    {"live_radio", xcm::test::run_suite_live_radio}
 };
 
 int run_library_diagnostics(const std::string& folder_path) {

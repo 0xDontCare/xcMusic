@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 /**
- * Structural role of a candidate cue point (per _temp/AutoDJ_Spec.md Section 3.1).
+ * Structural role of a candidate cue point (per docs/AUTODJ_SPEC.md Section 3.1).
  */
 typedef enum {
     SEC_INTRO = 0,
@@ -18,7 +18,7 @@ typedef enum {
 } SectionType;
 
 /**
- * Deterministic transition templates (T1-T4 per _temp/AutoDJ_Spec.md Section 6.1,
+ * Deterministic transition templates (T1-T4 per docs/AUTODJ_SPEC.md Section 6.1,
  * expanded with T5-T10 in Phase 16).
  */
 typedef enum {

@@ -9,10 +9,7 @@ This file provides essential context, architectural rules, build commands, and s
 At the start of any new session or subagent task:
 1. **Read [`docs/PROGRESS.md`](docs/PROGRESS.md)** to see the current active branch, completed milestones, in-progress tasks, and immediate next steps.
 2. **Read [`docs/ROADMAP.md`](docs/ROADMAP.md)** and **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** before modifying core subsystems or database schemas.
-3. **Reference specifications in `_temp/`**:
-   - [`_temp/UI_prototype.html`](_temp/UI_prototype.html) & [`_temp/UI_prototype.png`](_temp/UI_prototype.png): Reference layout and proportions for the main window and panels.
-   - [`_temp/AutoDJ_Spec.md`](_temp/AutoDJ_Spec.md): Complete mathematical and systems blueprint for the Classical DSP Autonomous DJ Engine (`AutoDJ`).
-   - **Volatile scratch notes (`_temp/notes.txt`)**: `_temp/notes.txt` is a volatile user scratchpad that is periodically overwritten once ideas are transferred into formal project documentation. **Never reference `_temp/notes.txt` in `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, `docs/PROGRESS.md`, or any other permanent documentation files.**
+3. **Read [`docs/AUTODJ_SPEC.md`](docs/AUTODJ_SPEC.md)** before modifying MIR extraction, graph pathfinding, or AutoDJ DSP transitions.
 4. **Check `git status` and `git branch`** to ensure work is happening on `develop` or an appropriate `feat/*` branch (never commit untested/WIP code directly to `main`).
 
 ---
@@ -36,11 +33,11 @@ At the start of any new session or subagent task:
 xcMusic/
 ├── AGENTS.md                 # This guide (entry point for all agents)
 ├── CMakeLists.txt            # Root CMake build (xcmusic_core, xcMusic, optional xcMusic_tests/CTest)
-├── _temp/                    # Original design specs (UI prototype HTML/PNG & AutoDJ_Spec.md)
 ├── assets/
 │   └── icons/                # Application icons (xcmusic.svg, xcmusic.png, xcmusic.ico)
 ├── docs/
 │   ├── ARCHITECTURE.md       # Threading model, SQLite WAL schema, DSP, UI & E2E system lifecycle
+│   ├── AUTODJ_SPEC.md        # Mathematical and DSP specification for the Classical AutoDJ Engine
 │   ├── ROADMAP.md            # Phased milestones and verification checklist
 │   ├── PROGRESS.md           # Session-by-session log and active task tracker
 │   └── manual.html           # Self-contained local HTML user manual (bundled in releases)
@@ -49,11 +46,17 @@ xcMusic/
 │   ├── setup_deps.sh         # Installs Fedora -devel packages & fetches third_party libs
 │   ├── build.sh              # Builds Linux xcMusic (+ tests in Debug) under build/linux-{debug,release}/
 │   ├── build_win7.sh         # Cross-compiles Win7 x64 xcMusic.exe under build/win64-{debug,release}/
+│   ├── setup_android_sdk.sh  # Bootstraps Android CLI SDK API 35 + KVM AVD (xcmusic_api35)
+│   ├── build_android.sh      # Builds Android Companion APK + runs JVM unit tests (Temurin JDK 21)
+│   ├── package_android.sh    # Builds, R8-shrinks, signs & verifies dist/xcMusic-companion-<ver>-android.apk
+│   ├── android_emu_test.sh   # Launches KVM Android 15 emulator, installs APK & captures screenshot
 │   ├── clean.sh              # Cleans build/ trees (--linux, --win64, --dist, --vm, --all)
 │   ├── package_linux.sh      # Builds & verifies self-contained dist/xcMusic-<ver>-linux-x86_64.tar.gz
 │   ├── package_win7.sh       # Builds & verifies self-contained dist/xcMusic-<ver>-win7-x64.zip
 │   └── win7_vm_run.py        # Submits automated CLI/GUI/screenshot jobs to the Windows 7 SP1 QEMU VM
-├── tools/                    # Windows 7 VM Session-1 test agent (xcm_win7_agent.cpp, win7_set_res.cpp)
+├── clients/
+│   └── android/              # Native Android Companion app (Kotlin, Jetpack Compose, Media3, CameraX+ZXing)
+├── tools/                    # Win7 VM Session-1 agent + thin Windows console launcher (xcmusic_cli_win.cpp)
 ├── third_party/              # Downloaded header/source libs (ignored by git)
 ├── themes/                   # Built-in INI .theme files (Classic Dark, Winamp, CRT, Wireframe, Win7 Aero)
 ├── tests/                    # Standalone verification test runner (xcMusic_tests, CTest suites)
@@ -65,7 +68,8 @@ xcMusic/
 │   ├── test_replaygain.cpp   # BS.1770-4 / EBU R128, 4x True-Peak, Per-Album Pooling, Opus R128
 │   ├── test_ui_themes.cpp    # Popup Alignment, Auto-Fit, INI Themes, Fontconfig/WinFonts, Async UI Offload
 │   ├── test_mpris.cpp        # MPRIS2 D-Bus / Win32 Tray+Taskbar+Hotkeys & Close-to-Tray
-│   └── test_lan_mesh.cpp     # Dual-Node TLS 1.3 LAN Mesh, UDP Discovery, 6-Digit PIN TOFU & HTTP 206 Range
+│   ├── test_lan_mesh.cpp     # Dual-Node TLS 1.3 LAN Mesh, UDP Discovery, 6-Digit PIN TOFU & HTTP 206 Range
+│   └── test_live_radio.cpp   # Live Ogg/Opus Broadcaster, QR/Companion API, Headless Mode & Handoff
 └── src/
     ├── main.cpp              # Slim CLI & application entry point (--portable, --db-path, --print-paths)
     ├── core/                 # App version metadata & XDG/AppData/portable database path resolution
@@ -112,6 +116,13 @@ xcMusic/
   python3 scripts/win7_vm_run.py --cmd 'Z:\stage\xcMusic_tests.exe' --workdir 'Z:\stage'
   ./scripts/package_win7.sh
   ```
+- **Build, test & package Native Android Companion APK (`dist/xcMusic-companion-<version>-android.apk`)**:
+  ```bash
+  ./scripts/setup_android_sdk.sh       # One-time SDK API 35 + KVM AVD bootstrap
+  ./scripts/build_android.sh Debug     # Runs 13 JVM unit tests + builds app-debug.apk
+  ./scripts/package_android.sh         # Builds R8-shrunk, signed & verified Release APK
+  ./scripts/android_emu_test.sh --gui  # Installs & launches APK in KVM Android 15 AVD
+  ```
 - **Direct CMake / Ninja commands**:
   ```bash
   cmake -S . -B build/linux-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DXCMUSIC_BUILD_TESTS=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -134,7 +145,7 @@ xcMusic/
    - The `miniaudio` audio callback must **never** allocate memory (`malloc`/`new`), lock mutexes, or perform disk/SQLite I/O.
    - Communication between the DSP worker / UI thread and the audio callback must use atomic variables (`std::atomic` / C11 `_Atomic`) or lock-free Single-Producer Single-Consumer (`SPSC`) ring buffers.
 2. **Zero-ML Constraint for AutoDJ**:
-   - Per `_temp/AutoDJ_Spec.md`, all MIR feature extraction (beat tracking, structural segmentation, vocal activity detection, Krumhansl key profiling, stereo-width / onset density) and transitions (`T1`–`T10`) must be 100% deterministic classical DSP and graph algorithms.
+   - Per `docs/AUTODJ_SPEC.md`, all MIR feature extraction (beat tracking, structural segmentation, vocal activity detection, Krumhansl key profiling, stereo-width / onset density) and transitions (`T1`–`T10`) must be 100% deterministic classical DSP and graph algorithms.
 3. **Unified SQLite WAL Database**:
    - Keep library metadata (`tracks`, `playlists`, `play_history`) and AutoDJ descriptors (`autodj_analysis`, `autodj_cues`) inside a single SQLite database (`xcmusic.db`) with `PRAGMA journal_mode=WAL;` and `PRAGMA foreign_keys=ON;`.
    - `track_id` is the 64-bit `xxHash64` of canonical `filepath` + `mtime` (stored as `INTEGER PRIMARY KEY`).

@@ -11,6 +11,7 @@
 #include "dsp/fft_analyzer.hpp"
 #include "mpris/mpris_service.h"
 #include "net/lan_service.hpp"
+#include "net/radio_service.hpp"
 #include "ui/ui_async_worker.hpp"
 
 #include <cstdint>
@@ -74,7 +75,8 @@ enum class LibraryNavNode : int {
     Playlists       = 1,
     Devices         = 2,
     History         = 3,
-    SharedLibraries = 4
+    SharedLibraries = 4,
+    LiveRadio       = 5
 };
 
 // Media Library Track Table Column IDs (29 columns, uint64_t visibility bitmask)
@@ -500,6 +502,7 @@ struct UiState {
     AutoDjPlanner        autodj_planner{};
     UiAsyncWorker        async_worker{};
     net::LanMeshService  lan_service{};
+    net::RadioService    radio_service{};
 
     // Decoded Cover Art & MPRIS2 artUrl for Active Track
     std::vector<uint8_t> cover_art_rgba;
@@ -522,6 +525,7 @@ struct UiState {
     float           standard_crossfade_sec = 0.0f; // 0.0=Off .. 12.0s queue crossfade (non-AutoDJ only)
     bool            replaygain_enabled = true;
     bool            close_to_tray = false;
+    bool            mute_local_speakers = false; // Track N2: mute local speakers while Live Radio stays full level
 
     // Media Library state (SQLite backed)
     std::vector<UiTrack>         all_tracks;
@@ -588,6 +592,25 @@ struct UiState {
     std::string                           selected_shared_peer_uuid;
     std::vector<DbRemoteTrackRecord>      shared_peer_browser_tracks;
     int                                   selected_shared_peer_track_row = 0;
+
+    // Live Internet Radio & Companion Auth UI state (Track N2)
+    char                                  radio_station_name_input[96]  = {0};
+    char                                  radio_public_url_input[256]   = {0};
+    char                                  radio_custom_cert_input[512]  = {0};
+    char                                  radio_custom_key_input[512]   = {0};
+    int                                   radio_port_input              = 42880;
+    int                                   radio_bitrate_kbps            = 128;
+    bool                                  radio_public_stream           = true;
+    bool                                  radio_bind_localhost          = false;
+    int                                   radio_tls_mode                = 0;
+    char                                  radio_new_username_input[64]  = {0};
+    bool                                  radio_new_can_control         = true;
+    bool                                  radio_new_can_download        = false;
+    bool                                  radio_show_active_ticket      = false;
+    net::RadioPairingTicket               radio_active_ticket{};
+    std::string                           radio_ui_status_msg;
+    double                                radio_sync_accum_sec_         = 0.0;
+    uint64_t                              radio_last_np_hash_           = 0;
 
     // SQLite Playlists & .m3u8 state
     std::vector<DbPlaylistRecord> playlists;
@@ -680,6 +703,15 @@ struct UiState {
     void set_eq_band_gain(size_t band_idx, float gain_db);
     void sync_eq_to_audio_engine();
     void apply_audio_output_settings();
+    void set_local_speakers_muted(bool muted);
+
+    // Live Radio Broadcast & Companion API integration (Track N2)
+    void init_radio_integration();
+    void sync_radio_ui_buffers_from_config();
+    bool apply_radio_settings_from_ui(bool restart_if_running = true);
+    void sync_radio_catalog_snapshot();
+    void sync_radio_now_playing_snapshot(bool force_sse = false);
+    void poll_radio_control_commands();
 
     // Non-blocking background I/O & compute helpers (Phase 14 & Phase 15)
     void request_cover_art_async(const std::string& filepath);

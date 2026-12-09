@@ -73,6 +73,23 @@ void AudioEngine::request_master_ring_flush() noexcept {
         // No RT consumer active (headless / software clock fallback)
         xcm_spsc_clear(&master_ring_);
     }
+    if (broadcast_tap_active_.load(std::memory_order_acquire)) {
+        xcm_spsc_request_flush(&broadcast_ring_);
+    }
+}
+
+void AudioEngine::set_broadcast_tap_active(bool active) noexcept {
+    const bool prev = broadcast_tap_active_.exchange(active, std::memory_order_acq_rel);
+    if (prev != active && initialized_) {
+        xcm_spsc_request_flush(&broadcast_ring_);
+    }
+}
+
+size_t AudioEngine::pop_broadcast_frames(float* out_interleaved_lr, size_t max_frames) noexcept {
+    if (!initialized_ || !out_interleaved_lr || max_frames == 0) {
+        return 0;
+    }
+    return xcm_spsc_pop(&broadcast_ring_, out_interleaved_lr, max_frames);
 }
 
 void AudioEngine::sync_master_eq_on_dsp_thread() noexcept {
@@ -158,13 +175,20 @@ bool AudioEngine::init_dsp_buffers(float sample_rate) {
         xcm_spsc_free(&master_ring_);
         return false;
     }
+    if (!xcm_spsc_init(&broadcast_ring_, 32768, 2)) {
+        xcm_spsc_free(&visualizer_ring_);
+        xcm_spsc_free(&master_ring_);
+        return false;
+    }
     if (!fft_analyzer_.init(sample_rate_)) {
+        xcm_spsc_free(&broadcast_ring_);
         xcm_spsc_free(&visualizer_ring_);
         xcm_spsc_free(&master_ring_);
         return false;
     }
     if (!autodj_mixer_.init(sample_rate_)) {
         fft_analyzer_.shutdown();
+        xcm_spsc_free(&broadcast_ring_);
         xcm_spsc_free(&visualizer_ring_);
         xcm_spsc_free(&master_ring_);
         return false;
@@ -256,7 +280,7 @@ bool AudioEngine::open_hw_device_unlocked(int backend_idx, int buffer_latency_ms
     if (ctx_rc != MA_SUCCESS) {
         delete ma_ctx_;
         ma_ctx_ = nullptr;
-        active_backend_name_ = "None (Software Fallback)";
+        active_backend_name_ = "Null Audio Sink (Auto Fallback)";
         has_hw_device_.store(false, std::memory_order_release);
         return false;
     }
@@ -291,7 +315,7 @@ bool AudioEngine::open_hw_device_unlocked(int backend_idx, int buffer_latency_ms
     ma_context_uninit(ma_ctx_);
     delete ma_ctx_;
     ma_ctx_ = nullptr;
-    active_backend_name_ = "None (Software Fallback)";
+    active_backend_name_ = "Null Audio Sink (Auto Fallback)";
     has_hw_device_.store(false, std::memory_order_release);
     return false;
 }
@@ -308,10 +332,10 @@ void AudioEngine::close_hw_device_unlocked() {
         delete ma_ctx_;
         ma_ctx_ = nullptr;
     }
-    active_backend_name_ = "None (Headless)";
+    active_backend_name_ = "Null Audio Sink (Software Clock)";
 }
 
-bool AudioEngine::start_device(int backend_idx, int buffer_latency_ms) {
+bool AudioEngine::start_device(int backend_idx, int buffer_latency_ms, bool force_null_sink) {
     std::lock_guard<std::mutex> dlock(device_mutex_);
     if (!initialized_ && !init_dsp_buffers(44100.0f)) {
         return false;
@@ -327,7 +351,15 @@ bool AudioEngine::start_device(int backend_idx, int buffer_latency_ms) {
         return true;
     }
 
-    open_hw_device_unlocked(use_backend, use_latency);
+    forced_null_sink_.store(force_null_sink, std::memory_order_release);
+    if (force_null_sink) {
+        requested_backend_idx_.store(use_backend, std::memory_order_relaxed);
+        requested_latency_ms_.store(use_latency, std::memory_order_relaxed);
+        has_hw_device_.store(false, std::memory_order_release);
+        active_backend_name_ = "Null Audio Sink (Software Clock)";
+    } else {
+        open_hw_device_unlocked(use_backend, use_latency);
+    }
 
     worker_running_.store(true, std::memory_order_release);
     dsp_thread_ = std::thread(&AudioEngine::dsp_worker_loop, this);
@@ -352,7 +384,7 @@ bool AudioEngine::reconfigure_output(int backend_idx, int buffer_latency_ms) {
     configured_period_frames_.store(new_period, std::memory_order_relaxed);
     target_queued_frames_.store(new_target, std::memory_order_relaxed);
 
-    if (unchanged || !device_started_) {
+    if (unchanged || !device_started_ || forced_null_sink_.load(std::memory_order_acquire)) {
         return true;
     }
 
@@ -402,6 +434,7 @@ void AudioEngine::shutdown() {
         deck_a_eof_draining_.store(false, std::memory_order_relaxed);
         autodj_mixer_.shutdown();
         fft_analyzer_.shutdown();
+        xcm_spsc_free(&broadcast_ring_);
         xcm_spsc_free(&visualizer_ring_);
         xcm_spsc_free(&master_ring_);
         initialized_ = false;
@@ -1199,6 +1232,35 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
         }
     }
 
+    // Compute Play / Pause / Stop micro fade-in & fade-out envelope (~22 ms S-curve) once
+    // so both the Pre-EQ Live Radio Broadcast Tap and local speaker output share click-free fades.
+    const bool  want_play = target_playing_.load(std::memory_order_relaxed);
+    const float fade_step = 1.0f / std::max(64.0f, 0.022f * sample_rate_);
+    float       fg        = fade_gain_.load(std::memory_order_relaxed);
+    float       fade_env[kMaxBlock];
+    for (size_t i = 0; i < got_a; ++i) {
+        if (want_play) {
+            fg = std::min(1.0f, fg + fade_step);
+        } else {
+            fg = std::max(0.0f, fg - fade_step);
+        }
+        fade_env[i] = fg * fg * (3.0f - 2.0f * fg);
+    }
+    fade_gain_.store(fg, std::memory_order_relaxed);
+
+    // Pre-EQ Lock-Free Live Radio Broadcast Tap (post-AutoDJ, post-ReplayGain, pre-Master-EQ,
+    // pre-Volume/Pan, and completely unaffected by Mute Local Speakers)
+    if (broadcast_tap_active_.load(std::memory_order_acquire) &&
+        stream_generation_.load(std::memory_order_acquire) == block_gen) {
+        float bcast_buf[kMaxBlock * 2];
+        for (size_t i = 0; i < got_a; ++i) {
+            const float env = fade_env[i];
+            bcast_buf[2 * i]     = buf_a[2 * i]     * env;
+            bcast_buf[2 * i + 1] = buf_a[2 * i + 1] * env;
+        }
+        xcm_spsc_push(&broadcast_ring_, bcast_buf, got_a);
+    }
+
     // Master Bus 1: Thread-safe atomic EQ sync at DSP block boundary + 10-Band Cascaded Biquads
     sync_master_eq_on_dsp_thread();
     xcm_eq10_process_stereo(&master_eq_, buf_a, got_a);
@@ -1213,22 +1275,21 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
     float pan = pan_balance_.load(std::memory_order_relaxed);
     xcm_apply_volume_pan_stereo(buf_a, got_a, vol, pan);
 
-    // Master Bus 3: Smooth Play / Pause / Stop micro fade-in & fade-out (~22 ms ramp)
-    const bool want_play = target_playing_.load(std::memory_order_relaxed);
-    const float fade_step = 1.0f / std::max(64.0f, 0.022f * sample_rate_);
-    float fg = fade_gain_.load(std::memory_order_relaxed);
-
+    // Master Bus 3: Apply micro-fade + click-free Mute Local Speakers ramp (~12 ms)
+    const bool  mute_spk   = local_speakers_muted_.load(std::memory_order_relaxed);
+    const float mute_step  = 1.0f / std::max(32.0f, 0.012f * sample_rate_);
+    float       mg         = local_mute_gain_;
     for (size_t i = 0; i < got_a; ++i) {
-        if (want_play) {
-            fg = std::min(1.0f, fg + fade_step);
+        if (mute_spk) {
+            mg = std::max(0.0f, mg - mute_step);
         } else {
-            fg = std::max(0.0f, fg - fade_step);
+            mg = std::min(1.0f, mg + mute_step);
         }
-        float shaped = fg * fg * (3.0f - 2.0f * fg);
-        buf_a[2 * i]     *= shaped;
-        buf_a[2 * i + 1] *= shaped;
+        const float combined = fade_env[i] * mg;
+        buf_a[2 * i]     *= combined;
+        buf_a[2 * i + 1] *= combined;
     }
-    fade_gain_.store(fg, std::memory_order_relaxed);
+    local_mute_gain_ = mg;
 
     if (!want_play && fg <= 0.0001f) {
         fade_gain_.store(0.0f, std::memory_order_relaxed);
@@ -1257,12 +1318,15 @@ size_t AudioEngine::render_dsp_block(size_t frame_count) {
 
 void AudioEngine::dsp_worker_loop() {
     constexpr size_t kBlockFrames = 512;
-    const auto block_duration = std::chrono::microseconds(
-        static_cast<int64_t>((static_cast<double>(kBlockFrames) / sample_rate_) * 1e6)
-    );
+
+    // Exact drift-free rational wall-clock pacer for Null Audio Sink mode
+    bool                                  null_clock_armed     = false;
+    std::chrono::steady_clock::time_point null_epoch{};
+    uint64_t                              null_frames_rendered = 0;
 
     while (worker_running_.load(std::memory_order_acquire)) {
         if (deck_a_eof_draining_.load(std::memory_order_acquire)) {
+            null_clock_armed = false;
             if (!has_hw_device_.load(std::memory_order_relaxed) ||
                 xcm_spsc_available_read(&master_ring_) == 0) {
                 deck_a_eof_draining_.store(false, std::memory_order_release);
@@ -1278,11 +1342,13 @@ void AudioEngine::dsp_worker_loop() {
 
         if (!playing_.load(std::memory_order_relaxed) &&
             !target_playing_.load(std::memory_order_relaxed)) {
+            null_clock_armed = false;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
         }
 
         if (has_hw_device_.load(std::memory_order_relaxed)) {
+            null_clock_armed = false;
             // Burst-fill master_ring_ up to latency-adapted target_queued_frames_ so Dual-Deck
             // FLAC decoding + RubberBand phase-vocoder stretching never starve the RT callback
             const size_t target_queued = target_queued_frames_.load(std::memory_order_relaxed);
@@ -1300,10 +1366,31 @@ void AudioEngine::dsp_worker_loop() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         } else {
-            // Software clock fallback when running without an audio output device
-            auto t0 = std::chrono::steady_clock::now();
-            render_dsp_block(kBlockFrames);
-            std::this_thread::sleep_until(t0 + block_duration);
+            // Drift-free 1x wall-clock Null Audio Sink pacing (soundcard-less servers & --no-audio)
+            if (!null_clock_armed) {
+                null_epoch           = std::chrono::steady_clock::now();
+                null_frames_rendered = 0;
+                null_clock_armed     = true;
+            }
+            const size_t rendered = render_dsp_block(kBlockFrames);
+            if (rendered == 0) {
+                null_clock_armed = false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            null_frames_rendered += rendered;
+            const auto elapsed_ns = std::chrono::nanoseconds(static_cast<int64_t>(
+                (static_cast<double>(null_frames_rendered) * 1e9) / static_cast<double>(sample_rate_)
+            ));
+            const auto next_tp = null_epoch + elapsed_ns;
+            const auto now     = std::chrono::steady_clock::now();
+            if (now > next_tp + std::chrono::milliseconds(250)) {
+                // Re-anchor after OS suspend or long stall without bursting audio
+                null_epoch           = now;
+                null_frames_rendered = 0;
+            } else if (next_tp > now) {
+                std::this_thread::sleep_until(next_tp);
+            }
         }
     }
 }

@@ -51,8 +51,11 @@ public:
      * Starts audio hardware output & DSP worker thread using either the passed
      * backend/latency settings or the last configured settings (0=PipeWire, 1=PulseAudio,
      * 2=ALSA Direct; latency clamped to 4..40 ms).
+     * When `force_null_sink` is true (or if no audio hardware is available), runs the
+     * drift-free 1x wall-clock software Null Audio Sink so playback, Gapless, Crossfade,
+     * AutoDJ, and Live Radio Broadcast run at exact real-time speed without a soundcard.
      */
-    bool start_device(int backend_idx = -1, int buffer_latency_ms = -1);
+    bool start_device(int backend_idx = -1, int buffer_latency_ms = -1, bool force_null_sink = false);
 
     /**
      * Configures (and live-reopens if already running) the audio backend priority,
@@ -83,7 +86,30 @@ public:
     uint32_t    configured_period_frames() const noexcept { return configured_period_frames_.load(std::memory_order_relaxed); }
     size_t      target_queued_frames() const noexcept { return target_queued_frames_.load(std::memory_order_relaxed); }
     bool        has_hw_device() const noexcept { return has_hw_device_.load(std::memory_order_acquire); }
+    bool        is_null_sink() const noexcept { return !has_hw_device_.load(std::memory_order_acquire); }
+    float       sample_rate() const noexcept { return sample_rate_; }
     std::string active_backend_name() const;
+
+    /**
+     * Local Speaker Mute (Track N2): mutes local speaker output with click-free smoothing
+     * while keeping the Pre-EQ Live Radio broadcast tap and visualizers at full level.
+     */
+    void set_local_speakers_muted(bool muted) noexcept {
+        local_speakers_muted_.store(muted, std::memory_order_relaxed);
+    }
+    bool is_local_speakers_muted() const noexcept {
+        return local_speakers_muted_.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * Lock-free Pre-EQ Live Radio Broadcast Tap (post-AutoDJ, post-ReplayGain, pre-Master-EQ,
+     * pre-Volume/Pan/Local-Mute). Hibernates with zero CPU when inactive.
+     */
+    void   set_broadcast_tap_active(bool active) noexcept;
+    bool   is_broadcast_tap_active() const noexcept {
+        return broadcast_tap_active_.load(std::memory_order_acquire);
+    }
+    size_t pop_broadcast_frames(float* out_interleaved_lr, size_t max_frames) noexcept;
 
     /**
      * Loads a verified audio track into Deck A (primary deck) and optionally starts playback
@@ -286,6 +312,7 @@ private:
 
     xcm_spsc_ring_t       master_ring_{};
     xcm_spsc_ring_t       visualizer_ring_{};
+    xcm_spsc_ring_t       broadcast_ring_{};
     xcm_eq10_t            master_eq_{}; // DSP-thread owned (never mutated directly from UI thread)
     AutoDjMixer           autodj_mixer_{};
     FftAnalyzer           fft_analyzer_{};
@@ -315,6 +342,10 @@ private:
     std::thread           dsp_thread_;
     std::atomic<bool>     worker_running_{false};
     std::atomic<bool>     has_hw_device_{false};
+    std::atomic<bool>     forced_null_sink_{false};
+    std::atomic<bool>     local_speakers_muted_{false};
+    float                 local_mute_gain_     = 1.0f; // DSP-thread owned click-free mute ramp
+    std::atomic<bool>     broadcast_tap_active_{false};
     std::atomic<int>      requested_backend_idx_{0};
     std::atomic<int>      requested_latency_ms_{12};
     std::atomic<uint32_t> configured_period_frames_{528};

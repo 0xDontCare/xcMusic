@@ -48,6 +48,18 @@ third_party/xxhash/
 third_party/rubberband/
 third_party/mbedtls/
 
+# Android Companion App build outputs & local signing secrets (Milestone N2.3)
+clients/android/.gradle/
+clients/android/local.properties
+clients/android/signing.properties
+clients/android/build/
+clients/android/app/build/
+*.jks
+*.keystore
+
+# Personal local scratch space (never tracked)
+_temp/
+
 # OS / Temp files
 .DS_Store
 *~

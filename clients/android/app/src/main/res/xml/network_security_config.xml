@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext HTTP for user-configured LAN xcMusic hosts while HTTPS hosts still enforce
+         CA validation or explicit TOFU SHA-256 certificate pinning in PinningOkHttpFactory. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
