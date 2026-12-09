@@ -66,6 +66,9 @@ if [ -d "${PROJECT_ROOT}/vm_share" ]; then
     mkdir -p "${STAGE_DIR}"
     rm -f "${STAGE_DIR}"/*.exe "${STAGE_DIR}"/*.dll
     cp -f "${BUILD_DIR}/xcMusic.exe" "${STAGE_DIR}/xcMusic.exe"
+    if [ -f "${BUILD_DIR}/xcMusic-cli.exe" ]; then
+        cp -f "${BUILD_DIR}/xcMusic-cli.exe" "${STAGE_DIR}/xcMusic-cli.exe"
+    fi
     if [ -f "${BUILD_DIR}/xcMusic_tests.exe" ]; then
         cp -f "${BUILD_DIR}/xcMusic_tests.exe" "${STAGE_DIR}/xcMusic_tests.exe"
     fi

@@ -49,11 +49,17 @@ xcMusic/
 │   ├── setup_deps.sh         # Installs Fedora -devel packages & fetches third_party libs
 │   ├── build.sh              # Builds Linux xcMusic (+ tests in Debug) under build/linux-{debug,release}/
 │   ├── build_win7.sh         # Cross-compiles Win7 x64 xcMusic.exe under build/win64-{debug,release}/
+│   ├── setup_android_sdk.sh  # Bootstraps Android CLI SDK API 35 + KVM AVD (xcmusic_api35)
+│   ├── build_android.sh      # Builds Android Companion APK + runs JVM unit tests (Temurin JDK 21)
+│   ├── package_android.sh    # Builds, R8-shrinks, signs & verifies dist/xcMusic-companion-<ver>-android.apk
+│   ├── android_emu_test.sh   # Launches KVM Android 15 emulator, installs APK & captures screenshot
 │   ├── clean.sh              # Cleans build/ trees (--linux, --win64, --dist, --vm, --all)
 │   ├── package_linux.sh      # Builds & verifies self-contained dist/xcMusic-<ver>-linux-x86_64.tar.gz
 │   ├── package_win7.sh       # Builds & verifies self-contained dist/xcMusic-<ver>-win7-x64.zip
 │   └── win7_vm_run.py        # Submits automated CLI/GUI/screenshot jobs to the Windows 7 SP1 QEMU VM
-├── tools/                    # Windows 7 VM Session-1 test agent (xcm_win7_agent.cpp, win7_set_res.cpp)
+├── clients/
+│   └── android/              # Native Android Companion app (Kotlin, Jetpack Compose, Media3, CameraX+ZXing)
+├── tools/                    # Win7 VM Session-1 agent + thin Windows console launcher (xcmusic_cli_win.cpp)
 ├── third_party/              # Downloaded header/source libs (ignored by git)
 ├── themes/                   # Built-in INI .theme files (Classic Dark, Winamp, CRT, Wireframe, Win7 Aero)
 ├── tests/                    # Standalone verification test runner (xcMusic_tests, CTest suites)
@@ -65,7 +71,8 @@ xcMusic/
 │   ├── test_replaygain.cpp   # BS.1770-4 / EBU R128, 4x True-Peak, Per-Album Pooling, Opus R128
 │   ├── test_ui_themes.cpp    # Popup Alignment, Auto-Fit, INI Themes, Fontconfig/WinFonts, Async UI Offload
 │   ├── test_mpris.cpp        # MPRIS2 D-Bus / Win32 Tray+Taskbar+Hotkeys & Close-to-Tray
-│   └── test_lan_mesh.cpp     # Dual-Node TLS 1.3 LAN Mesh, UDP Discovery, 6-Digit PIN TOFU & HTTP 206 Range
+│   ├── test_lan_mesh.cpp     # Dual-Node TLS 1.3 LAN Mesh, UDP Discovery, 6-Digit PIN TOFU & HTTP 206 Range
+│   └── test_live_radio.cpp   # Live Ogg/Opus Broadcaster, QR/Companion API, Headless Mode & Handoff
 └── src/
     ├── main.cpp              # Slim CLI & application entry point (--portable, --db-path, --print-paths)
     ├── core/                 # App version metadata & XDG/AppData/portable database path resolution
@@ -111,6 +118,13 @@ xcMusic/
   ./scripts/build_win7.sh Debug
   python3 scripts/win7_vm_run.py --cmd 'Z:\stage\xcMusic_tests.exe' --workdir 'Z:\stage'
   ./scripts/package_win7.sh
+  ```
+- **Build, test & package Native Android Companion APK (`dist/xcMusic-companion-<version>-android.apk`)**:
+  ```bash
+  ./scripts/setup_android_sdk.sh       # One-time SDK API 35 + KVM AVD bootstrap
+  ./scripts/build_android.sh Debug     # Runs 13 JVM unit tests + builds app-debug.apk
+  ./scripts/package_android.sh         # Builds R8-shrunk, signed & verified Release APK
+  ./scripts/android_emu_test.sh --gui  # Installs & launches APK in KVM Android 15 AVD
   ```
 - **Direct CMake / Ninja commands**:
   ```bash

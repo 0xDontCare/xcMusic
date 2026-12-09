@@ -140,6 +140,7 @@
       <li><a href="#visualizations">Visualization Studio</a></li>
       <li><a href="#browser">Browser &amp; File Info</a></li>
       <li><a href="#shared-libraries">Shared Libraries (LAN)</a></li>
+      <li><a href="#live-radio">Live Radio &amp; Headless Server</a></li>
       <li><a href="#themes">Themes &amp; Custom Skins</a></li>
       <li><a href="#shortcuts">Keyboard Shortcuts &amp; CLI</a></li>
     </ol>
@@ -324,8 +325,48 @@
       </ul>
     </section>
 
+    <section id="live-radio">
+      <h2>10. Live Internet Radio Broadcast &amp; Headless Server Mode</h2>
+      <p>Turn any xcMusic computer into a personal live <strong>Ogg/Opus (48 kHz, 96&ndash;192 kbps)</strong> internet radio broadcaster mirroring whatever the host plays &mdash; standard Queue, Playlists, paired LAN peer tracks, or full AutoDJ <code>T1</code>&ndash;<code>T10</code> mixes &mdash; with zero extra media servers required.</p>
+      <h3>Broadcasting from the Desktop GUI</h3>
+      <ol>
+        <li>Open <strong>Media Library &rarr; Live Radio</strong> (or <strong>Options &rarr; Live Radio Broadcast...</strong>).</li>
+        <li>Configure your <strong>Station Name</strong>, <strong>Stream Bitrate</strong> (<code>96</code>&ndash;<code>192 kbps Opus</code>), <strong>Radio Port</strong> (default <code>42880</code>, strictly isolated from LAN Sharing port <code>42871</code>), and <strong>Transport Security</strong>:
+          <ul>
+            <li><strong>HTTP (LAN / Reverse Proxy):</strong> Ideal behind Caddy, Nginx, Cloudflare Tunnel, or Tailscale Serve (optionally check <strong>Bind Localhost Only</strong> and enter your external <strong>Public URL</strong>).</li>
+            <li><strong>Direct HTTPS (Self-Signed QR-Pinned or Custom PEM):</strong> Serves direct TLS 1.2/1.3 using embedded <code>mbedTLS</code>.</li>
+          </ul>
+        </li>
+        <li>Toggle <strong>Public Stream</strong> (open listening at <code>/</code> and <code>/stream.ogg</code>, default) or <strong>Private Stream</strong> (paired user token required to tune in), then click <strong>[Start Broadcast]</strong>.</li>
+        <li>The broadcast tap sits <strong>Pre-EQ</strong> (post-AutoDJ and post-ReplayGain, pre-Master-EQ and pre-local-volume), so adjusting your local volume, EQ, or toggling <strong>Mute Local Speakers</strong> (in <strong>Live Radio</strong> or Top Deck <strong>[Options]</strong>) never affects remote listeners.</li>
+        <li>Click <strong>[Open Web Listener]</strong> to open the built-in zero-dependency HTML5 player at <code>/</code> with live cover art, progress bar, listener count, and Server-Sent Events (SSE) Now Playing sync.</li>
+        <li><strong>Linux LAN Firewall:</strong> On Linux systems with <code>firewalld</code> (such as Fedora) or <code>ufw</code>, click <strong>[Allow Port in Firewall (One-Time)...]</strong> in the Live Radio panel (or run <code>./configure_firewall.sh --radio</code>) if other devices on your LAN cannot reach the radio port.</li>
+      </ol>
+      <h3>Companion Users, QR Pairing &amp; Strict Read-Only Safety</h3>
+      <ul>
+        <li>Create named companion users locally on the host and generate single-use, 10-minute expiring <strong>8-character pairing codes</strong> and scannable <strong>QR codes</strong>. Only SHA-256 hashes of codes and bearer tokens are stored in <code>xcmusic.db</code>; users and sessions can be revoked instantaneously.</li>
+        <li>Each user has granular host-controlled permissions: <strong>Can Control</strong> (playback, queue, AutoDJ, and Music Squares remote control) and opt-in <strong>Can Download</strong> (off by default; allows downloading local or currently online LAN-shared tracks for offline listening).</li>
+        <li>All <code>/radio/v1/*</code> companion endpoints enforce a <strong>strict read-only library boundary</strong>: remote devices can never edit metadata/tags/ratings, delete tracks/files, alter watched folders, or change host network/firewall settings.</li>
+      </ul>
+      <h3>Headless Terminal / CMD Server Mode (<code>--headless</code>)</h3>
+      <p>Run xcMusic without any GUI, Wayland, OpenGL, or Direct3D initialization on Linux servers (including <code>systemd</code> via bundled <code>xcmusic-radio.service</code>) or Windows 7+ command prompts (via the bundled <code>xcMusic-cli.exe</code> console launcher):</p>
+      <pre>xcMusic --headless --broadcast --no-audio --radio-port 42880 --public-url https://radio.example.com</pre>
+      <ul>
+        <li><strong>Drift-Free Null Audio Sink:</strong> Passing <code>--no-audio</code> (or running on a soundcard-less server) automatically engages the 1&times; software-clocked Null Audio Sink so Gapless, Crossfade, AutoDJ, and Live Radio stay in exact real-time sync.</li>
+        <li><strong>Interactive Dashboard &amp; Daemon Fallback:</strong> On interactive terminals (Linux ANSI / Windows 7 Win32 Console API), use single-key controls (<kbd>Space</kbd> Play/Pause, <kbd>S</kbd> Stop, <kbd>N</kbd>/<kbd>P</kbd> Next/Prev, <kbd>M</kbd>/<kbd>R</kbd> Shuffle/Repeat, <kbd>A</kbd> AutoDJ, <kbd>B</kbd> Broadcast, <kbd>L</kbd> Mute Speakers, <kbd>I</kbd>/<kbd>F5</kbd> Rescan, <kbd>U</kbd> Create User &amp; Terminal QR, <kbd>K</kbd> List/Revoke Users, <kbd>Q</kbd> Quit). When <code>stdin</code> is not a TTY (or <code>--non-interactive</code> is set), xcMusic automatically runs in clean timestamped daemon logging mode.</li>
+        <li><strong>Seamless Headless &rarr; GUI Takeover:</strong> Launching the desktop GUI while a headless instance is running automatically transfers the live playback position, queue, AutoDJ/Music Squares state, mute flag, and active Live Radio broadcast seamlessly to the desktop window before closing the headless process. Starting a second headless instance while one is already running is safely refused.</li>
+      </ul>
+      <h3>Native Android Companion App (<code>xcMusic Companion</code>)</h3>
+      <p>Install the lightweight, 100% FOSS Android APK (<code>xcMusic-companion-&lt;version&gt;-android.apk</code>, Android 8.0+ / API 26+, zero Google Play Services) to listen and remotely control any broadcasting xcMusic host from your phone:</p>
+      <ul>
+        <li><strong>QR &amp; Multi-Server Pairing:</strong> Scan the QR code shown in desktop <strong>Live Radio</strong> or headless <code>[U]</code> mode (or enter the Host URL &amp; 8-character pairing code manually, or connect as a Public Guest for open streams). Bearer tokens are encrypted via Android Keystore (AES-256-GCM), and Direct Self-Signed HTTPS servers are strictly pinned to their 64-hex SHA-256 certificate fingerprint.</li>
+        <li><strong>Separate Phone Audio vs. Host PC Controls:</strong> Use the persistent bottom <strong>Listen / Stop Audio / Rejoin Live</strong> bar (backed by Android Media3 foreground playback and lock-screen controls) to control local phone audio independently from the <strong>Host PC Playback Remote</strong> controls.</li>
+        <li><strong>Full Remote Tabs &amp; Opt-In Downloads:</strong> Browse the read-only federated <strong>Library</strong> (with full structured <code>?</code> search, Artists, Albums, and Playlists), manage the host <strong>Queue</strong>, steer <strong>AutoDJ &amp; 2D Music Squares</strong> with live SSE Now Playing sync, and (when enabled for your account) save tracks to public <code>Music/xcMusic/&lt;Artist&gt;/&lt;Album&gt;/</code> for playback in external local music players.</li>
+      </ul>
+    </section>
+
     <section id="themes">
-      <h2>10. Themes &amp; Custom <code>.theme</code> Skins</h2>
+      <h2>11. Themes &amp; Custom <code>.theme</code> Skins</h2>
       <p>Switch themes anytime via <strong>View &rarr; Themes</strong>. Built-in themes include <strong>Classic Dark</strong>, <strong>Winamp Retro</strong>, <strong>Amber CRT</strong>, <strong>Wireframe Light</strong>, and <strong>Windows 7 Aero (Glass)</strong> (with native Wayland/DWM glass blur and tint/opacity sliders).</p>
       <p>To create your own theme, drop an INI-formatted <code>.theme</code> file into:</p>
       <ul>
@@ -336,7 +377,7 @@
     </section>
 
     <section id="shortcuts">
-      <h2>11. Keyboard Shortcuts &amp; Command-Line Options</h2>
+      <h2>12. Keyboard Shortcuts &amp; Command-Line Options</h2>
       <table>
         <thead><tr><th>Shortcut</th><th>Action</th></tr></thead>
         <tbody>
@@ -357,8 +398,11 @@
         </tbody>
       </table>
       <h3>Command-Line Flags &amp; Single-Instance Behavior</h3>
-      <pre>xcMusic [--portable] [--db-path &lt;file&gt;] [--print-paths] [--version] [audio files or folders...]</pre>
-      <p>xcMusic enforces a single running instance per user/machine. Launching xcMusic a second time restores and focuses the existing window (even when hidden to tray) and forwards any audio files or folders passed on the command line to enqueue and play immediately. Info-only flags (<code>--help</code>, <code>--version</code>, <code>--print-paths</code>) run independently without affecting an active window.</p>
+      <pre>xcMusic [--portable] [--db-path &lt;file&gt;] [--print-paths] [--version]
+        [--headless] [--broadcast] [--radio-port &lt;port&gt;] [--public-url &lt;url&gt;]
+        [--no-audio] [--non-interactive] [audio files or folders...]</pre>
+      <p>On Windows, run <code>xcMusic-cli.exe</code> from <code>cmd.exe</code> or PowerShell so interactive terminal output and single-key controls stay right inside your existing command prompt window (running <code>xcMusic.exe --headless</code> directly opens a dedicated console window so <code>cmd.exe</code> never competes for keystrokes).</p>
+      <p>xcMusic enforces a single running instance per user/machine. Launching the GUI a second time restores and focuses the existing window (even when hidden to tray) and forwards any audio files or folders passed on the command line. Launching the GUI while a headless instance is active transfers the live headless playback &amp; broadcast session directly to the GUI window and closes the headless instance cleanly; starting a second headless instance is refused. Info-only flags (<code>--help</code>, <code>--version</code>, <code>--print-paths</code>) run independently.</p>
       <p>Desktop integration includes <strong>MPRIS2 + StatusNotifierItem</strong> system tray controls on Linux, and <strong>Win32 System Tray + Windows 7 Taskbar Progress / Aero Peek Thumbnail Buttons + Global Media Keys</strong> on Windows.</p>
     </section>
 

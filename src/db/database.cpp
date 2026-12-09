@@ -544,6 +544,58 @@ bool DatabaseManager::initialize_schema() {
 
         CREATE INDEX IF NOT EXISTS idx_lan_deleted_rev ON lan_deleted_tracks(deleted_rev);
 
+        CREATE TABLE IF NOT EXISTS radio_config (
+            id                  INTEGER PRIMARY KEY CHECK (id = 1),
+            radio_enabled       INTEGER NOT NULL DEFAULT 0,
+            station_name        TEXT NOT NULL DEFAULT '',
+            bind_address        TEXT NOT NULL DEFAULT '0.0.0.0',
+            port                INTEGER NOT NULL DEFAULT 42880,
+            bitrate_kbps        INTEGER NOT NULL DEFAULT 128,
+            public_stream       INTEGER NOT NULL DEFAULT 1,
+            tls_mode            INTEGER NOT NULL DEFAULT 0,
+            custom_cert_path    TEXT NOT NULL DEFAULT '',
+            custom_key_path     TEXT NOT NULL DEFAULT '',
+            public_url          TEXT NOT NULL DEFAULT '',
+            cert_pem            TEXT NOT NULL DEFAULT '',
+            privkey_pem         TEXT NOT NULL DEFAULT '',
+            cert_fingerprint    TEXT NOT NULL DEFAULT '',
+            mute_local_speakers INTEGER NOT NULL DEFAULT 0,
+            firewall_ack_sig    TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS radio_users (
+            user_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            can_control   INTEGER NOT NULL DEFAULT 1,
+            can_download  INTEGER NOT NULL DEFAULT 0,
+            revoked       INTEGER NOT NULL DEFAULT 0,
+            created_at    INTEGER NOT NULL DEFAULT 0,
+            last_seen_at  INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS radio_pairing_tokens (
+            token_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     INTEGER NOT NULL REFERENCES radio_users(user_id) ON DELETE CASCADE,
+            code_hash   TEXT NOT NULL UNIQUE,
+            created_at  INTEGER NOT NULL,
+            expires_at  INTEGER NOT NULL,
+            used_at     INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_radio_pairing_user ON radio_pairing_tokens(user_id);
+
+        CREATE TABLE IF NOT EXISTS radio_sessions (
+            session_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id      INTEGER NOT NULL REFERENCES radio_users(user_id) ON DELETE CASCADE,
+            device_name  TEXT NOT NULL DEFAULT '',
+            token_hash   TEXT NOT NULL UNIQUE,
+            created_at   INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL DEFAULT 0,
+            revoked      INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_radio_sessions_user ON radio_sessions(user_id);
+
         CREATE TABLE IF NOT EXISTS remote_tracks (
             peer_uuid          TEXT NOT NULL REFERENCES network_peers(peer_uuid) ON DELETE CASCADE,
             remote_track_id    INTEGER NOT NULL,
@@ -745,6 +797,8 @@ bool DatabaseManager::initialize_schema() {
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE lan_node_config ADD COLUMN firewall_ack_sig TEXT NOT NULL DEFAULT '';",
                  nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "ALTER TABLE radio_config ADD COLUMN firewall_ack_sig TEXT NOT NULL DEFAULT '';",
+                 nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN audio_hash INTEGER NOT NULL DEFAULT 0;",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN recording_key INTEGER NOT NULL DEFAULT 0;",
@@ -752,6 +806,8 @@ bool DatabaseManager::initialize_schema() {
     sqlite3_exec(db_, "ALTER TABLE tracks ADD COLUMN lan_updated_rev INTEGER NOT NULL DEFAULT 1;",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "INSERT OR IGNORE INTO lan_node_config(id, lan_enabled, https_port, discovery_port, catalog_revision) VALUES (1, 0, 42871, 42870, 1);",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "INSERT OR IGNORE INTO radio_config(id, radio_enabled, bind_address, port, bitrate_kbps, public_stream, tls_mode, mute_local_speakers) VALUES (1, 0, '0.0.0.0', 42880, 128, 1, 0, 0);",
                  nullptr, nullptr, nullptr);
     // Note (Phase 9 / Phase 16): Never force automatic MIR re-analysis on mir_version bumps;
     // v4 tracks remain playable with T1-T4 + T6-T8 while [Analyze MIR] upgrades selected pools to v5.
@@ -4101,6 +4157,565 @@ bool DatabaseManager::parse_remote_stream_uri(const std::string& uri,
         *out_filename = uri.substr(slash2 + 1);
     }
     return true;
+}
+
+// =============================================================================
+// Live Radio Broadcast & Companion Auth (Track N2)
+// =============================================================================
+bool DatabaseManager::load_radio_config(DbRadioConfig& out_cfg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_cfg = DbRadioConfig{};
+    if (!db_) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        SELECT radio_enabled, station_name, bind_address, port, bitrate_kbps,
+               public_stream, tls_mode, custom_cert_path, custom_key_path,
+               public_url, cert_pem, privkey_pem, cert_fingerprint, mute_local_speakers,
+               firewall_ack_sig
+        FROM radio_config WHERE id = 1;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+
+    bool found = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        found                       = true;
+        out_cfg.radio_enabled       = (sqlite3_column_int(stmt, 0) != 0);
+        out_cfg.station_name        = safe_column_text(stmt, 1);
+        out_cfg.bind_address        = safe_column_text(stmt, 2);
+        if (out_cfg.bind_address.empty()) out_cfg.bind_address = "0.0.0.0";
+        out_cfg.port                = static_cast<uint16_t>(std::clamp(sqlite3_column_int(stmt, 3), 0, 65535));
+        if (out_cfg.port == 0) out_cfg.port = 42880;
+        out_cfg.bitrate_kbps        = std::clamp(sqlite3_column_int(stmt, 4), 96, 192);
+        out_cfg.public_stream       = (sqlite3_column_int(stmt, 5) != 0);
+        out_cfg.tls_mode            = std::clamp(sqlite3_column_int(stmt, 6), 0, 2);
+        out_cfg.custom_cert_path    = safe_column_text(stmt, 7);
+        out_cfg.custom_key_path     = safe_column_text(stmt, 8);
+        out_cfg.public_url          = safe_column_text(stmt, 9);
+        out_cfg.cert_pem            = safe_column_text(stmt, 10);
+        out_cfg.privkey_pem         = safe_column_text(stmt, 11);
+        out_cfg.cert_fingerprint    = safe_column_text(stmt, 12);
+        out_cfg.mute_local_speakers = (sqlite3_column_int(stmt, 13) != 0);
+        out_cfg.firewall_ack_sig    = safe_column_text(stmt, 14);
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+bool DatabaseManager::save_radio_config(const DbRadioConfig& cfg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        INSERT INTO radio_config (
+            id, radio_enabled, station_name, bind_address, port, bitrate_kbps,
+            public_stream, tls_mode, custom_cert_path, custom_key_path,
+            public_url, cert_pem, privkey_pem, cert_fingerprint, mute_local_speakers,
+            firewall_ack_sig
+        ) VALUES (
+            1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+        )
+        ON CONFLICT(id) DO UPDATE SET
+            radio_enabled       = excluded.radio_enabled,
+            station_name        = excluded.station_name,
+            bind_address        = excluded.bind_address,
+            port                = excluded.port,
+            bitrate_kbps        = excluded.bitrate_kbps,
+            public_stream       = excluded.public_stream,
+            tls_mode            = excluded.tls_mode,
+            custom_cert_path    = excluded.custom_cert_path,
+            custom_key_path     = excluded.custom_key_path,
+            public_url          = excluded.public_url,
+            cert_pem            = excluded.cert_pem,
+            privkey_pem         = excluded.privkey_pem,
+            cert_fingerprint    = excluded.cert_fingerprint,
+            mute_local_speakers = excluded.mute_local_speakers,
+            firewall_ack_sig    = excluded.firewall_ack_sig;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+
+    const std::string bind_addr = cfg.bind_address.empty() ? "0.0.0.0" : cfg.bind_address;
+    const int port_val          = (cfg.port == 0) ? 42880 : static_cast<int>(cfg.port);
+    const int br_val            = std::clamp(cfg.bitrate_kbps, 96, 192);
+    const int tls_val           = std::clamp(cfg.tls_mode, 0, 2);
+
+    sqlite3_bind_int(stmt, 1, cfg.radio_enabled ? 1 : 0);
+    sqlite3_bind_text(stmt, 2, cfg.station_name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, bind_addr.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, port_val);
+    sqlite3_bind_int(stmt, 5, br_val);
+    sqlite3_bind_int(stmt, 6, cfg.public_stream ? 1 : 0);
+    sqlite3_bind_int(stmt, 7, tls_val);
+    sqlite3_bind_text(stmt, 8, cfg.custom_cert_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 9, cfg.custom_key_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 10, cfg.public_url.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 11, cfg.cert_pem.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 12, cfg.privkey_pem.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 13, cfg.cert_fingerprint.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 14, cfg.mute_local_speakers ? 1 : 0);
+    sqlite3_bind_text(stmt, 15, cfg.firewall_ack_sig.c_str(), -1, SQLITE_TRANSIENT);
+
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool DatabaseManager::create_radio_user(const std::string& username,
+                                        bool can_control,
+                                        bool can_download,
+                                        int64_t& out_user_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_user_id = 0;
+    if (!db_ || username.empty()) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        INSERT INTO radio_users (username, can_control, can_download, revoked, created_at, last_seen_at)
+        VALUES (?1, ?2, ?3, 0, ?4, 0);
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+
+    const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+    sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, can_control ? 1 : 0);
+    sqlite3_bind_int(stmt, 3, can_download ? 1 : 0);
+    sqlite3_bind_int64(stmt, 4, now_ts);
+
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    if (ok) {
+        out_user_id = sqlite3_last_insert_rowid(db_);
+    }
+    return ok;
+}
+
+std::vector<DbRadioUser> DatabaseManager::list_radio_users() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbRadioUser> out;
+    if (!db_) return out;
+
+    static constexpr const char* kSql = R"SQL(
+        SELECT u.user_id, u.username, u.can_control, u.can_download, u.revoked,
+               u.created_at, u.last_seen_at,
+               (SELECT COUNT(*) FROM radio_sessions s
+                WHERE s.user_id = u.user_id AND s.revoked = 0) AS active_cnt
+        FROM radio_users u
+        ORDER BY u.revoked ASC, u.username COLLATE NOCASE ASC;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        DbRadioUser u;
+        u.user_id         = sqlite3_column_int64(stmt, 0);
+        u.username        = safe_column_text(stmt, 1);
+        u.can_control     = (sqlite3_column_int(stmt, 2) != 0);
+        u.can_download    = (sqlite3_column_int(stmt, 3) != 0);
+        u.revoked         = (sqlite3_column_int(stmt, 4) != 0);
+        u.created_at      = sqlite3_column_int64(stmt, 5);
+        u.last_seen_at    = sqlite3_column_int64(stmt, 6);
+        u.active_sessions = sqlite3_column_int(stmt, 7);
+        out.push_back(std::move(u));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+bool DatabaseManager::get_radio_user_by_id(int64_t user_id, DbRadioUser& out_user) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_user = DbRadioUser{};
+    if (!db_ || user_id <= 0) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        SELECT u.user_id, u.username, u.can_control, u.can_download, u.revoked,
+               u.created_at, u.last_seen_at,
+               (SELECT COUNT(*) FROM radio_sessions s
+                WHERE s.user_id = u.user_id AND s.revoked = 0) AS active_cnt
+        FROM radio_users u WHERE u.user_id = ?1;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(stmt, 1, user_id);
+
+    bool found = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        found                    = true;
+        out_user.user_id         = sqlite3_column_int64(stmt, 0);
+        out_user.username        = safe_column_text(stmt, 1);
+        out_user.can_control     = (sqlite3_column_int(stmt, 2) != 0);
+        out_user.can_download    = (sqlite3_column_int(stmt, 3) != 0);
+        out_user.revoked         = (sqlite3_column_int(stmt, 4) != 0);
+        out_user.created_at      = sqlite3_column_int64(stmt, 5);
+        out_user.last_seen_at    = sqlite3_column_int64(stmt, 6);
+        out_user.active_sessions = sqlite3_column_int(stmt, 7);
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+bool DatabaseManager::get_radio_user_by_name(const std::string& username, DbRadioUser& out_user) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_user = DbRadioUser{};
+    if (!db_ || username.empty()) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        SELECT u.user_id, u.username, u.can_control, u.can_download, u.revoked,
+               u.created_at, u.last_seen_at,
+               (SELECT COUNT(*) FROM radio_sessions s
+                WHERE s.user_id = u.user_id AND s.revoked = 0) AS active_cnt
+        FROM radio_users u WHERE u.username = ?1 COLLATE NOCASE;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+
+    bool found = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        found                    = true;
+        out_user.user_id         = sqlite3_column_int64(stmt, 0);
+        out_user.username        = safe_column_text(stmt, 1);
+        out_user.can_control     = (sqlite3_column_int(stmt, 2) != 0);
+        out_user.can_download    = (sqlite3_column_int(stmt, 3) != 0);
+        out_user.revoked         = (sqlite3_column_int(stmt, 4) != 0);
+        out_user.created_at      = sqlite3_column_int64(stmt, 5);
+        out_user.last_seen_at    = sqlite3_column_int64(stmt, 6);
+        out_user.active_sessions = sqlite3_column_int(stmt, 7);
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+bool DatabaseManager::update_radio_user_permissions(int64_t user_id, bool can_control, bool can_download) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || user_id <= 0) return false;
+
+    static constexpr const char* kSql =
+        "UPDATE radio_users SET can_control = ?2, can_download = ?3 WHERE user_id = ?1;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(stmt, 1, user_id);
+    sqlite3_bind_int(stmt, 2, can_control ? 1 : 0);
+    sqlite3_bind_int(stmt, 3, can_download ? 1 : 0);
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE) && (sqlite3_changes(db_) > 0);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool DatabaseManager::set_radio_user_revoked(int64_t user_id, bool revoked) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || user_id <= 0) return false;
+
+    if (!execute_sql_unlocked("BEGIN IMMEDIATE;")) return false;
+    bool ok = false;
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "UPDATE radio_users SET revoked = ?2 WHERE user_id = ?1;",
+                               -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, user_id);
+            sqlite3_bind_int(stmt, 2, revoked ? 1 : 0);
+            ok = (sqlite3_step(stmt) == SQLITE_DONE) && (sqlite3_changes(db_) > 0);
+            sqlite3_finalize(stmt);
+        }
+        if (ok && revoked) {
+            sqlite3_stmt* s2 = nullptr;
+            if (sqlite3_prepare_v2(db_, "UPDATE radio_sessions SET revoked = 1 WHERE user_id = ?1;",
+                                   -1, &s2, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int64(s2, 1, user_id);
+                sqlite3_step(s2);
+                sqlite3_finalize(s2);
+            }
+            sqlite3_stmt* s3 = nullptr;
+            if (sqlite3_prepare_v2(db_, "DELETE FROM radio_pairing_tokens WHERE user_id = ?1 AND used_at = 0;",
+                                   -1, &s3, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int64(s3, 1, user_id);
+                sqlite3_step(s3);
+                sqlite3_finalize(s3);
+            }
+        }
+    }
+    if (ok) {
+        execute_sql_unlocked("COMMIT;");
+    } else {
+        execute_sql_unlocked("ROLLBACK;");
+    }
+    return ok;
+}
+
+bool DatabaseManager::delete_radio_user(int64_t user_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || user_id <= 0) return false;
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "DELETE FROM radio_users WHERE user_id = ?1;",
+                           -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, user_id);
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE) && (sqlite3_changes(db_) > 0);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool DatabaseManager::create_radio_pairing_token(int64_t user_id,
+                                                 const std::string& code_hash,
+                                                 int64_t expires_at) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || user_id <= 0 || code_hash.empty()) return false;
+
+    const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+    static constexpr const char* kSql = R"SQL(
+        INSERT INTO radio_pairing_tokens (user_id, code_hash, created_at, expires_at, used_at)
+        VALUES (?1, ?2, ?3, ?4, 0);
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(stmt, 1, user_id);
+    sqlite3_bind_text(stmt, 2, code_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, now_ts);
+    sqlite3_bind_int64(stmt, 4, expires_at);
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool DatabaseManager::consume_radio_pairing_token(const std::string& code_hash,
+                                                  int64_t now_unix,
+                                                  const std::string& device_name,
+                                                  const std::string& session_token_hash,
+                                                  DbRadioUser& out_user,
+                                                  int64_t& out_session_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_user       = DbRadioUser{};
+    out_session_id = 0;
+    if (!db_ || code_hash.empty() || session_token_hash.empty()) return false;
+
+    if (!execute_sql_unlocked("BEGIN IMMEDIATE;")) return false;
+
+    bool ok = false;
+    int64_t token_id = 0;
+    {
+        static constexpr const char* kFindSql = R"SQL(
+            SELECT t.token_id, u.user_id, u.username, u.can_control, u.can_download,
+                   u.revoked, u.created_at, u.last_seen_at
+            FROM radio_pairing_tokens t
+            INNER JOIN radio_users u ON u.user_id = t.user_id
+            WHERE t.code_hash = ?1 AND t.used_at = 0 AND t.expires_at >= ?2 AND u.revoked = 0;
+        )SQL";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, kFindSql, -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, code_hash.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 2, now_unix);
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                token_id              = sqlite3_column_int64(stmt, 0);
+                out_user.user_id      = sqlite3_column_int64(stmt, 1);
+                out_user.username     = safe_column_text(stmt, 2);
+                out_user.can_control  = (sqlite3_column_int(stmt, 3) != 0);
+                out_user.can_download = (sqlite3_column_int(stmt, 4) != 0);
+                out_user.revoked      = (sqlite3_column_int(stmt, 5) != 0);
+                out_user.created_at   = sqlite3_column_int64(stmt, 6);
+                out_user.last_seen_at = now_unix;
+            }
+            sqlite3_finalize(stmt);
+        }
+    }
+
+    if (token_id > 0 && out_user.user_id > 0) {
+        bool marked = false;
+        sqlite3_stmt* s_upd = nullptr;
+        if (sqlite3_prepare_v2(db_, "UPDATE radio_pairing_tokens SET used_at = ?2 WHERE token_id = ?1 AND used_at = 0;",
+                               -1, &s_upd, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(s_upd, 1, token_id);
+            sqlite3_bind_int64(s_upd, 2, now_unix);
+            marked = (sqlite3_step(s_upd) == SQLITE_DONE) && (sqlite3_changes(db_) == 1);
+            sqlite3_finalize(s_upd);
+        }
+
+        if (marked) {
+            static constexpr const char* kInsSql = R"SQL(
+                INSERT INTO radio_sessions (user_id, device_name, token_hash, created_at, last_used_at, revoked)
+                VALUES (?1, ?2, ?3, ?4, ?4, 0);
+            )SQL";
+            sqlite3_stmt* s_ins = nullptr;
+            if (sqlite3_prepare_v2(db_, kInsSql, -1, &s_ins, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int64(s_ins, 1, out_user.user_id);
+                sqlite3_bind_text(s_ins, 2, device_name.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(s_ins, 3, session_token_hash.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(s_ins, 4, now_unix);
+                if (sqlite3_step(s_ins) == SQLITE_DONE) {
+                    out_session_id = sqlite3_last_insert_rowid(db_);
+                    ok = true;
+                }
+                sqlite3_finalize(s_ins);
+            }
+        }
+
+        if (ok) {
+            sqlite3_stmt* s_u = nullptr;
+            if (sqlite3_prepare_v2(db_, "UPDATE radio_users SET last_seen_at = ?2 WHERE user_id = ?1;",
+                                   -1, &s_u, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int64(s_u, 1, out_user.user_id);
+                sqlite3_bind_int64(s_u, 2, now_unix);
+                sqlite3_step(s_u);
+                sqlite3_finalize(s_u);
+            }
+        }
+    }
+
+    if (ok) {
+        execute_sql_unlocked("COMMIT;");
+    } else {
+        execute_sql_unlocked("ROLLBACK;");
+        out_user       = DbRadioUser{};
+        out_session_id = 0;
+    }
+    return ok;
+}
+
+bool DatabaseManager::validate_radio_session(const std::string& session_token_hash,
+                                             int64_t now_unix,
+                                             DbRadioUser& out_user,
+                                             DbRadioSession& out_session) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_user    = DbRadioUser{};
+    out_session = DbRadioSession{};
+    if (!db_ || session_token_hash.empty()) return false;
+
+    static constexpr const char* kSql = R"SQL(
+        SELECT s.session_id, s.user_id, s.device_name, s.created_at, s.last_used_at, s.revoked,
+               u.username, u.can_control, u.can_download, u.revoked, u.created_at, u.last_seen_at
+        FROM radio_sessions s
+        INNER JOIN radio_users u ON u.user_id = s.user_id
+        WHERE s.token_hash = ?1 AND s.revoked = 0 AND u.revoked = 0;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, session_token_hash.c_str(), -1, SQLITE_TRANSIENT);
+
+    bool valid = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        valid                    = true;
+        out_session.session_id   = sqlite3_column_int64(stmt, 0);
+        out_session.user_id      = sqlite3_column_int64(stmt, 1);
+        out_session.device_name  = safe_column_text(stmt, 2);
+        out_session.created_at   = sqlite3_column_int64(stmt, 3);
+        out_session.last_used_at = sqlite3_column_int64(stmt, 4);
+        out_session.revoked      = (sqlite3_column_int(stmt, 5) != 0);
+
+        out_user.user_id         = out_session.user_id;
+        out_user.username        = safe_column_text(stmt, 6);
+        out_user.can_control     = (sqlite3_column_int(stmt, 7) != 0);
+        out_user.can_download    = (sqlite3_column_int(stmt, 8) != 0);
+        out_user.revoked         = (sqlite3_column_int(stmt, 9) != 0);
+        out_user.created_at      = sqlite3_column_int64(stmt, 10);
+        out_user.last_seen_at    = sqlite3_column_int64(stmt, 11);
+        out_session.username     = out_user.username;
+    }
+    sqlite3_finalize(stmt);
+
+    // Throttle last_used_at / last_seen_at DB writes to at most once every 60 seconds
+    if (valid && (now_unix - out_session.last_used_at) >= 60) {
+        sqlite3_stmt* u1 = nullptr;
+        if (sqlite3_prepare_v2(db_, "UPDATE radio_sessions SET last_used_at = ?2 WHERE session_id = ?1;",
+                               -1, &u1, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(u1, 1, out_session.session_id);
+            sqlite3_bind_int64(u1, 2, now_unix);
+            sqlite3_step(u1);
+            sqlite3_finalize(u1);
+        }
+        sqlite3_stmt* u2 = nullptr;
+        if (sqlite3_prepare_v2(db_, "UPDATE radio_users SET last_seen_at = ?2 WHERE user_id = ?1;",
+                               -1, &u2, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(u2, 1, out_user.user_id);
+            sqlite3_bind_int64(u2, 2, now_unix);
+            sqlite3_step(u2);
+            sqlite3_finalize(u2);
+        }
+        out_session.last_used_at = now_unix;
+        out_user.last_seen_at    = now_unix;
+    }
+    return valid;
+}
+
+std::vector<DbRadioSession> DatabaseManager::list_radio_sessions(int64_t filter_user_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbRadioSession> out;
+    if (!db_) return out;
+
+    const char* sql = (filter_user_id > 0)
+        ? R"SQL(
+            SELECT s.session_id, s.user_id, u.username, s.device_name,
+                   s.created_at, s.last_used_at, s.revoked
+            FROM radio_sessions s
+            INNER JOIN radio_users u ON u.user_id = s.user_id
+            WHERE s.user_id = ?1
+            ORDER BY s.revoked ASC, s.last_used_at DESC;
+          )SQL"
+        : R"SQL(
+            SELECT s.session_id, s.user_id, u.username, s.device_name,
+                   s.created_at, s.last_used_at, s.revoked
+            FROM radio_sessions s
+            INNER JOIN radio_users u ON u.user_id = s.user_id
+            ORDER BY s.revoked ASC, s.last_used_at DESC;
+          )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    if (filter_user_id > 0) {
+        sqlite3_bind_int64(stmt, 1, filter_user_id);
+    }
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        DbRadioSession s;
+        s.session_id   = sqlite3_column_int64(stmt, 0);
+        s.user_id      = sqlite3_column_int64(stmt, 1);
+        s.username     = safe_column_text(stmt, 2);
+        s.device_name  = safe_column_text(stmt, 3);
+        s.created_at   = sqlite3_column_int64(stmt, 4);
+        s.last_used_at = sqlite3_column_int64(stmt, 5);
+        s.revoked      = (sqlite3_column_int(stmt, 6) != 0);
+        out.push_back(std::move(s));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+bool DatabaseManager::revoke_radio_session(int64_t session_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || session_id <= 0) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "UPDATE radio_sessions SET revoked = 1 WHERE session_id = ?1;",
+                           -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, session_id);
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE) && (sqlite3_changes(db_) > 0);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool DatabaseManager::revoke_radio_session_by_hash(const std::string& session_token_hash) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || session_token_hash.empty()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "UPDATE radio_sessions SET revoked = 1 WHERE token_hash = ?1;",
+                           -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, session_token_hash.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE) && (sqlite3_changes(db_) > 0);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+void DatabaseManager::prune_expired_radio_pairing_tokens(int64_t now_unix) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "DELETE FROM radio_pairing_tokens WHERE expires_at < ?1 OR used_at > 0;",
+                           -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, now_unix);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
 }
 
 uint32_t DatabaseManager::compute_string_hash32(const std::string& normalized_str) {

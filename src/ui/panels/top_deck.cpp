@@ -620,15 +620,23 @@ void AppWindow::render_top_deck_tabs(float width, float height, const ThemePalet
             state_.mark_session_dirty();
         }
         ImGui::SetCursorPosX(7.0f * s);
-        if (ImGui::Checkbox("Close [X] to Tray", &state_.close_to_tray)) {
+        if (ImGui::Checkbox("Tray", &state_.close_to_tray)) {
             state_.mark_session_dirty();
         }
         if (ImGui::IsItemHovered()) {
 #ifdef _WIN32
-            ImGui::SetTooltip("When enabled, pressing [X] hides the window to the Windows system tray\nand keeps playback & media keys running (use Ctrl+Q or Tray menu to quit).");
+            ImGui::SetTooltip("Close [X] to System Tray: pressing [X] hides the window to the Windows tray\nand keeps playback & media keys running (use Ctrl+Q or Tray menu to quit).");
 #else
-            ImGui::SetTooltip("When enabled, pressing [X] hides the window to the system tray\nand keeps playback & MPRIS2 running (use Ctrl+Q or Tray menu to quit).");
+            ImGui::SetTooltip("Close [X] to System Tray: pressing [X] hides the window to the system tray\nand keeps playback & MPRIS2 running (use Ctrl+Q or Tray menu to quit).");
 #endif
+        }
+        ImGui::SameLine(0.0f, 8.0f * s);
+        bool mute_spk = state_.mute_local_speakers;
+        if (ImGui::Checkbox("Mute Spk", &mute_spk)) {
+            state_.set_local_speakers_muted(mute_spk);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Mute Local Speakers while keeping Live Radio Broadcast & visualizers at full level.");
         }
         ImGui::PopStyleVar(2);
     }

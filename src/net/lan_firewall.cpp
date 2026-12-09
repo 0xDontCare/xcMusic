@@ -297,4 +297,97 @@ bool allow_lan_ports_via_polkit(uint16_t udp_discovery_port,
 #endif
 }
 
+LanFirewallStatus get_passive_linux_radio_firewall_capabilities(uint16_t tcp_radio_port) {
+    LanFirewallStatus st;
+#ifdef _WIN32
+    (void)tcp_radio_port;
+    st.verified_working = true;
+    return st;
+#else
+    if (tcp_radio_port == 0) {
+        return st;
+    }
+    std::string fw_cmd;
+    std::string ufw_cmd;
+    std::string pkexec_path;
+    const bool has_fw     = find_executable_in_path("firewall-cmd", fw_cmd);
+    const bool has_ufw    = !has_fw && find_executable_in_path("ufw", ufw_cmd);
+    const bool has_pkexec = find_executable_in_path("pkexec", pkexec_path);
+    st.can_configure = (has_fw || has_ufw) && has_pkexec;
+    if (has_fw) {
+        st.cli_fix_cmd =
+            "sudo firewall-cmd --add-port=" + std::to_string(tcp_radio_port) + "/tcp --permanent"
+            " && sudo firewall-cmd --reload";
+    } else if (has_ufw) {
+        st.cli_fix_cmd = "sudo ufw allow " + std::to_string(tcp_radio_port) + "/tcp";
+    }
+    return st;
+#endif
+}
+
+bool allow_radio_port_via_polkit(uint16_t tcp_radio_port,
+                                 std::string* out_msg) {
+#ifdef _WIN32
+    (void)tcp_radio_port;
+    if (out_msg) *out_msg = "Windows Firewall is managed directly by Windows.";
+    return false;
+#else
+    if (tcp_radio_port == 0) {
+        if (out_msg) *out_msg = "Invalid Live Radio port number.";
+        return false;
+    }
+
+    std::string pkexec_path;
+    std::string fw_cmd;
+    std::string ufw_cmd;
+    const bool has_fw  = find_executable_in_path("firewall-cmd", fw_cmd);
+    const bool has_ufw = find_executable_in_path("ufw", ufw_cmd);
+    if (!find_executable_in_path("pkexec", pkexec_path) || (!has_fw && !has_ufw)) {
+        if (out_msg) {
+            *out_msg = "pkexec or firewall-cmd/ufw not found; run ./configure_firewall.sh --radio-port " +
+                       std::to_string(tcp_radio_port) + " in a terminal.";
+        }
+        return false;
+    }
+
+    // Everything runs inside ONE `pkexec /bin/sh -c` root invocation (uid=0) -> at most ONE Polkit prompt.
+    const std::string t_port = std::to_string(tcp_radio_port) + "/tcp";
+    std::string script;
+    if (has_fw) {
+        script =
+            "set -e; FW=\"" + fw_cmd + "\"; "
+            "if [ \"$(\"$FW\" --state 2>/dev/null || true)\" = \"running\" ]; then "
+            "  ZONES=\"\"; "
+            "  for line in $(\"$FW\" --get-active-zones 2>/dev/null | sed -n '/^[^[:space:]]/s/[[:space:]].*//p'); do "
+            "    case \"$line\" in libvirt|libvirt-routed|docker|trusted|nm-shared|'') ;; *) ZONES=\"$ZONES $line\" ;; esac; "
+            "  done; "
+            "  if [ -z \"$ZONES\" ]; then ZONES=\"$(\"$FW\" --get-default-zone 2>/dev/null || true)\"; fi; "
+            "  for z in $ZONES; do "
+            "    \"$FW\" --zone=\"$z\" --add-port=" + t_port + "; "
+            "    \"$FW\" --zone=\"$z\" --permanent --add-port=" + t_port + "; "
+            "  done; "
+            "fi";
+    } else {
+        script = "set -e; \"" + ufw_cmd + "\" allow " + t_port;
+    }
+
+    std::string out;
+    int rc = -1;
+    if (!run_process_capture({pkexec_path, "/bin/sh", "-c", script}, 300000, out, rc) || rc != 0) {
+        std::string detail = trim_ascii(out);
+        if (out_msg) {
+            *out_msg = detail.empty()
+                           ? "Firewall authorization cancelled or timed out."
+                           : ("Firewall setup cancelled/failed: " + detail);
+        }
+        return false;
+    }
+
+    if (out_msg) {
+        *out_msg = "Opened Live Radio port " + t_port + " in Linux firewall (runtime + permanent)!";
+    }
+    return true;
+#endif
+}
+
 } // namespace xcm::net

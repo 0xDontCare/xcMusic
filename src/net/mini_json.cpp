@@ -363,6 +363,10 @@ void dump_value_into(std::string& out, const JsonValue& v) {
             } else {
                 char buf[48];
                 std::snprintf(buf, sizeof(buf), "%.9g", dv);
+                // Ensure JSON decimal point is always '.' even under comma-decimal LC_NUMERIC locales
+                for (char* p = buf; *p; ++p) {
+                    if (*p == ',') *p = '.';
+                }
                 out += buf;
             }
             break;

@@ -91,6 +91,7 @@ private:
 
     void render_workspace(float width, float height, const ThemePalette& pal);
     void render_media_library_tab(float width, float height, const ThemePalette& pal);
+    void render_live_radio_view(float width, float height, const ThemePalette& pal);
     void render_autodj_tab(float width, float height, const ThemePalette& pal);
     void render_visualizations_tab(float width, float height, const ThemePalette& pal);
     void render_browser_tab(float width, float height, const ThemePalette& pal);
