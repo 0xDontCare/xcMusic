@@ -7,8 +7,8 @@
 #   - lib/: ldd-collected non-core runtime shared libraries (excluding base OS,
 #           C/C++ runtime, GPU/OpenGL/EGL, Wayland/X11, systemd/D-Bus, and host
 #           font/GLib ABI libraries)
-#   - themes/*.theme, assets/, LICENSE.md, xcMusic.desktop, run_xcmusic.sh,
-#     install_desktop.sh, README-PORTABLE.txt
+#   - themes/*.theme, assets/, LICENSE, THIRD_PARTY_LICENSES.md, xcMusic.desktop,
+#     run_xcmusic.sh, install_desktop.sh, README-PORTABLE.txt
 #   - Automated post-package verification in a clean directory outside the repo
 # =============================================================================
 set -euo pipefail
@@ -168,7 +168,7 @@ Diagnostics:
   ./xcMusic --print-paths
   ./run_xcmusic.sh --print-paths
 
-License: GNU AGPLv3+ (see LICENSE.md)
+License: GNU AGPLv3+ (see LICENSE and THIRD_PARTY_LICENSES.md)
 EOF
 
 # 5. Create compressed portable tarball + SHA-256 checksum
@@ -195,7 +195,7 @@ tar -C "${VERIFY_ROOT}" -xzf "${TARBALL_PATH}"
 EXTRACTED="${VERIFY_ROOT}/${BUNDLE_NAME}"
 
 # 6a. Bundle layout & zero test binaries check
-for req in xcMusic run_xcmusic.sh install_desktop.sh configure_firewall.sh xcmusic.xml xcmusic-radio.service xcMusic.desktop LICENSE.md manual.html README-PORTABLE.txt \
+for req in xcMusic run_xcmusic.sh install_desktop.sh configure_firewall.sh xcmusic.xml xcmusic-radio.service xcMusic.desktop LICENSE THIRD_PARTY_LICENSES.md manual.html README-PORTABLE.txt \
            assets/icons/xcmusic.svg assets/icons/xcmusic.png \
            themes/classic_dark.theme themes/winamp_retro.theme themes/amber_crt.theme \
            themes/wireframe_light.theme themes/windows7_aero.theme; do
@@ -283,7 +283,7 @@ fi
 PORTABLE_OUT="$(cd /tmp && env -u LD_LIBRARY_PATH HOME="${VERIFY_HOME}" XDG_DATA_HOME="${VERIFY_XDG}" "${EXTRACTED}/run_xcmusic.sh" --print-paths)"
 if [[ "${PORTABLE_OUT}" != *"Database path  : ${EXTRACTED}/xcmusic.db (portable)"* ]] ||
    [[ "${PORTABLE_OUT}" != *"Bundled themes : ${EXTRACTED}/themes (5 file(s) loaded"* ]] ||
-   [[ "${PORTABLE_OUT}" != *"License file   : ${EXTRACTED}/LICENSE.md"* ]]; then
+   [[ "${PORTABLE_OUT}" != *"License file   : ${EXTRACTED}/LICENSE"* ]]; then
     echo "[verify] FAIL: Portable launch / relative themes discovery check failed:" >&2
     echo "${PORTABLE_OUT}" >&2
     exit 1
@@ -296,7 +296,7 @@ if [[ "${XDG_OUT}" != *"Database path  : ${VERIFY_XDG}/xcMusic/xcmusic.db (xdg)"
     echo "${XDG_OUT}" >&2
     exit 1
 fi
-echo "  [OK] Relative themes/ (5/5), LICENSE.md, --portable, and XDG launch verified outside repo tree"
+echo "  [OK] Relative themes/ (5/5), LICENSE, --portable, and XDG launch verified outside repo tree"
 
 # 6e. Verify install_desktop.sh install & uninstall in sandboxed XDG_DATA_HOME
 HOME="${VERIFY_HOME}" XDG_DATA_HOME="${VERIFY_XDG}" "${EXTRACTED}/install_desktop.sh" --portable >/dev/null

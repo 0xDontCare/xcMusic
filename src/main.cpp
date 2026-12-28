@@ -160,6 +160,9 @@ std::string find_license_path() {
     std::error_code ec;
     const fs::path exe_dir = xcm::fs_from_utf8(xcm::executable_directory());
     const fs::path candidates[] = {
+        exe_dir / "LICENSE",
+        exe_dir.parent_path() / "LICENSE",
+        fs::absolute(xcm::fs_from_utf8("LICENSE"), ec),
         exe_dir / "LICENSE.md",
         exe_dir.parent_path() / "LICENSE.md",
         fs::absolute(xcm::fs_from_utf8("LICENSE.md"), ec)

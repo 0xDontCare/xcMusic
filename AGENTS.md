@@ -32,6 +32,9 @@ At the start of any new session or subagent task:
 ```text
 xcMusic/
 ├── AGENTS.md                 # This guide (entry point for all agents)
+├── README.md                 # Public project overview, dev setup & generative AI disclosure
+├── LICENSE                   # Verbatim GNU AGPL v3.0 license text
+├── THIRD_PARTY_LICENSES.md   # Copyright notice & open-source dependency attributions
 ├── CMakeLists.txt            # Root CMake build (xcmusic_core, xcMusic, optional xcMusic_tests/CTest)
 ├── assets/
 │   └── icons/                # Application icons (xcmusic.svg, xcmusic.png, xcmusic.ico)
@@ -43,11 +46,11 @@ xcMusic/
 │   └── manual.html           # Self-contained local HTML user manual (bundled in releases)
 ├── packaging/                # Linux desktop template + win7/ icon/manifest resource (.rc, .manifest)
 ├── scripts/
-│   ├── setup_deps.sh         # Installs Fedora -devel packages & fetches third_party libs
+│   ├── setup_deps.sh         # Multi-distro Linux setup (--linux, --win7, --android, --all, --third-party-only)
 │   ├── build.sh              # Builds Linux xcMusic (+ tests in Debug) under build/linux-{debug,release}/
 │   ├── build_win7.sh         # Cross-compiles Win7 x64 xcMusic.exe under build/win64-{debug,release}/
 │   ├── setup_android_sdk.sh  # Bootstraps Android CLI SDK API 35 + KVM AVD (xcmusic_api35)
-│   ├── build_android.sh      # Builds Android Companion APK + runs JVM unit tests (Temurin JDK 21)
+│   ├── build_android.sh      # Builds Android Companion APK + runs 14 JVM unit tests (JDK 21)
 │   ├── package_android.sh    # Builds, R8-shrinks, signs & verifies dist/xcMusic-companion-<ver>-android.apk
 │   ├── android_emu_test.sh   # Launches KVM Android 15 emulator, installs APK & captures screenshot
 │   ├── clean.sh              # Cleans build/ trees (--linux, --win64, --dist, --vm, --all)
@@ -87,9 +90,11 @@ xcMusic/
 
 ## 4. Build & Verification Commands
 
-- **Bootstrap dependencies (if `third_party/` is empty)**:
+- **Bootstrap dependencies (multi-distro Linux: Fedora `dnf`, Debian/Ubuntu `apt`, Arch `pacman`)**:
   ```bash
-  ./scripts/setup_deps.sh
+  ./scripts/setup_deps.sh                  # Native Linux deps + third_party/
+  ./scripts/setup_deps.sh --all            # Linux + Win7 MinGW-w64 + Android SDK
+  ./scripts/setup_deps.sh --third-party-only  # Fetch vendored third_party/ only
   ```
 - **Build project (Debug by default with `XCMUSIC_BUILD_TESTS=ON`, unified under `build/<target>/`)**:
   ```bash
@@ -119,7 +124,7 @@ xcMusic/
 - **Build, test & package Native Android Companion APK (`dist/xcMusic-companion-<version>-android.apk`)**:
   ```bash
   ./scripts/setup_android_sdk.sh       # One-time SDK API 35 + KVM AVD bootstrap
-  ./scripts/build_android.sh Debug     # Runs 13 JVM unit tests + builds app-debug.apk
+  ./scripts/build_android.sh Debug     # Runs 14 JVM unit tests + builds app-debug.apk
   ./scripts/package_android.sh         # Builds R8-shrunk, signed & verified Release APK
   ./scripts/android_emu_test.sh --gui  # Installs & launches APK in KVM Android 15 AVD
   ```

@@ -6,8 +6,16 @@
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MINGW_SYSROOT="/usr/x86_64-w64-mingw32/sys-root/mingw"
+MINGW_SYSROOT="${XCMUSIC_MINGW_SYSROOT:-/usr/x86_64-w64-mingw32/sys-root/mingw}"
 MINGW_BIN="${MINGW_SYSROOT}/bin"
+MINGW_TOOLCHAIN="${XCMUSIC_MINGW_TOOLCHAIN:-/usr/share/mingw/toolchain-mingw64.cmake}"
+MINGW_PKG_CONFIG="${XCMUSIC_MINGW_PKG_CONFIG:-/usr/bin/mingw64-pkg-config}"
+
+if [ ! -f "${MINGW_TOOLCHAIN}" ] || [ ! -d "${MINGW_SYSROOT}" ]; then
+    echo "[package_win7] ERROR: MinGW-w64 cross-compile sysroot/toolchain not found." >&2
+    echo "  Run ./scripts/setup_deps.sh --win7 (or set XCMUSIC_MINGW_SYSROOT & XCMUSIC_MINGW_TOOLCHAIN)." >&2
+    exit 1
+fi
 
 VERSION_STR="$(grep -E '#define XCMUSIC_VERSION_STRING' "${PROJECT_ROOT}/src/core/version.hpp" | sed -E 's/.*"([^"]+)".*/\1/')"
 if [ -z "${VERSION_STR}" ]; then
@@ -28,13 +36,13 @@ trap cleanup EXIT
 
 echo "[package_win7] 1/5 Configuring & building clean Windows 7 x64 Release binary (${VERSION_STR})..."
 rm -rf "${BUILD_REL_DIR}"
-export PKG_CONFIG_EXECUTABLE="/usr/bin/mingw64-pkg-config"
+export PKG_CONFIG_EXECUTABLE="${MINGW_PKG_CONFIG}"
 export PKG_CONFIG_LIBDIR="${MINGW_SYSROOT}/lib/pkgconfig:${MINGW_SYSROOT}/share/pkgconfig"
 
 cmake -S "${PROJECT_ROOT}" -B "${BUILD_REL_DIR}" \
     -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE="/usr/share/mingw/toolchain-mingw64.cmake" \
-    -DPKG_CONFIG_EXECUTABLE="/usr/bin/mingw64-pkg-config" \
+    -DCMAKE_TOOLCHAIN_FILE="${MINGW_TOOLCHAIN}" \
+    -DPKG_CONFIG_EXECUTABLE="${MINGW_PKG_CONFIG}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DXCMUSIC_BUILD_TESTS=OFF
 
@@ -141,12 +149,14 @@ for forbidden_str in (b"run_suite_db_library", b"AppWindowTestAccessor", b"Dear 
     if forbidden_str in exe_bytes:
         raise SystemExit(f"[FAIL] Found forbidden test/demo symbol in Release xcMusic.exe: {forbidden_str!r}")
 
-# Verify 5 built-in themes + LICENSE.md + icon assets
+# Verify 5 built-in themes + LICENSE + THIRD_PARTY_LICENSES.md + icon assets
 themes = glob.glob(os.path.join(stage_dir, "themes", "*.theme"))
 if len(themes) < 5:
     raise SystemExit(f"[FAIL] Expected >= 5 bundled themes, found {len(themes)}")
-if not os.path.isfile(os.path.join(stage_dir, "LICENSE.md")):
-    raise SystemExit("[FAIL] Missing LICENSE.md in package")
+if not os.path.isfile(os.path.join(stage_dir, "LICENSE")):
+    raise SystemExit("[FAIL] Missing LICENSE in package")
+if not os.path.isfile(os.path.join(stage_dir, "THIRD_PARTY_LICENSES.md")):
+    raise SystemExit("[FAIL] Missing THIRD_PARTY_LICENSES.md in package")
 if not os.path.isfile(os.path.join(stage_dir, "manual.html")):
     raise SystemExit("[FAIL] Missing manual.html in package")
 if not os.path.isfile(os.path.join(stage_dir, "assets", "icons", "xcmusic.ico")):

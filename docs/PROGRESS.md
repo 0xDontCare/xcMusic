@@ -16,6 +16,23 @@
 
 ## Session Log
 
+### Session 43 — 2026-12-28: GitHub Publication Prep, Verbatim FSF AGPLv3 Audit, Portable Multi-Distro Setup & History Scrub
+- **Completed**:
+  1. **Repository Hygiene & Identity Unification (`main`, `develop`, all 24 tags)**:
+     - Cleaned local git history to exclude personal scratch directories and unify commit author/committer and annotated tagger metadata under `0xDontCare <hogar1.veliki@gmail.com>`.
+     - Promoted the AutoDJ specification into `docs/AUTODJ_SPEC.md`, removed machine-specific paths across scripts and docs, and tightened project documentation prose (amended cleanly onto `v1.3.0`).
+  2. **Verbatim FSF GNU AGPLv3 License Audit & Third-Party Notices (`LICENSE`, `THIRD_PARTY_LICENSES.md`, `CMakeLists.txt`, `src/main.cpp`, `src/ui/panels/modals.cpp`, `packaging/win7/xcmusic.rc`, `scripts/package_*.sh`)**:
+     - Replaced `LICENSE.md` (which had a custom header, missing FSF appendix, and two Section 11 wording discrepancies) with the exact verbatim FSF `agpl-3.0.txt` text in root `LICENSE`.
+     - Split desktop (`Linux` & `Windows 7+`) and 100% FOSS Android Companion dependency attributions + `Copyright (C) 2026 0xDontCare` into `THIRD_PARTY_LICENSES.md`, updating `CMakeLists.txt`, `About xcMusic`, `--print-paths`, and Linux/Win7 packaging scripts to bundle and verify both files.
+  3. **Portable Multi-Distro Linux Dev Environment Setup (`scripts/setup_deps.sh`, `scripts/build_win7.sh`, `scripts/package_win7.sh`, `scripts/*android*.sh`)**:
+     - Upgraded `scripts/setup_deps.sh` to auto-detect Fedora/RHEL (`dnf`), Debian/Ubuntu (`apt`), and Arch Linux (`pacman`) with modular target flags (`--linux`, `--win7`, `--android`, `--all`, `--third-party-only`, `--no-emulator`, `--avd-dir`, `--dry-run`) covering core build tools, native libraries, MinGW-w64 cross-compilation, JDK 21 / Android CLI SDK bootstrap, and `third_party/` vendoring.
+     - Added configurable `XCMUSIC_MINGW_*` overrides in Win7 scripts and multi-distro JDK 21/17 discovery across Android scripts.
+  4. **Public `README.md` & Generative Tooling Disclosure (`README.md`, `AGENTS.md`)**:
+     - Authored `README.md` covering capabilities, multi-distro Linux dev setup/build/test/packaging workflows, CLI/headless usage, documentation links, AGPLv3 licensing, and a clear generative tooling disclosure (Google Antigravity) detailing the author's specification, architecture, review, and UAT role.
+- **Immediate Next Steps for Next Session**:
+  1. Publish the repository to GitHub (`main`, `develop`, and release tags `v0.1.0`–`v1.3.0` + `companion-v1.0.0`) and optionally attach verified `dist/` release artifacts.
+  2. When ready for the next feature track, branch **Track L1 (`feat/advanced-library`)** off `develop`.
+
 ### Session 42 — 2026-12-09: Android Companion `v1.0.0` Hands-On Polish, Radio API `v1.1` & Continuous Ogg / MediaSession Fixes
 - **Completed**:
   1. **Eliminated Track-Change Stream Freeze/Crash & Fixed Lock-Screen / Notification Controls (`src/net/radio_broadcaster.{hpp,cpp}`, `src/net/radio_service.cpp`, `clients/android/.../playback/RadioPlaybackService.kt`, `ui/RadioViewModel.kt`)**:

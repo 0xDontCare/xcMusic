@@ -276,15 +276,19 @@ void AppWindow::render_modals(const ThemePalette& pal) {
         ImGui::SameLine();
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.accent_secondary),
                            "%s (%s)", XCMUSIC_LICENSE_NAME, XCMUSIC_LICENSE_SPDX);
+        ImGui::TextDisabled("Copyright (C) 2026 0xDontCare");
         if (ImGui::SmallButton("[View GNU AGPLv3 License Online]")) {
             open_url_or_path_utf8("https://www.gnu.org/licenses/agpl-3.0.html");
         }
         ImGui::SameLine();
-        if (ImGui::SmallButton("[Open Local LICENSE.md]")) {
+        if (ImGui::SmallButton("[Open Local LICENSE]")) {
             namespace fs = std::filesystem;
             std::error_code ec;
             fs::path exe_dir = fs_from_utf8(executable_directory());
             const fs::path candidates[] = {
+                exe_dir / "LICENSE",
+                exe_dir.parent_path() / "LICENSE",
+                fs::absolute(fs_from_utf8("LICENSE"), ec),
                 exe_dir / "LICENSE.md",
                 exe_dir.parent_path() / "LICENSE.md",
                 fs::absolute(fs_from_utf8("LICENSE.md"), ec)
@@ -305,6 +309,29 @@ void AppWindow::render_modals(const ThemePalette& pal) {
             }
             if (!opened) {
                 open_url_or_path_utf8("https://www.gnu.org/licenses/agpl-3.0.html");
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("[Third-Party Notices]")) {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            fs::path exe_dir = fs_from_utf8(executable_directory());
+            const fs::path candidates[] = {
+                exe_dir / "THIRD_PARTY_LICENSES.md",
+                exe_dir.parent_path() / "THIRD_PARTY_LICENSES.md",
+                fs::absolute(fs_from_utf8("THIRD_PARTY_LICENSES.md"), ec)
+            };
+            for (const auto& cand : candidates) {
+                std::error_code cec;
+                if (!cand.empty() && fs::is_regular_file(cand, cec)) {
+                    fs::path canon = fs::weakly_canonical(cand, cec);
+#ifdef _WIN32
+                    open_url_or_path_utf8(fs_to_utf8(cec ? cand : canon));
+#else
+                    open_url_or_path_utf8(path_to_file_uri(fs_to_utf8(cec ? cand : canon)));
+#endif
+                    break;
+                }
             }
         }
 

@@ -41,10 +41,13 @@ find_jdk() {
     fi
     for cand in \
         /usr/lib/jvm/java-21-temurin-jdk \
-        /usr/lib/jvm/java-21-openjdk \
         /usr/lib/jvm/temurin-21-jdk \
+        /usr/lib/jvm/temurin-21-jdk-amd64 \
+        /usr/lib/jvm/java-21-openjdk \
+        /usr/lib/jvm/java-21-openjdk-amd64 \
         /usr/lib/jvm/java-17-temurin-jdk \
         /usr/lib/jvm/java-17-openjdk \
+        /usr/lib/jvm/java-17-openjdk-amd64 \
         /usr/lib/jvm/java-21* \
         /usr/lib/jvm/java-17*; do
         if [ -d "${cand}" ] && [ -x "${cand}/bin/javac" ]; then
